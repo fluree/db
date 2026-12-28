@@ -56,6 +56,12 @@ pub enum QueryError {
     #[error("Invalid query: {}", .0.message())]
     UngroupedRead(crate::ir::UngroupedRead),
 
+    /// A block over a source that answers only by lookup could run without a
+    /// subject it reads. Typed for the reason [`Self::UngroupedRead`] is, and
+    /// an `InvalidQuery` everywhere else.
+    #[error("Invalid query: {}", .0.message())]
+    LookupInput(crate::lookup::LookupRefusal),
+
     /// Invalid filter expression
     #[error("Invalid filter: {0}")]
     InvalidFilter(String),
@@ -216,6 +222,12 @@ pub enum QueryError {
         /// not recognize the type.
         cause: Cow<'static, str>,
     },
+
+    /// A request to an API graph source failed, or its response does not fit
+    /// the source's mapping. Typed so a client can tell a service the query
+    /// depends on from a fault of this server.
+    #[error("{0}")]
+    GraphSourceCall(String),
 
     /// Object storage denied a read of an external table's data (S3 403 /
     /// `AccessDenied`).
@@ -448,6 +460,7 @@ impl QueryError {
     pub fn name_variables(self, vars: &crate::var_registry::VarRegistry) -> Self {
         match self {
             Self::UngroupedRead(read) => Self::InvalidQuery(read.named_message(vars)),
+            Self::LookupInput(refusal) => Self::InvalidQuery(refusal.named_message(vars)),
             other => other,
         }
     }

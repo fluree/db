@@ -57,7 +57,7 @@ use crate::group_aggregate::{
 };
 use crate::ir::triple::TriplePattern;
 use crate::join::NestedLoopJoinOperator;
-use crate::object_binding::{canonical_iri_id, IriId, TermDicts};
+use crate::object_binding::{canonical_iri_id, coded_iri, IriId, TermDicts};
 use crate::operator::{
     compute_trimmed_vars, effective_schema, trim_batch, BoxedOperator, Operator, OperatorState,
 };
@@ -596,7 +596,10 @@ fn join_key(
                 Some(IriId::Predicate(p_id)) => {
                     JoinKey::Other(binding_to_group_key_owned(&Binding::EncodedPid { p_id }))
                 }
-                None => JoinKey::Other(binding_to_group_key_owned(binding)),
+                None => JoinKey::Other(match dicts.and_then(|d| coded_iri(binding, d)) {
+                    Some(sid) => binding_to_group_key_owned(&Binding::sid(sid)),
+                    None => binding_to_group_key_owned(binding),
+                }),
             })
         }
         // Normalize decoded literals to their encoded form so they key

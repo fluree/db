@@ -664,20 +664,15 @@ pub fn eval_fulltext<R: RowAccess>(
                     // Resolve arena lang_id:
                     //   1. @fulltext datatype → English bucket only.
                     //   2. row lang_id if non-zero (rdf:langString)
-                    //   3. context english_lang_id fallback (untagged strings).
+                    //   3. the index's English lang id (untagged strings).
                     // Full resolution order with explicit-arg / config-derived
                     // language lands with the 3rd-arg fulltext() form (follow-up).
-                    let lookup_lang_id = if is_fulltext_dt {
-                        ctx.english_lang_id.unwrap_or(0)
-                    } else if *lang_id != 0 {
+                    let lookup_lang_id = if !is_fulltext_dt && *lang_id != 0 {
                         *lang_id
                     } else {
-                        ctx.english_lang_id.unwrap_or(0)
+                        ctx.fulltext_english_lang_id().unwrap_or(0)
                     };
-                    if let Some(arena) = ctx
-                        .fulltext_providers
-                        .and_then(|providers| providers.get(&(g_id, *p_id, lookup_lang_id)))
-                    {
+                    if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
                         let prepared =
                             get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
                         if prepared.terms.is_empty() {
@@ -775,12 +770,9 @@ pub fn eval_fulltext<R: RowAccess>(
                         .binary_store()
                         .and_then(|s| s.resolve_lang_id(tag))
                         .unwrap_or(0),
-                    None => ctx.english_lang_id.unwrap_or(0),
+                    None => ctx.fulltext_english_lang_id().unwrap_or(0),
                 };
-                if let Some(arena) = ctx
-                    .fulltext_providers
-                    .and_then(|providers| providers.get(&(g_id, *p_id, lookup_lang_id)))
-                {
+                if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
                     let prepared =
                         get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
                     if prepared.terms.is_empty() {

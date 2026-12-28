@@ -81,6 +81,7 @@ pub mod lang_support;
 pub mod limit;
 pub mod list_entries;
 pub mod list_view;
+pub mod lookup;
 pub mod materializer;
 pub(crate) mod membership_join;
 pub mod merged_cursor;
@@ -141,7 +142,9 @@ pub use binding::{
     Batch, BatchError, BatchView, Binding, RelValue, RowAccess, RowView, UnmatchedOptional,
 };
 pub use context::{ExecutionContext, WellKnownDatatypes};
-pub use dataset::{ActiveGraph, ActiveGraphs, DataSet, GraphRef, MemberKind, MemberPolicy};
+pub use dataset::{
+    ActiveGraph, ActiveGraphs, DataSet, GraphRef, HomeLedger, LedgerOrder, MemberKind, MemberPolicy,
+};
 pub use dataset_operator::{DatasetBuilder, DatasetOperator, ScanDatasetBuilder};
 pub use distinct::DistinctOperator;
 pub use error::{QueryError, Result};
@@ -181,7 +184,7 @@ pub use planner::{
     extract_object_bounds_for_var, extract_range_constraints, is_property_join,
     seed_look_ahead_group, PatternType, RangeConstraint, RangeValue,
 };
-pub use policy::{QueryPolicyEnforcer, QueryPolicyExecutor};
+pub use policy::{GraphPolicies, QueryPolicyEnforcer, QueryPolicyExecutor};
 pub use project::ProjectOperator;
 pub use property_join::PropertyJoinOperator;
 pub use property_path::{PropertyPathOperator, DEFAULT_MAX_VISITED};

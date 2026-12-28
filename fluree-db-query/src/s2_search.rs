@@ -300,6 +300,17 @@ impl Operator for S2SearchOperator {
             return Ok(Some(Batch::empty(self.in_schema.clone())?));
         }
 
+        // The providers index the query's own store. A graph read through
+        // another (the ledger at another time) is refused rather than answered
+        // from that one.
+        if ctx.spatial_providers.is_some() && !ctx.reads_query_store() {
+            return Err(QueryError::UnsupportedFeature(
+                "S2Search reads the spatial index of the query's own graph; this GRAPH scope \
+                 reads the ledger at another time"
+                    .to_string(),
+            ));
+        }
+
         // Get spatial index provider from context based on predicate
         let providers = match ctx.spatial_providers {
             Some(p) => p,
@@ -696,5 +707,164 @@ mod tests {
         let intersects =
             S2SearchPattern::intersects(subject, S2QueryGeom::Wkt("LINESTRING(0 0, 1 1)".into()));
         assert_eq!(intersects.operation, S2SpatialOp::Intersects);
+    }
+
+    /// A spatial index the query was given indexes the query's own store. A
+    /// `GRAPH` scope over a member read through another store (the ledger at
+    /// another `t`) is refused rather than answered from that index, which
+    /// the provider never hears of; a scope over the query's own store reads
+    /// it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_scope_over_another_store_is_refused_not_answered_from_the_querys_index() {
+        use super::S2SearchOperator;
+        use crate::binary_range::BinaryRangeProvider;
+        use crate::context::ExecutionContext;
+        use crate::dataset::{DataSet, GraphRef};
+        use crate::error::QueryError;
+        use crate::operator::Operator;
+        use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
+        use fluree_db_binary_index::BinaryIndexStore;
+        use fluree_db_core::dict_novelty::DictNovelty;
+        use fluree_db_core::{GraphDbRef, LedgerSnapshot, RuntimeSmallDicts};
+        use fluree_db_novelty::Novelty;
+        use fluree_db_spatial::{CellEntry, GeometryArena, GeometryMetadata};
+        use fluree_db_spatial::{ProximityResult, SpatialResult};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// Answers every `within` with one subject, and counts the asks.
+        #[derive(Default)]
+        struct OneHit {
+            asked: AtomicUsize,
+            config: fluree_db_spatial::config::S2CoveringConfig,
+        }
+        #[async_trait::async_trait]
+        impl fluree_db_spatial::SpatialIndexProvider for OneHit {
+            fn base_t(&self) -> i64 {
+                0
+            }
+            fn index_t(&self) -> i64 {
+                2
+            }
+            async fn query_radius(
+                &self,
+                _: f64,
+                _: f64,
+                _: f64,
+                _: i64,
+                _: Option<usize>,
+            ) -> fluree_db_spatial::Result<Vec<ProximityResult>> {
+                unreachable!("the test asks `within`")
+            }
+            async fn query_within(
+                &self,
+                _: &geo_types::Geometry<f64>,
+                _: i64,
+                _: Option<usize>,
+            ) -> fluree_db_spatial::Result<Vec<SpatialResult>> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SpatialResult {
+                    subject_id: 7,
+                    geo_handle: None,
+                }])
+            }
+            async fn query_contains(
+                &self,
+                _: &geo_types::Geometry<f64>,
+                _: i64,
+                _: Option<usize>,
+            ) -> fluree_db_spatial::Result<Vec<SpatialResult>> {
+                unreachable!("the test asks `within`")
+            }
+            async fn query_intersects(
+                &self,
+                _: &geo_types::Geometry<f64>,
+                _: i64,
+                _: Option<usize>,
+            ) -> fluree_db_spatial::Result<Vec<SpatialResult>> {
+                unreachable!("the test asks `within`")
+            }
+            async fn get_metadata(
+                &self,
+                _: u32,
+            ) -> fluree_db_spatial::Result<Option<GeometryMetadata>> {
+                Ok(None)
+            }
+            fn set_novelty(&self, _: Vec<CellEntry>, _: GeometryArena, _: u64) {}
+            fn clear_novelty(&self) {}
+            fn s2_config(&self) -> &fluree_db_spatial::config::S2CoveringConfig {
+                &self.config
+            }
+            fn predicate(&self) -> &'static str {
+                "http://example.org/ns/place"
+            }
+        }
+
+        // The ledger loaded twice: at its head, and pinned at an earlier `t`
+        // through a store of its own.
+        let loaded = || {
+            let mut snapshot = LedgerSnapshot::genesis("test:main");
+            snapshot.range_provider = Some(Arc::new(BinaryRangeProvider::new(
+                Arc::new(BinaryIndexStore::empty()),
+                Arc::new(DictNovelty::new_genesis()),
+                Arc::new(RuntimeSmallDicts::default()),
+                snapshot.shared_namespaces(),
+            )));
+            snapshot
+        };
+        let (head, pinned) = (loaded(), loaded());
+        let (head_novelty, pinned_novelty) = (Novelty::new(2), Novelty::new(1));
+        let dataset = DataSet::new()
+            .with_default_graph(GraphRef::new(&head, 0, &head_novelty, 2, "test:main"))
+            .with_named_graph(
+                "urn:head",
+                GraphRef::new(&head, 0, &head_novelty, 2, "test:main"),
+            )
+            .with_named_graph(
+                "urn:pinned",
+                GraphRef::new(&pinned, 0, &pinned_novelty, 1, "test:main"),
+            );
+        let provider = Arc::new(OneHit::default());
+        let providers: HashMap<String, Arc<dyn SpatialIndexProvider>> = HashMap::from([(
+            "g0:http://example.org/ns/place".to_string(),
+            Arc::clone(&provider) as Arc<dyn SpatialIndexProvider>,
+        )]);
+        let mut reg = VarRegistry::new();
+        let subject = reg.get_or_insert("?place");
+        let ctx =
+            ExecutionContext::from_graph_db_ref(GraphDbRef::new(&head, 0, &head_novelty, 2), &reg)
+                .with_dataset(&dataset)
+                .with_spatial_providers(&providers);
+        async fn rows(
+            scope: &ExecutionContext<'_>,
+            subject: crate::var_registry::VarId,
+        ) -> Result<usize, QueryError> {
+            let mut op = S2SearchOperator::new(
+                Box::new(crate::seed::EmptyOperator::new()),
+                S2SearchPattern::within(
+                    subject,
+                    S2QueryGeom::Wkt("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))".into()),
+                ),
+            );
+            op.open(scope).await?;
+            Ok(op.next_batch(scope).await?.map_or(0, |b| b.len()))
+        }
+
+        let own = rows(&ctx.with_active_graph(Arc::from("urn:head")), subject).await;
+        assert_eq!(own.ok(), Some(1), "the query's own store is answered");
+        assert_eq!(provider.asked.load(Ordering::SeqCst), 1);
+
+        let other = rows(&ctx.with_active_graph(Arc::from("urn:pinned")), subject).await;
+        assert!(
+            matches!(other, Err(QueryError::UnsupportedFeature(_))),
+            "a scope over another store is refused, got {other:?}"
+        );
+        assert_eq!(
+            provider.asked.load(Ordering::SeqCst),
+            1,
+            "the query's index is never asked for the other store"
+        );
     }
 }

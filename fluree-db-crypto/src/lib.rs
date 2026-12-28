@@ -95,7 +95,7 @@ mod segmented;
 mod stats;
 
 // Re-export main types
-pub use encrypted::EncryptedStorage;
+pub use encrypted::{decrypt_object, encrypt_object, EncryptedStorage};
 pub use error::{EncryptionError, Result};
 pub use key::{EncryptionKey, KeyProvider, MultiKeyProvider, StaticKeyProvider};
 

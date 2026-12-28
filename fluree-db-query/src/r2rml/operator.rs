@@ -48,14 +48,14 @@ use crate::r2rml::{ColumnBatchStream, ScanOrder};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_r2rml::mapping::{
-    extract_template_columns, CompiledR2rmlMapping, ObjectMap, PredicateObjectMap, RefObjectMap,
-    TermType, TriplesMap,
+    extract_template_columns, CompiledR2rmlMapping, IriEscape, ObjectMap, PredicateObjectMap,
+    RefObjectMap, TermType, TriplesMap,
 };
 use fluree_db_r2rml::materialize::{
-    canonical_join, expand_template, fill_join_key_from_batch, get_join_key_from_batch,
+    canonical_join, expand_template_as, fill_join_key_from_batch, get_join_key_from_batch,
     materialize_object_from_batch, materialize_predicate_from_batch,
-    materialize_subject_from_batch, parent_key_insert, reverse_subject_template, ParentKeyInsert,
-    ParentSubjects, RdfTerm, TemplateReverser,
+    materialize_subject_from_batch, parent_key_insert, ParentKeyInsert, ParentSubjects, RdfTerm,
+    TemplateReverser,
 };
 use fluree_db_tabular::{Column, ColumnBatch};
 use fluree_vocab::xsd;
@@ -523,6 +523,7 @@ fn parent_memo_total_cap_rows() -> usize {
 /// without colliding: each resolves its own FK value at materialize time.
 struct RefShortcut {
     subject_template: String,
+    iri_escape: IriEscape,
 }
 
 /// Build a [`RefShortcut`] for a `RefObjectMap`, or `None` (keep the parent scan)
@@ -571,6 +572,7 @@ fn build_ref_shortcut(parent_tm: &TriplesMap, rom: &RefObjectMap) -> Option<RefS
     }
     Some(RefShortcut {
         subject_template: template.clone(),
+        iri_escape: sm.iri_escape,
     })
 }
 
@@ -926,7 +928,11 @@ impl SubjectKeys {
         {
             return Self::Unknown;
         }
-        let Some(reverser) = subject.template.as_deref().and_then(TemplateReverser::new) else {
+        let Some(reverser) = subject
+            .template
+            .as_deref()
+            .and_then(|template| TemplateReverser::new(template, subject.iri_escape))
+        else {
             return Self::Unknown;
         };
         let mut columns: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
@@ -3675,7 +3681,7 @@ pub(crate) fn pattern_scan_filters(
     // unconditionally, like the object-constant filters above; whether it is
     // *applied* is governed by the same reader-level pushdown kill-switch
     // (`FLUREE_ICEBERG_PREDICATE_PUSHDOWN`). Only unambiguously-reversible
-    // template shapes yield filters (see `reverse_subject_template`); the
+    // template shapes yield filters (see `TemplateReverser`); the
     // physical type is resolved later against the Iceberg schema, and
     // unsupported types are skipped. The operator still enforces the subject
     // equality, so a skipped or partial push is a perf choice, never a
@@ -3684,7 +3690,9 @@ pub(crate) fn pattern_scan_filters(
         pattern.subject_constant.as_deref(),
         triples_map.subject_map.template.as_deref(),
     ) {
-        if let Some(keys) = reverse_subject_template(template, subject_iri) {
+        let escape = triples_map.subject_map.iri_escape;
+        let reverser = TemplateReverser::new(template, escape);
+        if let Some(keys) = reverser.and_then(|r| r.reverse(subject_iri)) {
             for (column, raw) in keys {
                 out.push(crate::r2rml::ScanFilter {
                     column,
@@ -3749,7 +3757,7 @@ fn push_scalar_eq_filter(
 
 /// Push the `Eq` scan filters an IRI constant-object equality (`?s <pred> <iri>`)
 /// implies where `pred`'s one object map mints IRIs from a template: the
-/// constant reversed through it ([`reverse_subject_template`]) gives the raw
+/// constant reversed through it ([`TemplateReverser`]) gives the raw
 /// text each column the template names must hold, and a row holding another
 /// value mints another IRI.
 ///
@@ -3778,12 +3786,14 @@ fn push_iri_template_filter(
     let ObjectMap::Template {
         template,
         term_type: TermType::Iri,
+        iri_escape,
         ..
     } = &pom.object_map
     else {
         return;
     };
-    let Some(keys) = reverse_subject_template(template, iri) else {
+    let reverser = TemplateReverser::new(template, *iri_escape);
+    let Some(keys) = reverser.and_then(|r| r.reverse(iri)) else {
         return;
     };
     out.extend(
@@ -3857,7 +3867,7 @@ fn materialize_pom_object<'a>(
                 .map(|(pc, cv)| (pc.clone(), Some(cv.clone())))
                 .collect();
             return Ok(PomObjects::Owned(
-                expand_template(&sc.subject_template, &values)
+                expand_template_as(&sc.subject_template, sc.iri_escape, &values)
                     .ok()
                     .map(RdfTerm::iri),
             ));
@@ -6539,6 +6549,7 @@ mod tests {
                         term_type,
                         datatype: None,
                         language: None,
+                        iri_escape: IriEscape::default(),
                     },
                 });
             tm.subject_map.term_type = term_type;

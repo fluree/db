@@ -29,7 +29,7 @@ use crate::query::{TrackedAnswer, TrackedOutcome};
 use crate::view::{DataSetDb, GraphDb, QueryInput};
 use crate::{
     ApiError, Fluree, GovernanceOptions, PolicyContext, QueryExecutionOptions, QueryResult, Result,
-    TrackedErrorResponse, TrackedJson, TrackedQueryResponse, TrackingOptions,
+    TrackedErrorResponse, TrackedJson, TrackedQueryResponse, TrackedText, TrackingOptions,
 };
 
 use fluree_db_core::VerifiedIdentity;
@@ -558,6 +558,24 @@ impl<'a> ViewQueryBuilder<'a> {
             .into_json(limit)
     }
 
+    /// [`Self::execute_formatted_string`] with tracking: the answer in any
+    /// format (CSV, TSV, SPARQL Results XML, Turtle, N-Triples, RDF/XML,
+    /// TriG, N-Quads, or a JSON format), byte for byte as that terminal
+    /// writes it, with what the tracker counted (time, fuel, policy, and
+    /// whether a reasoning budget capped the run) beside it, since a text
+    /// format has no envelope to carry it.
+    ///
+    /// Tracking is set as for [`Self::execute_tracked`]. Held to the
+    /// response-size limit ([`QueryExecutionOptions::with_max_response_bytes`])
+    /// as it is written; errors report as [`Self::execute_tracked_json`]'s do.
+    pub async fn execute_tracked_string(self) -> Result<TrackedText> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Text)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_text(limit)
+    }
+
     async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
@@ -882,6 +900,17 @@ impl<'a> DatasetQueryBuilder<'a> {
             .await
             .map_err(TrackedErrorResponse::into_api_error)?
             .into_json(limit)
+    }
+
+    /// [`Self::execute_formatted_string`] with tracking: the answer in any
+    /// format, as that terminal writes it, with the tally beside it; see
+    /// [`ViewQueryBuilder::execute_tracked_string`].
+    pub async fn execute_tracked_string(self) -> Result<TrackedText> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Text)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_text(limit)
     }
 
     async fn tracked(mut self, render: Render) -> TrackedOutcome {
@@ -1622,6 +1651,17 @@ impl<'a> FromQueryBuilder<'a> {
             .await
             .map_err(TrackedErrorResponse::into_api_error)?
             .into_json(limit)
+    }
+
+    /// [`Self::execute_formatted_string`] with tracking: the answer in any
+    /// format, as that terminal writes it, with the tally beside it; see
+    /// [`ViewQueryBuilder::execute_tracked_string`].
+    pub async fn execute_tracked_string(self) -> Result<TrackedText> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Text)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_text(limit)
     }
 
     async fn tracked(mut self, render: Render) -> TrackedOutcome {

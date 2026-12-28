@@ -50,7 +50,7 @@ pub mod dynamodb;
 pub use error::{AwsStorageError, Result};
 
 #[cfg(feature = "s3")]
-pub use s3::{ListResult, S3Config, S3Storage};
+pub use s3::{ListResult, S3Config, S3Copy, S3Storage};
 
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbConfig, DynamoDbNameService};

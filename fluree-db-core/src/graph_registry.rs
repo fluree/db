@@ -320,15 +320,19 @@ fn system_graph_ledger(iri: &str, graph: &str) -> Option<crate::LedgerId> {
 /// to ensure g_id=1 (txn-meta) and g_id=2 (config) are always mapped.
 /// `Default` creates an empty registry (no system graphs seeded) suitable
 /// for tests that don't exercise named-graph resolution.
+///
+/// The two maps grow with the ledger's named graphs and are shared: a clone
+/// of a snapshot is a refcount bump for each, and registering a graph copies
+/// them only while another holder has them.
 #[derive(Debug, Clone)]
 pub struct GraphRegistry {
     /// Forward map: graph IRI → GraphId
-    iri_to_id: HashMap<Arc<str>, GraphId>,
+    iri_to_id: Arc<HashMap<Arc<str>, GraphId>>,
     /// Reverse map: index = GraphId, value = IRI.
     /// Dense and sequential. id_to_iri[0] = None (default graph, no IRI).
     /// id_to_iri[1] = Some(txn-meta IRI) when properly seeded.
     /// id_to_iri[2] = Some(config IRI) when properly seeded.
-    id_to_iri: Vec<Option<Arc<str>>>,
+    id_to_iri: Arc<Vec<Option<Arc<str>>>>,
     /// Other ledgers' config graph IRIs the commits carry, each the config
     /// graph here ([`names_config_graph`]); also in `iri_to_id`.
     aliases: Vec<Arc<str>>,
@@ -346,9 +350,9 @@ impl Default for GraphRegistry {
     /// Production code should use `new_for_ledger()` or `seed_from_root_iris()`.
     fn default() -> Self {
         Self {
-            iri_to_id: HashMap::new(),
+            iri_to_id: Arc::default(),
             // slot 0 = default graph, slot 1 = txn-meta (empty), slot 2 = config (empty)
-            id_to_iri: vec![None, None, None],
+            id_to_iri: Arc::new(vec![None, None, None]),
             aliases: Vec::new(),
             next_id: FIRST_USER_GRAPH_ID,
             drops: std::collections::BTreeMap::new(),
@@ -369,8 +373,8 @@ impl GraphRegistry {
         iri_to_id.insert(txn_meta.clone(), TXN_META_GRAPH_ID);
         iri_to_id.insert(config.clone(), CONFIG_GRAPH_ID);
         Self {
-            iri_to_id,
-            id_to_iri: vec![None, Some(txn_meta), Some(config)],
+            iri_to_id: Arc::new(iri_to_id),
+            id_to_iri: Arc::new(vec![None, Some(txn_meta), Some(config)]),
             aliases: Vec::new(),
             next_id: FIRST_USER_GRAPH_ID,
             drops: std::collections::BTreeMap::new(),
@@ -435,8 +439,8 @@ impl GraphRegistry {
         let next_id = (id_to_iri.len() as GraphId).max(FIRST_USER_GRAPH_ID);
 
         Ok(Self {
-            iri_to_id,
-            id_to_iri,
+            iri_to_id: Arc::new(iri_to_id),
+            id_to_iri: Arc::new(id_to_iri),
             aliases: Vec::new(),
             next_id,
             drops: std::collections::BTreeMap::new(),
@@ -484,8 +488,8 @@ impl GraphRegistry {
         let next_id = (max_id + 1).max(FIRST_USER_GRAPH_ID);
 
         Ok(Self {
-            iri_to_id,
-            id_to_iri,
+            iri_to_id: Arc::new(iri_to_id),
+            id_to_iri: Arc::new(id_to_iri),
             aliases: Vec::new(),
             next_id,
             drops: std::collections::BTreeMap::new(),
@@ -513,7 +517,7 @@ impl GraphRegistry {
             if !self.iri_to_id.contains_key(iri_ref) {
                 let arc: Arc<str> = Arc::from(iri_ref);
                 if names_config_graph(iri_ref) {
-                    self.iri_to_id.insert(arc.clone(), CONFIG_GRAPH_ID);
+                    Arc::make_mut(&mut self.iri_to_id).insert(arc.clone(), CONFIG_GRAPH_ID);
                     self.aliases.push(arc);
                 } else if seen.insert(arc.clone()) {
                     new_iris.push(arc);
@@ -529,6 +533,8 @@ impl GraphRegistry {
         new_iris.sort();
 
         let mut assigned = Vec::with_capacity(new_iris.len());
+        let iri_to_id = Arc::make_mut(&mut self.iri_to_id);
+        let id_to_iri = Arc::make_mut(&mut self.id_to_iri);
         for arc in new_iris {
             let g_id = self.next_id;
             assert!(
@@ -538,11 +544,11 @@ impl GraphRegistry {
             self.next_id += 1;
 
             // Extend id_to_iri to accommodate the new g_id
-            while self.id_to_iri.len() <= g_id as usize {
-                self.id_to_iri.push(None);
+            while id_to_iri.len() <= g_id as usize {
+                id_to_iri.push(None);
             }
-            self.id_to_iri[g_id as usize] = Some(arc.clone());
-            self.iri_to_id.insert(arc.clone(), g_id);
+            id_to_iri[g_id as usize] = Some(arc.clone());
+            iri_to_id.insert(arc.clone(), g_id);
             assigned.push((g_id, arc));
         }
 
@@ -554,7 +560,7 @@ impl GraphRegistry {
     /// Returns a map of IRI→GraphId including both existing entries and
     /// what `apply_delta` would assign for new IRIs. Used during staging.
     pub fn provisional_ids(&self, new_iris: &[String]) -> HashMap<Arc<str>, GraphId> {
-        let mut result: HashMap<Arc<str>, GraphId> = self.iri_to_id.clone();
+        let mut result: HashMap<Arc<str>, GraphId> = (*self.iri_to_id).clone();
 
         // Collect truly new IRIs (not already in registry)
         let mut truly_new: Vec<Arc<str>> = Vec::new();
@@ -844,6 +850,28 @@ impl GraphRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clone shares both maps, a delta that registers nothing leaves them
+    /// shared, and registering a graph on one side is not seen on the other.
+    #[test]
+    fn a_clone_shares_its_maps_until_a_graph_is_registered() {
+        let shared = |a: &GraphRegistry, b: &GraphRegistry| {
+            Arc::ptr_eq(&a.iri_to_id, &b.iri_to_id) && Arc::ptr_eq(&a.id_to_iri, &b.id_to_iri)
+        };
+        let mut registry = GraphRegistry::new_for_ledger("test:main");
+        registry.apply_delta(["http://example.org/g1"]);
+
+        let mut clone = registry.clone();
+        assert!(shared(&registry, &clone));
+        assert!(clone.apply_delta(["http://example.org/g1"]).is_empty());
+        assert!(shared(&registry, &clone));
+
+        let (g2, _) = clone.apply_delta(["http://example.org/g2"])[0].clone();
+        assert!(!shared(&registry, &clone));
+        assert_eq!(clone.assigned_graph_id("http://example.org/g2"), Some(g2));
+        assert_eq!(registry.assigned_graph_id("http://example.org/g2"), None);
+        assert_eq!(registry.iri_for_graph_id(g2), None);
+    }
 
     #[test]
     fn test_txn_meta_graph_iri() {

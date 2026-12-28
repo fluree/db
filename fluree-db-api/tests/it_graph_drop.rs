@@ -1336,6 +1336,9 @@ async fn a_peer_catching_up_a_drop_commit_applies_the_drop() {
 
     let peer = FlureeBuilder::file(path)
         .without_storage_lock()
+        // Publishing an index brings the peer up to date with the writer, so
+        // its own indexer could apply the commit before `refresh` does.
+        .without_indexing()
         .build()
         .unwrap();
     assert_eq!(

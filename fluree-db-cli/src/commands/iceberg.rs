@@ -139,12 +139,12 @@ pub async fn run_iceberg_info(
         .lookup_graph_source(&gs_id)
         .await?
         .ok_or_else(|| {
-            CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+            CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
         })?;
 
     if !is_iceberg_family_source_type(&gs.source_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -206,12 +206,12 @@ pub async fn run_iceberg_drop(
         .lookup_graph_source(&gs_id)
         .await?
         .ok_or_else(|| {
-            CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+            CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
         })?;
 
     if !is_iceberg_family_source_type(&gs.source_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -222,7 +222,7 @@ pub async fn run_iceberg_drop(
     match gs_report.status {
         fluree_db_api::admin::DropStatus::Dropped => {
             println!(
-                "Dropped Iceberg graph source '{}:{}'",
+                "Dropped graph source '{}:{}'",
                 gs_report.name, gs_report.branch
             );
             for w in &gs_report.warnings {
@@ -231,13 +231,13 @@ pub async fn run_iceberg_drop(
         }
         fluree_db_api::admin::DropStatus::AlreadyRetracted => {
             println!(
-                "Iceberg graph source '{}:{}' was already dropped",
+                "Graph source '{}:{}' was already dropped",
                 gs_report.name, gs_report.branch
             );
         }
         fluree_db_api::admin::DropStatus::NotFound => {
             return Err(CliError::NotFound(format!(
-                "'{name}' not found as an Iceberg graph source"
+                "'{name}' not found as a mapped graph source"
             )));
         }
     }
@@ -723,15 +723,15 @@ fn print_iceberg_info_remote(name: &str, info: &serde_json::Value) -> CliResult<
 
 fn ensure_remote_iceberg_info(name: &str, info: &serde_json::Value) -> CliResult<()> {
     let view = crate::graph_source_display::graph_source_view(info).ok_or_else(|| {
-        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+        CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
     })?;
     let info_type = view.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-        CliError::NotFound(format!("'{name}' not found as an Iceberg graph source"))
+        CliError::NotFound(format!("'{name}' not found as a mapped graph source"))
     })?;
 
     if !is_iceberg_family_type_str(info_type) {
         return Err(CliError::NotFound(format!(
-            "'{name}' is not an Iceberg graph source"
+            "'{name}' is not a mapped graph source"
         )));
     }
 
@@ -749,13 +749,13 @@ fn print_remote_drop_response(response: &serde_json::Value) -> CliResult<()> {
         .unwrap_or("(unknown)");
 
     match status {
-        "dropped" => println!("Dropped Iceberg graph source '{ledger_id}'"),
+        "dropped" => println!("Dropped graph source '{ledger_id}'"),
         "already_retracted" => {
-            println!("Iceberg graph source '{ledger_id}' was already dropped");
+            println!("Graph source '{ledger_id}' was already dropped");
         }
         "not_found" => {
             return Err(CliError::NotFound(format!(
-                "'{ledger_id}' not found as an Iceberg graph source"
+                "'{ledger_id}' not found as a mapped graph source"
             )))
         }
         other => {
@@ -928,8 +928,8 @@ pub(crate) fn format_table_summary(count: usize, names: &[String]) -> String {
     }
 }
 
-/// Mapped (R2RML-backed) graph sources: Iceberg, R2RML and SQL. `fluree sql`
-/// and `fluree iceberg` share list/info/drop over this family.
+/// Mapped graph sources: Iceberg, R2RML, SQL, Delta and API. `fluree iceberg`
+/// and the commands beside it share list/info/drop over this family.
 fn is_iceberg_family_source_type(st: &fluree_db_nameservice::GraphSourceType) -> bool {
     matches!(
         st,
@@ -937,11 +937,12 @@ fn is_iceberg_family_source_type(st: &fluree_db_nameservice::GraphSourceType) ->
             | fluree_db_nameservice::GraphSourceType::R2rml
             | fluree_db_nameservice::GraphSourceType::Sql
             | fluree_db_nameservice::GraphSourceType::Delta
+            | fluree_db_nameservice::GraphSourceType::Api
     )
 }
 
 fn is_iceberg_family_type_str(s: &str) -> bool {
-    matches!(s, "Iceberg" | "R2RML" | "SQL" | "Delta")
+    matches!(s, "Iceberg" | "R2RML" | "SQL" | "Delta" | "API")
 }
 
 #[cfg(test)]

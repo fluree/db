@@ -70,8 +70,8 @@ pub(crate) enum Render {
     /// where the string formatter writes the same text
     /// (`execute_formatted_json_bytes`, `execute_tracked_json`).
     Json,
-    /// The string formatter's text (`execute_formatted_string`): any format,
-    /// pretty-printed when asked.
+    /// The string formatter's text (`execute_formatted_string`,
+    /// `execute_tracked_string`): any format, pretty-printed when asked.
     Text,
 }
 

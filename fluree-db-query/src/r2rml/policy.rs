@@ -1404,6 +1404,7 @@ mod tests {
                     term_type: fluree_db_r2rml::mapping::TermType::Iri,
                     datatype: None,
                     language: None,
+                    iri_escape: Default::default(),
                 },
             )],
         );
@@ -1736,6 +1737,7 @@ mod tests {
             term_type: TermType::Iri,
             datatype: None,
             language: None,
+            iri_escape: Default::default(),
         };
         let hist = templated(
             "http://ex/hist",
@@ -1784,6 +1786,7 @@ mod tests {
             term_type: TermType::Literal,
             datatype: None,
             language: None,
+            iri_escape: Default::default(),
         };
         let a = templated("http://ex/a", "http://ex/c/{id}", &["http://ex/C"], vec![]);
         let b = templated(

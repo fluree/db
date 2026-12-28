@@ -1234,6 +1234,7 @@ mod tests {
                 sid: Sid::new(FLUREE_DB, "s"),
                 t: None,
                 op: None,
+                home: None,
             }]],
         )
         .unwrap();

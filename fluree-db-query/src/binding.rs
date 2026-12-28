@@ -68,10 +68,17 @@ pub enum Binding {
     /// Both fields are intentionally excluded from `PartialEq` and
     /// `Hash` so set semantics (joins, DISTINCT, GROUP BY) ignore them,
     /// exactly as for `Lit`.
+    ///
+    /// `home` is the ledger that bound the subject, when a scope holding the
+    /// primary ledger's terms took it from another ledger's: `sid` is the
+    /// primary's code for it, and the formatter expands the subject from
+    /// `home`, as it does from an `IriMatch`'s ledger. Metadata too, ignored
+    /// by equality as `IriMatch` ignores its ledger.
     Sid {
         sid: Sid,
         t: Option<i64>,
         op: Option<bool>,
+        home: Option<crate::dataset::HomeLedger>,
     },
     /// IRI reference with canonical IRI and per-ledger SID cache
     ///
@@ -434,7 +441,28 @@ impl Binding {
             sid,
             t: None,
             op: None,
+            home: None,
         }
+    }
+
+    /// A subject another ledger of the dataset bound (`home`), by the primary
+    /// ledger's code for it.
+    pub(crate) fn sid_from(sid: Sid, home: Option<crate::dataset::HomeLedger>) -> Self {
+        Binding::Sid {
+            sid,
+            t: None,
+            op: None,
+            home,
+        }
+    }
+
+    /// Whether this names an IRI with more than its encoded form keeps: the
+    /// IRI itself, or the ledger that bound it.
+    pub(crate) fn outlives_encoding(&self) -> bool {
+        matches!(
+            self,
+            Binding::Iri(_) | Binding::IriMatch { .. } | Binding::Sid { home: Some(_), .. }
+        )
     }
 
     /// Create a `Sid` binding with assertion-time metadata only.
@@ -449,6 +477,7 @@ impl Binding {
             sid,
             t: Some(t),
             op: None,
+            home: None,
         }
     }
 
@@ -462,6 +491,7 @@ impl Binding {
             sid,
             t: Some(t),
             op: Some(op),
+            home: None,
         }
     }
 
@@ -544,6 +574,7 @@ impl Binding {
                 sid,
                 t: Some(t),
                 op: None,
+                home: None,
             },
             other => {
                 let dtc = match meta.and_then(|m| m.lang.map(Arc::from)) {

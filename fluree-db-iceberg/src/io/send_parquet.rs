@@ -31,6 +31,7 @@ use tracing::Instrument as _;
 use crate::error::{IcebergError, Result};
 use crate::io::batch::ColumnBatch;
 use crate::io::chunk_reader::RangeBackedChunkReader;
+use crate::io::name_identity::TableFileKey;
 use crate::io::parquet::{
     build_batch_schema, build_batch_schema_with_iceberg, calculate_column_chunk_ranges,
     parse_parquet_metadata_from_bytes, ParquetFooterCache, NULL_COLUMN_SENTINEL,
@@ -130,33 +131,44 @@ struct DiskCacheRef<'a> {
     /// the same source path (nor joined to its single-flight fill, which is
     /// keyed by the local name).
     scope: &'a StorageScope,
+    /// The `table-uuid` of the table whose snapshot lists the files read, if
+    /// known: part of the local name of a file whose name is not unique (see
+    /// [`TableFileKey`]), so a table written again at the same location is
+    /// never served the bytes of the table it replaced.
+    table: Option<&'a str>,
 }
 
 impl DiskCacheRef<'_> {
-    /// Stable local path for an immutable source file. The expected size is part
+    /// Stable local path for an immutable source file, or `None` when the file
+    /// cannot be named for good: its name is not unique and its table is not
+    /// known ([`TableFileKey`]), so it is not cached. The expected size is part
     /// of the key, so a cached file whose length differs is never even named.
-    /// The shared scope keeps the name files had before scopes existed.
-    fn local_path(&self, source_path: &str, expected_size: u64) -> PathBuf {
-        let h = xxhash_rust::xxh64::xxh64(source_path.as_bytes(), 0);
-        if self.scope.is_shared() {
+    /// A unique name under the shared scope keeps the name files had before
+    /// scopes existed.
+    fn local_path(&self, source_path: &str, expected_size: u64) -> Option<PathBuf> {
+        let key = TableFileKey::of(source_path, self.table)?;
+        let h = xxhash_rust::xxh64::xxh64(key.as_str().as_bytes(), 0);
+        // A key within a table is marked, so it never shares a name with a
+        // path's own.
+        let table = match key {
+            TableFileKey::Name(_) => "",
+            TableFileKey::InTable(_) => "t",
+        };
+        Some(if self.scope.is_shared() {
             self.dir
-                .join(format!("iceberg-{h:016x}-{expected_size}.parquet"))
+                .join(format!("iceberg-{table}{h:016x}-{expected_size}.parquet"))
         } else {
             self.dir.join(format!(
-                "iceberg-{h:016x}-{}-{expected_size}.parquet",
+                "iceberg-{table}{h:016x}-{}-{expected_size}.parquet",
                 self.scope.file_segment()
             ))
-        }
+        })
     }
+}
 
-    /// The local cache path iff a file of exactly `expected_size` bytes exists.
-    fn valid_local(&self, source_path: &str, expected_size: u64) -> Option<PathBuf> {
-        let p = self.local_path(source_path, expected_size);
-        match std::fs::metadata(&p) {
-            Ok(m) if m.len() == expected_size => Some(p),
-            _ => None,
-        }
-    }
+/// Whether the cache file `local` holds exactly `expected_size` bytes.
+fn holds_whole_file(local: &Path, expected_size: u64) -> bool {
+    std::fs::metadata(local).is_ok_and(|m| m.len() == expected_size)
 }
 
 /// Admission decision (policy rule 2): cache + read the whole file when the read
@@ -519,6 +531,9 @@ pub struct SendParquetReader<'a, S: SendIcebergStorage> {
     storage: &'a S,
     footer_cache: Option<&'a ParquetFooterCache>,
     disk_cache: Option<DiskCacheRef<'a>>,
+    /// The `table-uuid` of the table whose snapshot lists the files read (see
+    /// [`Self::in_table`]).
+    table: Option<&'a str>,
     /// T2.3: how many of this file's row groups to decode CONCURRENTLY. `1`
     /// (the default) is the sequential single-thread decode. The scan sets this
     /// to `max(1, available_parallelism / file_concurrency)` so a single-file
@@ -535,6 +550,7 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
             storage,
             footer_cache: None,
             disk_cache: None,
+            table: None,
             rowgroup_concurrency: 1,
         }
     }
@@ -545,6 +561,7 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
             storage,
             footer_cache: Some(cache),
             disk_cache: None,
+            table: None,
             rowgroup_concurrency: 1,
         }
     }
@@ -575,9 +592,32 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
                 cache: disk_cache,
                 dir: cache_dir,
                 scope,
+                table: None,
             }),
+            table: None,
             rowgroup_concurrency: 1,
         }
+    }
+
+    /// Name the table whose snapshot lists the files this reader reads, by its
+    /// `table-uuid` (`TableMetadata::table_uuid`). The caches key a file whose
+    /// name is not unique by its path within this table ([`TableFileKey`]);
+    /// without it such a file is read from the store every time, never from a
+    /// cache. A file whose name carries a UUID is cached either way.
+    pub fn in_table(mut self, table_uuid: Option<&'a str>) -> Self {
+        self.table = table_uuid;
+        if let Some(dc) = self.disk_cache.as_mut() {
+            dc.table = table_uuid;
+        }
+        self
+    }
+
+    /// The disk cache and the local name it keeps `path` under, when it is
+    /// enabled and may keep this file ([`DiskCacheRef::local_path`]).
+    fn disk_entry(&self, path: &str, file_size: u64) -> Option<(DiskCacheRef<'a>, PathBuf)> {
+        let dc = self.disk_cache.filter(|dc| dc.cache.budget_bytes() > 0)?;
+        let local = dc.local_path(path, file_size)?;
+        Some((dc, local))
     }
 
     /// T2.3: set how many of a large file's row groups to decode concurrently.
@@ -598,10 +638,12 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
     /// (`a_cached_footer_is_served_only_after_the_store_answers_the_head`).
     pub async fn read_metadata(&self, path: &str) -> Result<Arc<ParquetMetaData>> {
         let file_size = self.storage.file_size(path).await?;
+        // A file whose name is not unique is cached only within its table.
+        let footer_cache = self.footer_cache.zip(TableFileKey::of(path, self.table));
 
         // Check cache
-        if let Some(cache) = self.footer_cache {
-            if let Some(cached) = cache.get(path, file_size).await {
+        if let Some((cache, key)) = &footer_cache {
+            if let Some(cached) = cache.get(key.as_str(), file_size).await {
                 tracing::debug!(path, "Using cached Parquet footer");
                 return Ok(cached);
             }
@@ -642,9 +684,9 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
         let metadata = Arc::new(metadata);
 
         // Cache the footer
-        if let Some(cache) = self.footer_cache {
+        if let Some((cache, key)) = footer_cache {
             cache
-                .put(path.to_string(), file_size, Arc::clone(&metadata))
+                .put(key.as_str().to_string(), file_size, Arc::clone(&metadata))
                 .await;
         }
 
@@ -713,8 +755,7 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
     /// A larger file with a narrow projection returns `None` — that is the
     /// range-read tier, whose footer path is intentionally unchanged.
     async fn try_whole_bytes_no_footer(&self, path: &str, file_size: u64) -> Result<Option<Bytes>> {
-        if let Some(dc) = self.disk_cache.filter(|dc| dc.cache.budget_bytes() > 0) {
-            let local = dc.local_path(path, file_size);
+        if let Some((dc, local)) = self.disk_entry(path, file_size) {
             // A2: whole file already local — serve footer + data from disk.
             if let Some(bytes) = read_whole_local(&local, file_size).await {
                 tracing::debug!(
@@ -869,9 +910,9 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
         let iceberg_schema = task.iceberg_schema.clone();
         let runtime = Handle::current();
 
-        if let Some(dc) = self.disk_cache.filter(|dc| dc.cache.budget_bytes() > 0) {
+        if let Some((dc, local)) = self.disk_entry(&path, file_size) {
             // Rule 1: serve a validly cached whole file as lazy local ranges.
-            if let Some(local) = dc.valid_local(&path, file_size) {
+            if holds_whole_file(&local, file_size) {
                 tracing::debug!(path = %path, file_size, "Iceberg disk-cache hit (large)");
                 let storage = Arc::new(LocalFileStorage {
                     path: local,
@@ -899,7 +940,6 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
                 let metadata = self.read_metadata(&path).await?;
                 let projected_bytes = projected_chunk_bytes(task, &metadata)?;
                 if admit_whole_file(file_size, projected_bytes) {
-                    let local = dc.local_path(&path, file_size);
                     let filled = dc
                         .cache
                         .coalesced_fetch(local.clone(), || async {
@@ -1118,8 +1158,7 @@ impl<'a, S: SendIcebergStorage> SendParquetReader<'a, S> {
         //   2. otherwise cache + read the whole file when the read is cheap (small
         //      file) or broad (projection touches a large share);
         //   3. otherwise range-read the projected chunks and do not cache.
-        if let Some(dc) = self.disk_cache.filter(|dc| dc.cache.budget_bytes() > 0) {
-            let local = dc.local_path(path, file_size);
+        if let Some((dc, local)) = self.disk_entry(path, file_size) {
             if let Some(bytes) = read_whole_local(&local, file_size).await {
                 tracing::debug!(path, file_size, "Iceberg disk-cache hit (whole file)");
                 return Ok(bytes);
@@ -1317,12 +1356,15 @@ mod tests {
             cache: &cache,
             dir: &dir,
             scope: &shared,
+            table: None,
         };
         // The same source path at a different size maps to a different cache
         // file, so a hit can never serve bytes of the wrong length.
         assert_ne!(
-            dc.local_path("s3://b/f.parquet", 100),
-            dc.local_path("s3://b/f.parquet", 200)
+            dc.local_path("s3://b/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet", 100)
+                .unwrap(),
+            dc.local_path("s3://b/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet", 200)
+                .unwrap()
         );
     }
 
@@ -1335,13 +1377,15 @@ mod tests {
             cache: &cache,
             dir: &dir,
             scope: &shared,
+            table: None,
         };
-        let src = "s3://b/f.parquet";
-        assert!(dc.valid_local(src, 4).is_none(), "absent file is not valid");
-        std::fs::write(dc.local_path(src, 4), b"abcd").unwrap();
-        assert!(dc.valid_local(src, 4).is_some(), "exact size is a hit");
+        let src = "s3://b/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet";
+        let at = |size| dc.local_path(src, size).unwrap();
+        assert!(!holds_whole_file(&at(4), 4), "absent file is not valid");
+        std::fs::write(at(4), b"abcd").unwrap();
+        assert!(holds_whole_file(&at(4), 4), "exact size is a hit");
         assert!(
-            dc.valid_local(src, 5).is_none(),
+            !holds_whole_file(&at(5), 5),
             "a different expected size names a different (absent) path"
         );
     }
@@ -1357,21 +1401,32 @@ mod tests {
             cache: &cache,
             dir: &dir,
             scope: &shared,
+            table: None,
         };
-        let h = xxhash_rust::xxh64::xxh64(b"s3://b/data/f.parquet", 0);
+        let h = xxhash_rust::xxh64::xxh64(
+            b"s3://b/data/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet",
+            0,
+        );
         assert_eq!(
-            dc.local_path("s3://b/data/f.parquet", 4096),
-            dir.join(format!("iceberg-{h:016x}-4096.parquet"))
+            dc.local_path(
+                "s3://b/data/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet",
+                4096
+            ),
+            Some(dir.join(format!("iceberg-{h:016x}-4096.parquet")))
         );
         let scoped = StorageScope::of(&[("kind", "google"), ("principal", "a@p.iam")]);
         let dc = DiskCacheRef {
             cache: &cache,
             dir: &dir,
             scope: &scoped,
+            table: None,
         };
         assert_ne!(
-            dc.local_path("s3://b/data/f.parquet", 4096),
-            dir.join(format!("iceberg-{h:016x}-4096.parquet"))
+            dc.local_path(
+                "s3://b/data/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet",
+                4096
+            ),
+            Some(dir.join(format!("iceberg-{h:016x}-4096.parquet")))
         );
     }
 
@@ -1418,7 +1473,7 @@ mod tests {
         let dir = fresh_cache_dir("cross_identity");
         let cache = DiskArtifactCache::for_dir(&dir);
         let footers = ParquetFooterCache::new(8);
-        let path = "gs://lake/data/f.parquet";
+        let path = "gs://lake/data/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet";
         let alice = StorageScope::of(&[("kind", "google"), ("principal", "alice@p.iam")]);
         let bob = StorageScope::of(&[("kind", "google"), ("principal", "bob@p.iam")]);
         let alice_store = GatedSource::new(b'A', 64);
@@ -1483,7 +1538,7 @@ mod tests {
         let dir = fresh_cache_dir("cross_identity_fill");
         let cache = DiskArtifactCache::for_dir(&dir);
         let footers = Arc::new(ParquetFooterCache::new(8));
-        let path = "gs://lake/data/held.parquet";
+        let path = "gs://lake/data/held-6f7ca784-ea3b-46e0-9dfa-5f2a72a28851.parquet";
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let mut alice_store = GatedSource::new(b'A', 64);
         alice_store.gate = Some(Arc::clone(&gate));
@@ -1516,6 +1571,93 @@ mod tests {
 
         gate.add_permits(1);
         assert!(alice_fill.await.unwrap().iter().all(|b| *b == b'A'));
+    }
+
+    /// A table deleted and written again at its location can reuse a data
+    /// file's name, and its size, for other bytes. A name without a UUID is
+    /// cached only within the table that lists it, so the new table is never
+    /// handed the old one's bytes; read without its table, it is not cached.
+    #[tokio::test]
+    async fn a_reused_file_name_is_cached_only_within_its_table() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = fresh_cache_dir("reused_name");
+        let cache = DiskArtifactCache::for_dir(&dir);
+        let footers = ParquetFooterCache::new(8);
+        let scope = StorageScope::shared();
+        let path = "file:///w/db/people/data/part-00000.parquet";
+        let read = |store: &GatedSource, table: Option<&'static str>| {
+            let store = store.clone();
+            let (footers, cache, dir, scope) = (&footers, &cache, &dir, &scope);
+            async move {
+                SendParquetReader::with_caches(&store, footers, cache, dir, scope)
+                    .in_table(table)
+                    .try_whole_bytes_no_footer(path, 64)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        let first = GatedSource::new(b'A', 64);
+        assert!(read(&first, Some("table-1"))
+            .await
+            .iter()
+            .all(|b| *b == b'A'));
+        assert!(read(&first, Some("table-1"))
+            .await
+            .iter()
+            .all(|b| *b == b'A'));
+        assert_eq!(first.reads.load(SeqCst), 1, "kept within its own table");
+
+        // The table written again: same path, same size, other bytes.
+        let second = GatedSource::new(b'B', 64);
+        assert!(
+            read(&second, Some("table-2"))
+                .await
+                .iter()
+                .all(|b| *b == b'B'),
+            "the new table was handed the bytes of the table it replaced"
+        );
+        assert_eq!(second.reads.load(SeqCst), 1);
+
+        // Without its table the file is read from the store every time.
+        let unplaced = GatedSource::new(b'C', 64);
+        for _ in 0..2 {
+            assert!(read(&unplaced, None).await.iter().all(|b| *b == b'C'));
+        }
+        assert_eq!(unplaced.reads.load(SeqCst), 2, "never cached");
+    }
+
+    /// The footer cache keys a file whose name is not unique within its
+    /// table, and does not keep it when the table is not known.
+    #[tokio::test]
+    async fn a_reused_file_names_footer_is_cached_only_within_its_table() {
+        let source = InMemorySource {
+            bytes: multitype_parquet(),
+        };
+        let size = source.bytes.len() as u64;
+        let footers = ParquetFooterCache::new(8);
+        let path = "file:///w/db/people/data/part-00000.parquet";
+
+        SendParquetReader::with_cache(&source, &footers)
+            .read_metadata(path)
+            .await
+            .unwrap();
+        assert!(
+            footers.get(path, size).await.is_none(),
+            "kept without a table"
+        );
+
+        SendParquetReader::with_cache(&source, &footers)
+            .in_table(Some("table-1"))
+            .read_metadata(path)
+            .await
+            .unwrap();
+        let within = TableFileKey::of(path, Some("table-1")).unwrap();
+        assert!(footers.get(within.as_str(), size).await.is_some());
+        assert!(footers.get(path, size).await.is_none());
+        let other = TableFileKey::of(path, Some("table-2")).unwrap();
+        assert!(footers.get(other.as_str(), size).await.is_none());
     }
 
     /// A store that refuses the object with `refusal` (a 403's denial, a
@@ -1585,7 +1727,7 @@ mod tests {
         let cache = DiskArtifactCache::for_dir(&dir);
         let footers = Arc::new(ParquetFooterCache::new(8));
         let scope = StorageScope::shared();
-        let path = "gs://lake/data/small.parquet";
+        let path = "gs://lake/data/small-c2852ed8-7594-407b-9b93-20238dcdfef2.parquet";
 
         // One reader: the fill's leader gets the store's own error back.
         let store = Refusing {
@@ -1689,7 +1831,7 @@ mod tests {
             }
         }
 
-        let path = "gs://lake/data/f.parquet";
+        let path = "gs://lake/data/f-04a19799-3782-4e94-86ab-2fad4579b3ba.parquet";
         let footers = ParquetFooterCache::new(8);
         // Another identity read (and cached) the footer.
         let allowed = InMemorySource {

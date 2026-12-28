@@ -503,6 +503,9 @@ are outside it by design:
   graph-source definitions including their configuration (for example a BM25
   index's query, or an Iceberg or R2RML source's settings). They hold no
   flakes or commit data.
+- **An unencrypted backup repository.** [`fluree backup`](../cli/backup.md#encryption)
+  encrypts a repository under a key of its own. It writes an encrypted
+  cluster's data into one without a key only with `--allow-plaintext`.
 - **The Raft log and snapshots.** Under Raft the same state is also in each
   node's Raft log and snapshots under `--raft-storage-path`, which Fluree does
   not encrypt. Transactions and commits are written to the encrypted storage
@@ -741,6 +744,7 @@ Follow the same export/import process, but configure without an encryption key.
 ## Related Documentation
 
 - [`fluree encryption`](../cli/encryption.md) - Key rotation commands
+- [`fluree backup`](../cli/backup.md#encryption) - Encrypted backup repositories
 - [Storage Modes](../operations/storage.md) - Storage backend configuration
 - [Configuration](../operations/configuration.md) - General configuration reference
 - [Policy Model](policy-model.md) - Access control and authorization

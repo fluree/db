@@ -345,6 +345,11 @@ impl<'e, E: IriEncoder + ?Sized> FootprintWalker<'e, E> {
                     };
                     self.read_patterns(patterns, &scope);
                 }
+                // Tagged when a query's dataset is resolved, which a rule body
+                // never is.
+                Pattern::Lookup(block) => {
+                    self.read_patterns(&block.patterns, &GraphScope::AnyNamed);
+                }
                 Pattern::EdgeAnnotation { edge, body, .. } => {
                     self.read_triple(edge, graph);
                     self.read(graph, PredicateFootprint::Reifier);

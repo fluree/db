@@ -377,6 +377,8 @@ pub enum GraphSourceType {
     Sql,
     /// R2RML mapping over Delta Lake tables
     Delta,
+    /// Mapping over a JSON API, asked about one subject at a time
+    Api,
     /// Unknown/custom graph source type
     Unknown(String),
 }
@@ -391,7 +393,8 @@ impl GraphSourceType {
             GraphSourceType::R2rml
             | GraphSourceType::Iceberg
             | GraphSourceType::Sql
-            | GraphSourceType::Delta => GraphSourceKind::Mapped,
+            | GraphSourceType::Delta
+            | GraphSourceType::Api => GraphSourceKind::Mapped,
             GraphSourceType::Unknown(_) => GraphSourceKind::Index, // default assumption
         }
     }
@@ -409,6 +412,7 @@ impl GraphSourceType {
             GraphSourceType::Iceberg => "f:IcebergMapping".to_string(),
             GraphSourceType::Sql => "f:SqlMapping".to_string(),
             GraphSourceType::Delta => "f:DeltaMapping".to_string(),
+            GraphSourceType::Api => "f:ApiMapping".to_string(),
             GraphSourceType::Unknown(s) => s.clone(),
         }
     }
@@ -427,6 +431,7 @@ impl GraphSourceType {
             "f:IcebergMapping" => GraphSourceType::Iceberg,
             "f:SqlMapping" => GraphSourceType::Sql,
             "f:DeltaMapping" => GraphSourceType::Delta,
+            "f:ApiMapping" => GraphSourceType::Api,
             // Full IRI forms
             ns_types::BM25_INDEX => GraphSourceType::Bm25,
             ns_types::HNSW_INDEX => GraphSourceType::Vector,
@@ -435,6 +440,7 @@ impl GraphSourceType {
             ns_types::ICEBERG_MAPPING => GraphSourceType::Iceberg,
             ns_types::SQL_MAPPING => GraphSourceType::Sql,
             ns_types::DELTA_MAPPING => GraphSourceType::Delta,
+            ns_types::API_MAPPING => GraphSourceType::Api,
             _ => GraphSourceType::Unknown(s.to_string()),
         }
     }

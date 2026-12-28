@@ -19,6 +19,8 @@ mod it_import_ndjson;
 mod it_import_ns_split_mode;
 #[path = "it_import_pooled_graphs.rs"]
 mod it_import_pooled_graphs;
+#[path = "it_import_prelude_namespaces.rs"]
+mod it_import_prelude_namespaces;
 #[path = "it_import_remote.rs"]
 mod it_import_remote;
 #[path = "it_import_skolem.rs"]

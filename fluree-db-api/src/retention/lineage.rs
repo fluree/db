@@ -40,10 +40,16 @@ const READ_ATTEMPTS: usize = 4;
 
 fn checkpoint_prefix(storage: &dyn Storage, lineage: &ContentId) -> String {
     format!(
-        "fluree:{}://{CHECKPOINT_DIR}/{}/",
+        "fluree:{}://{}",
         storage.storage_method(),
-        lineage.address_digest()
+        journal_key_prefix(lineage)
     )
+}
+
+/// The storage key prefix of `lineage`'s journal checkpoint objects. Each
+/// object is named by the SHA-256 of its bytes.
+pub fn journal_key_prefix(lineage: &ContentId) -> String {
+    format!("{CHECKPOINT_DIR}/{}/", lineage.address_digest())
 }
 
 impl Fluree {

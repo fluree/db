@@ -121,7 +121,7 @@ impl ServiceOperator {
     /// - `fluree:ledger:orders:main` → `"orders:main"`
     /// - `fluree:ledger:orders:dev` → `"orders:dev"`
     /// - `fluree:ledger:urn:fluree:orders:dev` → `"orders:dev"`
-    fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
+    pub(crate) fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
         let rest = endpoint.strip_prefix(FLUREE_LEDGER_PREFIX)?;
         let address = LedgerRef::parse(rest).ok()?;
         address.is_bare().then(|| address.into_id().to_string())
@@ -279,6 +279,8 @@ impl ServiceOperator {
             Err(e) => return Err(e),
         }
 
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
+
         loop {
             let batch = match inner.next_batch(ctx_to_use).await {
                 Ok(Some(b)) => b,
@@ -350,7 +352,7 @@ impl ServiceOperator {
                             .get(inner_row_idx, *var)
                             .cloned()
                             .unwrap_or(Binding::Unbound);
-                        merged_row.push(crossing.leave(binding)?);
+                        merged_row.push(entry.binding(crossing.leave(binding)?));
                     }
                 }
 

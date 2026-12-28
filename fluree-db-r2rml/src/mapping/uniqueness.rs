@@ -269,7 +269,7 @@ impl TriplesMap {
         }
         match sm.source() {
             SubjectSource::Column(column) => SubjectKeyProof::KeyWithin(vec![column.to_string()]),
-            SubjectSource::Template(template) if template_is_injective(template) => {
+            SubjectSource::Template(template) if template_is_injective(template, sm.iri_escape) => {
                 // The columns the expansion actually reads, from the template
                 // itself rather than the cached list beside it.
                 SubjectKeyProof::KeyWithin(super::extract_template_columns(template))

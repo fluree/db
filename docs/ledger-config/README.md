@@ -181,7 +181,7 @@ GRAPH <urn:fluree:mydb:main#config> {
 }
 ```
 
-The sensitive graph requires policy rules and cannot be overridden at query time. All other graphs remain open.
+The sensitive graph requires policy rules and cannot be overridden at query time. All other graphs remain open. The graph's policy applies however a query reaches it: by its address, in `from` / `from-named`, through a `GRAPH` pattern, or as part of the union default graph. See [Multi-graph queries](../security/policy-in-queries.md#multi-graph-queries).
 
 ## Troubleshooting
 

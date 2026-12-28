@@ -12,7 +12,8 @@ use std::sync::Arc;
 use fluree_db_core::LedgerSnapshot;
 use fluree_db_r2rml::mapping::{CompiledR2rmlMapping, TriplesMap};
 use fluree_db_r2rml::materialize::{
-    materialize_object_from_batch, materialize_subject_from_batch, reverse_subject_template,
+    expand_template, materialize_object_from_batch, materialize_subject_from_batch,
+    reverse_subject_template,
 };
 use fluree_db_tabular::plan::{Literal, OutputCol};
 use fluree_db_tabular::{BatchSchema, Column, ColumnBatch, FieldInfo};
@@ -300,7 +301,8 @@ pub(crate) fn seed_values(
         } => {
             let iri = iri_of_binding(binding, snapshot)?;
             let keys = reverse_subject_template(template, &iri)?;
-            cols.iter()
+            let literals = cols
+                .iter()
                 .zip(types)
                 .map(|(c, ty)| {
                     keys.iter()
@@ -308,7 +310,12 @@ pub(crate) fn seed_values(
                         .filter(|(_, raw)| key_fits(*ty, raw))
                         .map(|(_, raw)| Literal::TemplateKey(raw.clone()))
                 })
-                .collect()
+                .collect::<Option<Vec<_>>>()?;
+            // `%41da` reverses to the key of a row whose IRI is `Ada`. Sent,
+            // it would fetch a row this one does not join.
+            let values = keys.into_iter().map(|(col, raw)| (col, Some(raw)));
+            let rendered = expand_template(template, &values.collect()).ok()?;
+            (rendered == iri).then_some(literals)
         }
         KeyShape::Column { class, .. } => match class {
             RdfClass::Iri => iri_of_binding(binding, snapshot).map(|i| vec![Literal::Str(i)]),

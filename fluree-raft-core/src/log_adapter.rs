@@ -131,6 +131,10 @@ fn resolve_range<RB: RangeBounds<u64>>(range: &RB) -> std::ops::Range<u64> {
 
 // === Adapter ===
 
+/// Most entry payload one replication batch carries, unless a single entry
+/// is larger: see [`LogAdapter::with_batch_bytes`].
+pub const APPEND_BATCH_BYTES: u64 = 512 * 1024;
+
 /// openraft log-storage adapter wrapping an `Arc<S: RaftStorage>`.
 ///
 /// Clone-friendly so it can satisfy both the `RaftLogStorage` trait
@@ -141,6 +145,7 @@ where
     S: RaftStorage,
 {
     storage: Arc<S>,
+    batch_bytes: u64,
     /// `C` appears only in the trait impls, never in a field.
     _config: PhantomData<C>,
 }
@@ -153,8 +158,22 @@ where
     pub fn new(storage: Arc<S>) -> Self {
         Self {
             storage,
+            batch_bytes: APPEND_BATCH_BYTES,
             _config: PhantomData,
         }
+    }
+
+    /// Cap each replication batch at `max_bytes` of entry payload.
+    ///
+    /// openraft sends a batch as one append-entries request, gives it
+    /// `heartbeat_interval` (50 ms by default) to be answered, and on a
+    /// timeout or a refusal sends the same batch again, never a smaller one.
+    /// A batch too large to cross in that time, or over the peer's body
+    /// limit, would stop that follower for good, so batches are bounded by
+    /// bytes here rather than by `max_payload_entries` alone.
+    pub fn with_batch_bytes(mut self, max_bytes: u64) -> Self {
+        self.batch_bytes = max_bytes;
+        self
     }
 
     fn log(&self) -> &S::LogStore {
@@ -172,6 +191,7 @@ where
     fn clone(&self) -> Self {
         Self {
             storage: Arc::clone(&self.storage),
+            batch_bytes: self.batch_bytes,
             _config: PhantomData,
         }
     }
@@ -188,12 +208,31 @@ where
     ) -> Result<Vec<Entry<C>>, StorageError<NodeId>> {
         let range = resolve_range(&range);
         let raw = self.log().read_range(range).await.map_err(read_log_err)?;
-        let mut entries = Vec::with_capacity(raw.len());
-        for raw_entry in raw {
-            entries.push(deserialize_entry(&raw_entry.payload).map_err(read_log_err)?);
-        }
-        Ok(entries)
+        decode_entries(&raw).map_err(read_log_err)
     }
+
+    /// The batch replication sends: as many entries from `start` as fit
+    /// the batch budget, and always the first.
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Entry<C>>, StorageError<NodeId>> {
+        let raw = self
+            .log()
+            .read_range_within(start..end, self.batch_bytes)
+            .await
+            .map_err(read_log_err)?;
+        decode_entries(&raw).map_err(read_log_err)
+    }
+}
+
+fn decode_entries<C: FlureeRaftConfig>(
+    raw: &[OurLogEntry],
+) -> Result<Vec<Entry<C>>, postcard::Error> {
+    raw.iter()
+        .map(|entry| deserialize_entry(&entry.payload))
+        .collect()
 }
 
 impl<C, S> RaftLogStorage<C> for LogAdapter<C, S>
@@ -310,6 +349,41 @@ mod tests {
             SnapshotData = Cursor<Vec<u8>>,
             AsyncRuntime = openraft::TokioRuntime,
     );
+
+    /// Replication batches are bounded by bytes, not only by openraft's
+    /// entry count, and always carry at least one entry.
+    #[tokio::test]
+    async fn a_replication_batch_is_bounded_by_bytes() {
+        let storage = Arc::new(MemoryRaftStorage::new());
+        let entries: Vec<OurLogEntry> = (1..=10)
+            .map(|index| {
+                let entry = Entry::<TestConfig> {
+                    log_id: LogId {
+                        leader_id: CommittedLeaderId::new(1, 0),
+                        index,
+                    },
+                    payload: openraft::EntryPayload::Normal("x".repeat(4 * 1024)),
+                };
+                OurLogEntry {
+                    log_id: from_openraft_log_id(entry.log_id),
+                    payload: serialize_entry(&entry).unwrap(),
+                }
+            })
+            .collect();
+        storage.log().append(&entries).await.unwrap();
+
+        let batch = |max_bytes| {
+            let mut adapter =
+                LogAdapter::<TestConfig, _>::new(Arc::clone(&storage)).with_batch_bytes(max_bytes);
+            async move {
+                let got = adapter.limited_get_log_entries(3, 11).await.unwrap();
+                got.iter().map(|e| e.log_id.index).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(batch(10 * 1024).await, [3, 4], "two 4 KiB entries fit");
+        assert_eq!(batch(1).await, [3], "one entry, whatever its size");
+        assert_eq!(batch(u64::MAX).await, (3..11).collect::<Vec<_>>());
+    }
 
     #[test]
     fn log_id_round_trip() {

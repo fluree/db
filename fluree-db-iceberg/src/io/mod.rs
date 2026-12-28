@@ -14,6 +14,7 @@ pub mod file_storage;
 #[cfg(feature = "aws")]
 pub mod gcs;
 pub mod location;
+pub mod name_identity;
 pub mod parquet;
 #[cfg(feature = "aws")]
 pub mod scope;
@@ -28,6 +29,7 @@ pub(crate) mod arrow_reader;
 
 pub use batch::{BatchSchema, Column, ColumnBatch, FieldInfo, FieldType};
 pub use file_storage::FileIcebergStorage;
+pub use name_identity::{name_is_unique, TableFileKey};
 pub use storage::{IcebergStorage, MemoryStorage, RangeOnlyStorage, SendIcebergStorage};
 
 #[cfg(feature = "aws")]

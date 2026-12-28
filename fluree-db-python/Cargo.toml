@@ -57,7 +57,7 @@ fluree-graph-ir = { path = "../fluree-graph-ir", optional = true }
 toml = { version = "0.8", optional = true }
 ureq = { version = "3", features = ["json"], optional = true }
 # The engine features the CLI ships with (fluree-db-cli's default set, less
-# its server): S3/DynamoDB storage, SHACL, Iceberg / SQL / Delta graph
+# its server): S3/DynamoDB storage, SHACL, Iceberg / SQL / Delta / API graph
 # sources, and GraphQL.
 fluree-db-api = { path = "../fluree-db-api", features = [
     "native",
@@ -66,6 +66,7 @@ fluree-db-api = { path = "../fluree-db-api", features = [
     "iceberg",
     "sql",
     "delta",
+    "http",
     "graphql",
 ], optional = true }
 fluree-db-core = { path = "../fluree-db-core", optional = true }

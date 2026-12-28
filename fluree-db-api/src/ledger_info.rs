@@ -624,7 +624,7 @@ pub async fn build_ledger_info_with_options<S: Storage + Clone>(
     let schema_index = ledger
         .snapshot
         .schema
-        .as_ref()
+        .as_deref()
         .map(build_schema_index)
         .unwrap_or_default();
 
@@ -1460,6 +1460,7 @@ pub fn graph_source_type_label(source_type: &GraphSourceType) -> String {
         GraphSourceType::Iceberg => "Iceberg".to_string(),
         GraphSourceType::Sql => "SQL".to_string(),
         GraphSourceType::Delta => "Delta".to_string(),
+        GraphSourceType::Api => "API".to_string(),
         GraphSourceType::Unknown(s) => format!("Unknown({s})"),
     }
 }

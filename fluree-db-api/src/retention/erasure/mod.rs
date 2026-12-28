@@ -33,6 +33,7 @@ pub(crate) mod index;
 mod members;
 mod ownership;
 pub(crate) mod purge;
+pub mod records;
 mod request;
 pub(crate) mod transfer;
 mod worker;
@@ -465,6 +466,12 @@ impl ErasureJob {
     /// effective: a purge plans only these.
     pub fn purge_ready(&self, clustered: bool) -> bool {
         self.purge_pending() && (!clustered || self.effective_ms().is_some())
+    }
+
+    /// No index or schedule of the shared storage holds what it removed.
+    pub fn storage_purged(&self) -> bool {
+        self.stage == ErasureStage::Purged
+            || self.purge.as_ref().is_some_and(|p| p.storage_ms.is_some())
     }
 
     /// Purged or refused: nothing left to do.
