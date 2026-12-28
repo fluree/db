@@ -101,6 +101,7 @@ pub(crate) fn late_materialized_object_binding(
             sid: Sid::new(0, format!("_:b{o_key}")),
             t: Some(t),
             op,
+            home: None,
         }),
         // Every string-dictionary datatype shares one `o_key` — the interned
         // lexical form — so the datatype is the whole of a string literal's
@@ -241,11 +242,11 @@ pub(crate) fn late_materialized_object_binding(
 /// nodes follow the same rule: the index stores a blank node as a subject,
 /// so its decoded `Sid` resolves to the id its encoded form carries.
 ///
-/// Returns `None` when the binding is already canonical or has no encoded
 /// An `Iri` or `IriMatch` neither dictionary holds has no id, and takes the
 /// `Sid` the ledger codes it by: the form a decoded producer (VALUES, a block
 /// over another ledger) binds the same IRI in.
 ///
+/// Returns `None` when the binding is already canonical or has no encoded
 /// equivalent: neither of [`TermDicts`]' dictionaries holds the value, or its
 /// datatype stays materialized on every lane. That is sound because every
 /// lane, a batched one with novelty pending included, assigns ids from those
@@ -660,7 +661,6 @@ pub(crate) fn canonical_iri_id(binding: &Binding, dicts: TermDicts<'_>) -> Optio
     }
 }
 
-fn is_xsd(dt: &Sid, name: &str) -> bool {
 /// The `Sid` the ledger codes a binding's IRI by, for one that carries the
 /// IRI (`Iri`, `IriMatch`). An IRI no dictionary holds keys by it, so that it
 /// meets the same IRI bound as a `Sid`.
@@ -672,6 +672,7 @@ pub(crate) fn coded_iri(binding: &Binding, dicts: TermDicts<'_>) -> Option<Sid> 
     }
 }
 
+fn is_xsd(dt: &Sid, name: &str) -> bool {
     dt.namespace_code == fluree_vocab::namespaces::XSD && dt.name.as_ref() == name
 }
 
@@ -1165,7 +1166,12 @@ pub(crate) fn materialized_object_binding(
     op: Option<bool>,
 ) -> Binding {
     match val {
-        FlakeValue::Ref(sid) => Binding::Sid { sid, t, op },
+        FlakeValue::Ref(sid) => Binding::Sid {
+            sid,
+            t,
+            op,
+            home: None,
+        },
         other => {
             let dtc = match store.resolve_lang_tag(o_type).map(Arc::from) {
                 Some(lang) => DatatypeConstraint::LangTag(lang),

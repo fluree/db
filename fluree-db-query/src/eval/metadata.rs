@@ -307,6 +307,7 @@ fn lookup_ref_objects(
                 sid: subject.clone(),
                 t: None,
                 op: None,
+                home: None,
             },
             ctx,
             store,

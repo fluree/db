@@ -1967,7 +1967,7 @@ impl<'a> ExecutionContext<'a> {
 
     /// Whether a namespace-neutral term (an `IriMatch`) that reaches this
     /// scope is brought into the primary ledger's terms
-    /// (`dataset_operator::into_primary_terms`): a scope that holds them
+    /// (`dataset_operator::ScopeEntry`): a scope that holds them
     /// ([`Self::holds_primary_terms`]) in a dataset that spans ledgers. A
     /// producer of such terms there (a search hit, a `GRAPH` or `SERVICE`
     /// body over another ledger) hands them on that way.
@@ -2051,7 +2051,7 @@ impl<'a> ExecutionContext<'a> {
     /// scope can hold its own: a scope over another ledger is neutral, its
     /// rows are stamped on the way in (`dataset_operator::stamp_seed_row`)
     /// and brought back into these terms on the way out
-    /// (`dataset_operator::into_primary_terms`).
+    /// (`dataset_operator::ScopeEntry`).
     pub fn holds_primary_terms(&self) -> bool {
         let Some(ds) = self.dataset else {
             return true;

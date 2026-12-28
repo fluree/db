@@ -4839,6 +4839,7 @@ fn build_probe_object_binding(
                     sid: probe_subject_sid(store, dict_overlay, o_key_val)?,
                     t: Some(t),
                     op: None,
+                    home: None,
                 });
             }
             Binding::EncodedLit { .. } if ctx.eager_materialization => {}

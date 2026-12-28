@@ -1020,14 +1020,7 @@ impl GraphOperator {
             // columns leaving for a scope that holds the primary ledger's own
             // terms are brought into them.
             let crossing = &st.crossing;
-            let into_outer_terms = st.stamp_ledger_id.is_some() && ctx.takes_neutral_terms_home();
-            let leave = |col: Vec<Binding>| -> Vec<Binding> {
-                if into_outer_terms {
-                    crate::dataset_operator::column_into_primary_terms(col, ctx)
-                } else {
-                    col
-                }
-            };
+            let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
             // An enumerated `GRAPH ?g` run over the whole batch: the
             // `{?g → graph}` binding joins the inner solutions, as on the
             // per-row path below.
@@ -1062,13 +1055,9 @@ impl GraphOperator {
                         }
                         out = Batch::from_parts(schema, columns, len)?;
                     }
-                    if into_outer_terms {
-                        let (schema, columns, len) = out.into_parts();
-                        let columns = columns.into_iter().map(leave).collect();
-                        Batch::from_parts(schema, columns, len)?
-                    } else {
-                        out
-                    }
+                    let (schema, columns, len) = out.into_parts();
+                    let columns = columns.into_iter().map(|col| entry.column(col)).collect();
+                    Batch::from_parts(schema, columns, len)?
                 }
                 // Each row's parent columns are its parent row's, read from
                 // the parent batch as the per-row path copies its parent row;
@@ -1095,13 +1084,10 @@ impl GraphOperator {
                             .map(|i| std::mem::take(&mut inner_columns[i]))
                     };
                     let leave_owned = |col: Vec<Binding>| -> Result<Vec<Binding>> {
-                        Ok(leave(if crossing.leaves_unchanged() {
-                            col
-                        } else {
-                            col.into_iter()
-                                .map(|b| crossing.leave(b))
-                                .collect::<Result<Vec<Binding>>>()?
-                        }))
+                        if crossing.leaves_unchanged() {
+                            return Ok(col);
+                        }
+                        col.into_iter().map(|b| crossing.leave(b)).collect()
                     };
                     let columns = self
                         .schema
@@ -1130,13 +1116,7 @@ impl GraphOperator {
                                                     &mut col[at],
                                                     Binding::Unbound,
                                                 ))?;
-                                                Ok(if into_outer_terms {
-                                                    crate::dataset_operator::into_primary_terms(
-                                                        b, ctx,
-                                                    )
-                                                } else {
-                                                    b
-                                                })
+                                                Ok(entry.binding(b))
                                             }
                                             (Some(b), _) => Ok(b.clone()),
                                             (None, _) => Err(missing()),
@@ -1149,12 +1129,11 @@ impl GraphOperator {
                                 vec![name.clone(); n]
                             } else {
                                 match take(*var) {
-                                    Some(col) => leave_owned(col)?,
+                                    Some(col) => entry.column(leave_owned(col)?),
                                     None => vec![Binding::Unbound; n],
                                 }
                             })
                         })
-                            None => true,
                         .collect::<Result<Vec<Vec<Binding>>>>()?;
                     Batch::from_parts(self.schema.clone(), columns, n)?
                 }
@@ -1175,6 +1154,7 @@ impl GraphOperator {
                                 let inner = batch.get(row, *gvar);
                                 Self::joins_graph(&graph_ctx, inner, name, &st.graph_iri)?
                             }
+                            None => true,
                         };
                         if keep {
                             kept.push(row);
@@ -1198,7 +1178,7 @@ impl GraphOperator {
                                     // block's term, which leaves as its own
                                     // columns do.
                                     (Binding::Unbound, Some(col)) => {
-                                        leave(crossing.leave_column(col, Some(&kept))?)
+                                        entry.column(crossing.leave_column(col, Some(&kept))?)
                                     }
                                     // Copy the parent binding into every row.
                                     (parent, _) => vec![parent.clone(); kept.len()],
@@ -1214,7 +1194,9 @@ impl GraphOperator {
                                 vec![name.clone(); kept.len()]
                             } else {
                                 match batch.column(*var) {
-                                    Some(col) => leave(crossing.leave_column(col, Some(&kept))?),
+                                    Some(col) => {
+                                        entry.column(crossing.leave_column(col, Some(&kept))?)
+                                    }
                                     None => vec![Binding::Unbound; kept.len()],
                                 }
                             })

@@ -1159,6 +1159,7 @@ mod tests {
                 sid: sid("n1"),
                 t: None,
                 op: None,
+                home: None,
             },
             Binding::Map(vec![(
                 Arc::from("k"),

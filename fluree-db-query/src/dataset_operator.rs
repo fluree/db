@@ -29,7 +29,7 @@ use crate::binary_history::BinaryHistoryScanOperator;
 use crate::binary_scan::{schema_from_pattern_with_emit, BinaryScanOperator, EmitMask};
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
-use crate::dataset::ActiveGraphs;
+use crate::dataset::{ActiveGraphs, HomeLedger};
 use crate::error::{QueryError, Result};
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::index_scope::IndexScope;
@@ -731,36 +731,23 @@ pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> V
         .collect()
 }
 
-/// `binding`, bound in a namespace-neutral scope (a `GRAPH` or `SERVICE` body
-/// over another ledger), in the terms of the scope it leaves for, when that
-/// scope holds the primary ledger's own
-/// ([`ExecutionContext::holds_primary_terms`]): an `IriMatch` becomes the
-/// primary's `Sid` for its IRI, which is how the receiving scope's patterns,
-/// values and readers code it. Every other binding passes unchanged: a
-/// literal's datatype was re-coded into the primary's terms when it was
-/// stamped ([`stamp_provenance`]), and a raw `Iri` is the same term in every
-/// scope.
+/// How bindings made in another ledger's scope enter the scope of `ctx`: the
+/// one way out for every producer of them (a `GRAPH` or `SERVICE` body, a
+/// search hit, a source's answers).
+///
+/// A scope that holds the primary ledger's own terms
+/// ([`ExecutionContext::takes_neutral_terms_home`]) takes an `IriMatch` as the
+/// primary's `Sid` for its IRI, which is how the scope's patterns, values and
+/// readers code it, with the ledger it came from beside it
+/// ([`HomeLedger`]). Every other binding passes unchanged: a literal's
+/// datatype was re-coded into the primary's terms when it was stamped
+/// ([`stamp_provenance`]), and an equality surface meets a raw `Iri` with a
+/// `Sid` itself (`object_binding::encoded_equivalent`). Any other scope takes
+/// every binding as it is.
 ///
 /// An IRI the primary's namespace table has no prefix for encodes whole, as
 /// the primary's own readers encode it, so it meets no stored subject there:
 /// the primary holds no such IRI.
-pub(crate) fn into_primary_terms(binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
-    PrimaryCoding::default().recode(binding, ctx)
-}
-
-/// [`into_primary_terms`] for each binding of `column`, which re-codes
-/// nothing for a run of references in a namespace their ledger codes as the
-/// primary does ([`PrimaryCoding`]).
-pub(crate) fn column_into_primary_terms(
-    column: Vec<Binding>,
-    ctx: &ExecutionContext<'_>,
-) -> Vec<Binding> {
-    let mut coding = PrimaryCoding::default();
-    column.into_iter().map(|b| coding.recode(b, ctx)).collect()
-}
-
-/// [`into_primary_terms`], remembering for the namespace an `IriMatch` last
-/// came in whether its ledger codes it as the primary does.
 ///
 /// An `IriMatch` carries the `Sid` its ledger codes its IRI as. That `Sid`
 /// is the primary's own when both ledgers give its namespace code the same
@@ -770,75 +757,91 @@ pub(crate) fn column_into_primary_terms(
 /// code. Such a reference keeps its `Sid` (the IRI is checked to be that
 /// prefix and local name); every other is encoded from its IRI. A full-IRI
 /// code (`EMPTY`, `OVERFLOW`) is never taken as alike: the primary may hold
-/// that IRI under a namespace.
-#[derive(Default)]
-struct PrimaryCoding {
-    /// The ledger and namespace code last looked up, and the prefix both
-    /// ledgers give that code when they code it alike.
-    last: Option<(Arc<str>, u16, Option<String>)>,
+/// that IRI under a namespace. What was last looked up is kept, so a run of
+/// references in one namespace looks it up once.
+pub(crate) struct ScopeEntry<'c, 'a> {
+    primary: Option<&'c ExecutionContext<'a>>,
+    last: Option<SourceCoding>,
 }
 
-impl PrimaryCoding {
-    fn recode(&mut self, binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
-        match binding {
-            Binding::IriMatch {
-                iri,
-                primary_sid,
-                ledger_alias,
-            } => {
-                let primary = ctx.original_snapshot;
-                // Coded in the primary's ledger already: its namespace codes
-                // are the primary's at any time.
-                if ledger_alias.as_ref() == primary.ledger_id.as_str() {
-                    return Binding::sid(primary_sid);
-                }
-                if let Some(prefix) =
-                    self.shared_prefix(&ledger_alias, primary_sid.namespace_code, ctx)
-                {
-                    let name: &str = &primary_sid.name;
-                    if iri.len() == prefix.len() + name.len()
-                        && iri.starts_with(prefix)
-                        && iri.ends_with(name)
-                    {
-                        return Binding::sid(primary_sid);
-                    }
-                }
-                match primary.encode_iri(&iri) {
-                    Some(sid) => Binding::sid(sid),
-                    None => Binding::Iri(iri),
-                }
-            }
-            other => other,
+/// A namespace code of a source ledger, as [`ScopeEntry`] last looked it up.
+struct SourceCoding {
+    ledger: Arc<str>,
+    ns_code: u16,
+    /// The prefix both ledgers give the code, when they code it alike.
+    shared_prefix: Option<String>,
+    home: Option<HomeLedger>,
+}
+
+impl<'c, 'a> ScopeEntry<'c, 'a> {
+    pub(crate) fn of(ctx: &'c ExecutionContext<'a>) -> Self {
+        Self {
+            primary: ctx.takes_neutral_terms_home().then_some(ctx),
+            last: None,
         }
     }
 
-    /// The prefix `ledger` and the primary both give `ns_code`, when they
-    /// code it alike (see the type's doc).
-    fn shared_prefix(
+    pub(crate) fn column(&mut self, column: Vec<Binding>) -> Vec<Binding> {
+        if self.primary.is_none() {
+            return column;
+        }
+        column.into_iter().map(|b| self.binding(b)).collect()
+    }
+
+    pub(crate) fn binding(&mut self, binding: Binding) -> Binding {
+        let Some(ctx) = self.primary else {
+            return binding;
+        };
+        let Binding::IriMatch {
+            iri,
+            primary_sid,
+            ledger_alias,
+        } = binding
+        else {
+            return binding;
+        };
+        let primary = ctx.original_snapshot;
+        // Coded in the primary's ledger already: its namespace codes are the
+        // primary's at any time.
+        if ledger_alias.as_ref() == primary.ledger_id.as_str() {
+            return Binding::sid(primary_sid);
+        }
+        let source = self.source(ctx, &ledger_alias, primary_sid.namespace_code);
+        let name: &str = &primary_sid.name;
+        let coded_alike = source.shared_prefix.as_deref().is_some_and(|prefix| {
+            iri.len() == prefix.len() + name.len() && iri.starts_with(prefix) && iri.ends_with(name)
+        });
+        let home = source.home;
+        if coded_alike {
+            return Binding::sid_from(primary_sid, home);
+        }
+        match primary.encode_iri(&iri) {
+            Some(sid) => Binding::sid_from(sid, home),
+            None => Binding::Iri(iri),
+        }
+    }
+
+    fn source(
         &mut self,
+        ctx: &ExecutionContext<'_>,
         ledger: &Arc<str>,
         ns_code: u16,
-        ctx: &ExecutionContext<'_>,
-    ) -> Option<&str> {
-        let hit = matches!(&self.last, Some((l, code, _))
-            if *code == ns_code && (Arc::ptr_eq(l, ledger) || l == ledger));
+    ) -> &SourceCoding {
+        let hit = self.last.as_ref().is_some_and(|last| {
+            last.ns_code == ns_code && (Arc::ptr_eq(&last.ledger, ledger) || last.ledger == *ledger)
+        });
         if !hit {
-            self.last = Some((
-                Arc::clone(ledger),
-                ns_code,
-                Self::look_up_shared_prefix(ledger, ns_code, ctx),
-            ));
+            self.last = None;
         }
-        self.last
-            .as_ref()
-            .and_then(|(_, _, prefix)| prefix.as_deref())
+        self.last.get_or_insert_with(|| SourceCoding {
+            ledger: Arc::clone(ledger),
+            ns_code,
+            shared_prefix: Self::shared_prefix(ctx, ledger, ns_code),
+            home: ctx.dataset.and_then(|ds| ds.ledgers().home(ledger)),
+        })
     }
 
-    fn look_up_shared_prefix(
-        ledger: &str,
-        ns_code: u16,
-        ctx: &ExecutionContext<'_>,
-    ) -> Option<String> {
+    fn shared_prefix(ctx: &ExecutionContext<'_>, ledger: &str, ns_code: u16) -> Option<String> {
         use fluree_vocab::namespaces::{EMPTY, OVERFLOW};
         if ns_code == EMPTY || ns_code == OVERFLOW {
             return None;
