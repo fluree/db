@@ -278,24 +278,17 @@ pub fn assert_scoped_subscribers_use_the_floor(workspace_root: &str) {
         ".set_default()",
     ];
     let root = Path::new(workspace_root);
-    let manifest: toml::Value = fs::read_to_string(root.join("Cargo.toml"))
-        .expect("read workspace Cargo.toml")
-        .parse()
-        .expect("parse workspace Cargo.toml");
-    let members = manifest
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-        .expect("workspace.members");
     let mut files = Vec::new();
-    for member in members.iter().filter_map(toml::Value::as_str) {
-        if member == env!("CARGO_PKG_NAME") || member.starts_with("fluree-bench") {
+    for member in workspace_member_dirs(root) {
+        let name = member.file_name().unwrap_or_default().to_string_lossy();
+        if name == env!("CARGO_PKG_NAME") || name.starts_with("fluree-bench") {
             continue;
         }
         for dir in ["src", "tests"] {
-            collect_rs_files(&root.join(member).join(dir), &mut files);
+            collect_rs_files(&member.join(dir), &mut files);
         }
     }
+    assert!(!files.is_empty(), "no source files in {workspace_root}");
     let mut direct: Vec<String> = Vec::new();
     for file in files {
         let Ok(src) = fs::read_to_string(&file) else {
@@ -317,6 +310,42 @@ pub fn assert_scoped_subscribers_use_the_floor(workspace_root: &str) {
          capture can intermittently see nothing:\n  {}",
         direct.join("\n  ")
     );
+}
+
+/// The folder of each member of the workspace whose root is `workspace_root`.
+/// A `dir/*` member is every crate in `dir`.
+///
+/// # Panics
+///
+/// Panics if the workspace `Cargo.toml` or a member folder cannot be read, or
+/// if a member is some other glob.
+pub fn workspace_member_dirs(workspace_root: &Path) -> Vec<std::path::PathBuf> {
+    let manifest: toml::Value = fs::read_to_string(workspace_root.join("Cargo.toml"))
+        .expect("read workspace Cargo.toml")
+        .parse()
+        .expect("parse workspace Cargo.toml");
+    let members = manifest
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(toml::Value::as_array)
+        .expect("workspace.members");
+    let mut dirs = Vec::new();
+    for member in members.iter().filter_map(toml::Value::as_str) {
+        if let Some(parent) = member.strip_suffix("/*") {
+            let entries = fs::read_dir(workspace_root.join(parent))
+                .unwrap_or_else(|e| panic!("read workspace members {member}: {e}"));
+            dirs.extend(
+                entries
+                    .map(|entry| entry.expect("a workspace member").path())
+                    .filter(|path| path.join("Cargo.toml").is_file()),
+            );
+        } else {
+            assert!(!member.contains('*'), "unsupported member glob {member}");
+            dirs.push(workspace_root.join(member));
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 /// Every `.rs` file below `dir`, recursively.
@@ -420,6 +449,24 @@ mod tests {
             assert!(msg.contains(site), "{site} not named in: {msg}");
         }
         assert!(!msg.contains("m/src/lib.rs:3"), "{msg}");
+    }
+
+    /// `crates/*` is every crate in `crates/`: a file there is not a member,
+    /// and the crates the guard leaves out are known by their folder's name.
+    #[test]
+    fn the_floor_guard_reads_a_member_glob() {
+        let direct = "tracing::subscriber::set_default(s);\n";
+        let workspace = Crate::new(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/README.md", ""),
+            ("crates/m/Cargo.toml", ""),
+            ("crates/m/src/lib.rs", direct),
+            ("crates/fluree-bench-x/Cargo.toml", ""),
+            ("crates/fluree-bench-x/src/lib.rs", direct),
+        ]);
+        let msg = workspace.floor_failure().expect("one direct install");
+        assert!(msg.contains("crates/m/src/lib.rs:1"), "{msg}");
+        assert!(!msg.contains("fluree-bench-x"), "{msg}");
     }
 
     #[test]

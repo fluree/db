@@ -31,45 +31,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Walk the workspace Cargo.toml at `root` and collect the set of
-/// member crate paths. A `dir/*` member is every crate in `dir`.
-fn workspace_members(root: &Path) -> Vec<PathBuf> {
-    let manifest_path = root.join("Cargo.toml");
-    let raw = std::fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
-    let parsed: toml::Value = raw
-        .parse()
-        .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
-
-    let members = parsed
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(|m| m.as_array())
-        .unwrap_or_else(|| {
-            panic!(
-                "{} does not declare [workspace] members",
-                manifest_path.display()
-            )
-        });
-
-    members
-        .iter()
-        .filter_map(|v| v.as_str())
-        .flat_map(|member| match member.strip_suffix("/*") {
-            Some(dir) => crates_in(&root.join(dir)),
-            None => vec![root.join(member)],
-        })
-        .collect()
-}
-
-fn crates_in(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.join("Cargo.toml").is_file())
-        .collect()
-}
-
 /// Crate name + list of declared bench names from a single member's
 /// Cargo.toml. Empty bench list is normal — most crates have none.
 fn crate_benches(crate_dir: &Path) -> Option<(String, Vec<String>)> {
@@ -126,7 +87,7 @@ fn workspace_reconciles_with_regression_budget() {
 
     // Build the {crate -> [bench]} map from workspace members.
     let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for member_dir in workspace_members(&root) {
+    for member_dir in fluree_test_support::workspace_member_dirs(&root) {
         let Some((crate_name, benches)) = crate_benches(&member_dir) else {
             continue;
         };

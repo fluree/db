@@ -22,6 +22,6 @@ fn every_test_file_is_reachable() {
 fn scoped_subscribers_use_the_floor() {
     fluree_test_support::assert_scoped_subscribers_use_the_floor(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/.."
+        "/../.."
     ));
 }

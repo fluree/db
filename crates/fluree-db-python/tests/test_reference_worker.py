@@ -16,7 +16,7 @@ import pytest
 import fluree
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "reference_worker"
-GUIDE = EXAMPLE.parents[2] / "docs" / "guides" / "custom-stages-python.md"
+GUIDE = EXAMPLE.parents[3] / "docs" / "guides" / "custom-stages-python.md"
 _spec = importlib.util.spec_from_file_location("reference_worker", EXAMPLE / "worker.py")
 assert _spec is not None and _spec.loader is not None
 worker = importlib.util.module_from_spec(_spec)

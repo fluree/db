@@ -10,10 +10,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn get_test_db_path() -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("test-database");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-database");
 
     if path.exists() {
         Some(path)

@@ -3370,6 +3370,7 @@ name = "fluree-bench-support"
 version = "5.0.3"
 dependencies = [
  "chrono",
+ "fluree-test-support",
  "rand 0.8.8",
  "serde",
  "serde_json",
