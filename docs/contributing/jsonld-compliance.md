@@ -1,6 +1,6 @@
 # W3C JSON-LD Compliance Testing
 
-The `testsuite-jsonld/` crate runs the W3C [json-ld-api test
+The `testsuites/jsonld/` crate runs the W3C [json-ld-api test
 suite](https://github.com/w3c/json-ld-api/tree/main/tests): its expand and
 toRdf manifests, as the test fns `jsonld_expand` and `jsonld_to_rdf`. Both
 test `fluree-graph-json-ld`:
@@ -13,13 +13,13 @@ test `fluree-graph-json-ld`:
   about what an insert writes.
 
 The crate is **excluded from the workspace**, so run cargo from inside
-`testsuite-jsonld/`. The suite is a git submodule; on a fresh clone run:
+`testsuites/jsonld/`. The suite is a git submodule; on a fresh clone run:
 
 ```bash
-git submodule update --init testsuite-jsonld/json-ld-api
+git submodule update --init testsuites/jsonld/json-ld-api
 ```
 
-## Commands (from testsuite-jsonld/)
+## Commands (from testsuites/jsonld/)
 
 | Command | Purpose |
 |---------|---------|
@@ -78,8 +78,8 @@ before its entries go in.
 ## Updating the submodule
 
 ```bash
-cd testsuite-jsonld/json-ld-api && git fetch && git checkout <commit> && cd ../..
-cd testsuite-jsonld && cargo test
+cd testsuites/jsonld/json-ld-api && git fetch && git checkout <commit> && cd ../../..
+cd testsuites/jsonld && cargo test
 ```
 
 New tests that fail need entries; tests that were removed or renamed are

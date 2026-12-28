@@ -34,7 +34,7 @@ fn run_suite(manifest_rel: &str, title: &str, report_suffix: &str) {
     let manifest = Path::new(manifest_rel);
     assert!(
         manifest.exists(),
-        "data-shapes submodule missing — run: git submodule update --init testsuite-shacl/data-shapes"
+        "data-shapes submodule missing — run: git submodule update --init testsuites/shacl/data-shapes"
     );
 
     let category_filter = std::env::var("SHACL_CATEGORY").ok();

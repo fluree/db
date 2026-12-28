@@ -10,10 +10,10 @@
 //!    `target/fluree-bench-mem/` (see [`crate::mem`]), and pipeline benches
 //!    write corpus identity + phase timings under `target/fluree-bench-meta/`
 //!    (see [`crate::meta`]).
-//! 2. `bench-baseline capture --label phase-1-pre --out bench-baselines/phase-1-pre.json`
+//! 2. `bench-baseline capture --label phase-1-pre --out tools/bench-baselines/phase-1-pre.json`
 //!    walks all three outputs into one git-stamped [`BaselineFile`].
 //! 3. After a change, rerun the benches and
-//!    `bench-baseline compare --baseline bench-baselines/phase-1-pre.json`.
+//!    `bench-baseline compare --baseline tools/bench-baselines/phase-1-pre.json`.
 //!    Each scenario present in both runs is compared against
 //!    `baseline × (1 + budget_pct/100)` using `regression-budget.json`
 //!    budgets (same machinery as [`crate::budget::check`]); the command
@@ -2824,7 +2824,7 @@ mod tests {
 
     #[test]
     fn committed_schema_1_baseline_shape_still_loads() {
-        // The exact shape of bench-baselines/guardrails-pre.json, which stays on
+        // The exact shape of tools/bench-baselines/guardrails-pre.json, which stays on
         // disk unchanged: the legacy reader is what keeps it comparable.
         let json = r#"{"schema_version":1,"label":"guardrails-pre","git_sha":"2c5162014",
             "captured_at":"2026-07-11T23:50:43.824907+00:00","profile":"quick","scale":"small",

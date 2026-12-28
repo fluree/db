@@ -39,7 +39,7 @@ Called from `parse_blank_node_label` (lexer.rs:470-474). When this backtracks,
 the top-level `next_token` `alt` (lexer.rs:188-213) has no other arm that can
 start with `_`, so the whole lexer fails with
 `unexpected character '_'`. That is exactly the reported failure on
-`testsuite-sparql/rdf-tests/sparql/sparql11/json-res/data.ttl` line 10
+`testsuites/sparql/rdf-tests/sparql/sparql11/json-res/data.ttl` line 10
 (`:s6 :p6 _:o6.`), which blocks the data load for all four json-res tests.
 
 Per the Turtle grammar, `BLANK_NODE_LABEL ::= '_:' (PN_CHARS_U | [0-9])

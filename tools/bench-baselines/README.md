@@ -1,8 +1,8 @@
 # bench-baselines
 
 Committed performance reference points for the phase gate described in
-[`BENCHMARKING.md`](../BENCHMARKING.md) ("Baselines: capture & compare")
-and [`docs/audit/2026-06-architecture-audit.md`](../docs/audit/2026-06-architecture-audit.md)
+[`BENCHMARKING.md`](../../BENCHMARKING.md) ("Baselines: capture & compare")
+and [`docs/audit/2026-06-architecture-audit.md`](../../docs/audit/2026-06-architecture-audit.md)
 (Phase 0.0).
 
 Conventions:
@@ -46,5 +46,5 @@ merge-base commit):
 
 ```bash
 cargo run -p fluree-bench-support --bin bench-baseline -- \
-    capture --label phase-1-pre --out bench-baselines/phase-1-pre.json
+    capture --label phase-1-pre --out tools/bench-baselines/phase-1-pre.json
 ```

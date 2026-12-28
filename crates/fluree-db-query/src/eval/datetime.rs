@@ -156,7 +156,7 @@ pub fn eval_tz<R: RowAccess>(
             // It is a deliberate deviation from SPARQL 1.1 §17.4.5.9, which
             // expects the source offset; the two W3C tests that pin that
             // (functions/tz-01, functions/timezone-01) are registered as
-            // not-supported in `testsuite-sparql/tests/registers/mod.rs`.
+            // not-supported in `testsuites/sparql/tests/registers/mod.rs`.
             Some(binding) if binding_is_temporal(binding, ctx) => {
                 Ok(Some(ComparableValue::String(Arc::from("Z"))))
             }

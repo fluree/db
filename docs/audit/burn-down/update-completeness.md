@@ -1,6 +1,6 @@
 # SPARQL UPDATE completeness — pre-implementation deep audit (2026-07)
 
-**Scope:** the two UPDATE registers in `testsuite-sparql/tests/registers/mod.rs` —
+**Scope:** the two UPDATE registers in `testsuites/sparql/tests/registers/mod.rs` —
 `SPARQL11_SYNTAX_UPDATE_1` (54 tests, 31 fail) and `SPARQL11_UPDATE` (157 tests,
 90 fail). The syntax-update-1 IDs appear in both registers, so the de-duplicated
 failure set is ~90 distinct tests.
@@ -70,7 +70,7 @@ by reading the actual `.ru` test files — not by trusting the register comments
    `INSERT{…}WHERE{…} ; DELETE{…}WHERE{…}` **parses the INSERT, then silently
    discards `; DELETE{…}WHERE{…}`.** The harness confirms this: it feeds the whole
    request text to one `.sparql_update(&sparql).commit()`
-   (`testsuite-sparql/src/query_handler.rs:421-437`), and the failing tests come back
+   (`testsuites/sparql/src/query_handler.rs:421-437`), and the failing tests come back
    as *evaluation mismatches*, not parse errors — proof the trailing operations were
    dropped rather than rejected.
 

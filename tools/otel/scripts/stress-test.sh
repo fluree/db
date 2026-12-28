@@ -25,7 +25,7 @@ BATCH_SIZE="${4:-500}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OTEL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-SERVER_BIN="${SERVER_BIN:-${OTEL_DIR}/../target/release/fluree-server}"
+SERVER_BIN="${SERVER_BIN:-${OTEL_DIR}/../../target/release/fluree-server}"
 FLUREE_DIR="${FLUREE_DIR:-${OTEL_DIR}/.fluree}"
 PID_FILE="${PID_FILE:-${FLUREE_DIR}/server.pid}"
 LOG_FILE="${LOG_FILE:-${FLUREE_DIR}/server.log}"

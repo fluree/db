@@ -15,7 +15,7 @@ subset passes on ingest alone (§3.4).
 
 **Method:** every claim below is grounded in the baseline error JSONs
 (`scratchpad/w3c-baseline2/sparql12_*.json`), the W3C `.rq`/`.ttl`/`.srj` files
-under `testsuite-sparql/rdf-tests/sparql/sparql12/`, and the current Rust
+under `testsuites/sparql/rdf-tests/sparql/sparql12/`, and the current Rust
 source. Where I reversed the audit's diagnosis I say so and give the evidence.
 
 ---
@@ -238,7 +238,7 @@ rows (`<<( )>>`) do not — that is the D3 decision the wave-2 doc owns.
 ### 2.3 Design: how Turtle-star should feed the reifier pipeline
 
 **Key architectural fact:** Turtle ingest is NOT the JSON-LD path.
-`insert_turtle` (`testsuite-sparql/src/query_handler.rs:149`) calls
+`insert_turtle` (`testsuites/sparql/src/query_handler.rs:149`) calls
 `fluree_graph_turtle::parse(ttl, &mut sink)` — a **streaming sink** that emits
 IR triples to a `FlakeSink`/`ImportSink` (`crates/fluree-db-transact/src/import.rs`).
 Only the JSON-LD path runs `edge_annotations::lower_edge_annotations`

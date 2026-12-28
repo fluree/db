@@ -1,9 +1,9 @@
 [submodule "testsuite-sparql/rdf-tests"]
-	path = testsuite-sparql/rdf-tests
+	path = testsuites/sparql/rdf-tests
 	url = https://github.com/w3c/rdf-tests.git
 [submodule "testsuite-shacl/data-shapes"]
-	path = testsuite-shacl/data-shapes
+	path = testsuites/shacl/data-shapes
 	url = https://github.com/w3c/data-shapes
 [submodule "testsuite-jsonld/json-ld-api"]
-	path = testsuite-jsonld/json-ld-api
+	path = testsuites/jsonld/json-ld-api
 	url = https://github.com/w3c/json-ld-api.git

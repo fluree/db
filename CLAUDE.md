@@ -26,8 +26,8 @@ Full detail: `docs/contributing/issue-linking.md`.
 
 CI is the source of truth (`.github/workflows/ci.yml`). Two things catch people out:
 
-- CI runs fmt/clippy over the workspace, and again inside each of `testsuite-sparql`,
-  `testsuite-jsonld` and `fluree-sql-bridge`, which are *excluded* from the workspace. A root
+- CI runs fmt/clippy over the workspace, and again inside each of `testsuites/sparql`,
+  `testsuites/jsonld` and `fluree-sql-bridge`, which are *excluded* from the workspace. A root
   `cargo fmt --all` never reaches them. If you touched one, format and lint inside it too.
 - Run `cargo fmt --all` **after** your last edit. A post-clippy touch-up is the usual way a PR
   arrives with a red fmt gate.

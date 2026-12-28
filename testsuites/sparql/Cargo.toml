@@ -12,13 +12,13 @@ publish = false
 
 [dependencies]
 # Fluree crates (for testing)
-fluree-db-api = { path = "../crates/fluree-db-api", features = ["native"] }
-fluree-db-sparql = { path = "../crates/fluree-db-sparql" }
-fluree-db-transact = { path = "../crates/fluree-db-transact" }
-fluree-graph-turtle = { path = "../crates/fluree-graph-turtle" }
-fluree-graph-ir = { path = "../crates/fluree-graph-ir" }
-fluree-graph-format = { path = "../crates/fluree-graph-format" }
-fluree-graph-rdfxml = { path = "../crates/fluree-graph-rdfxml" }
+fluree-db-api = { path = "../../crates/fluree-db-api", features = ["native"] }
+fluree-db-sparql = { path = "../../crates/fluree-db-sparql" }
+fluree-db-transact = { path = "../../crates/fluree-db-transact" }
+fluree-graph-turtle = { path = "../../crates/fluree-graph-turtle" }
+fluree-graph-ir = { path = "../../crates/fluree-graph-ir" }
+fluree-graph-format = { path = "../../crates/fluree-graph-format" }
+fluree-graph-rdfxml = { path = "../../crates/fluree-graph-rdfxml" }
 
 # Test infrastructure
 anyhow = "1"
@@ -36,7 +36,7 @@ path = "src/bin/run_w3c_test.rs"
 # `exclude` list and declares its own [workspace] above, so it does not inherit
 # that profile: without this line its binaries carry packed DWARF and duplicate
 # the fluree dependency tree's debug info into each one. CI builds this suite in
-# a separate cache workspace ("testsuite-sparql -> target"), so it is a second
+# a separate cache workspace ("testsuites/sparql -> target"), so it is a second
 # build tree that would otherwise miss the saving entirely.
 [profile.dev]
 split-debuginfo = "unpacked"

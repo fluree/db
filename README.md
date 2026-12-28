@@ -407,7 +407,7 @@ Hosted docs live at [labs.flur.ee/docs](https://labs.flur.ee/docs). The source i
 | [`fluree-db-doc`](crates/fluree-db-doc) | Document ingestion: a folder of documents into a structure graph with retrieval chunks and embeddings |
 | [`fluree-db-python`](crates/fluree-db-python) · [`fluree-db-wasm`](crates/fluree-db-wasm) · [`fluree-react`](fluree-react) | Python package core, browser (wasm) bindings, and React hooks for live queries |
 | [`docs/`](docs/README.md) | The documentation source, published to [fluree.github.io/db](https://fluree.github.io/db/) and embedded in the binary |
-| [`testsuite-sparql`](testsuite-sparql) · [`testsuite-shacl`](testsuite-shacl) | W3C conformance suites |
+| [`testsuites/`](testsuites) | W3C conformance suites |
 | [`contrib/`](contrib) | Community packaging (Arch Linux AUR) |
 
 ## License

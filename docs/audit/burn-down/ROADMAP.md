@@ -8,7 +8,7 @@ conflicts, shrink accounting). Parent context:
 and `docs/contributing/sparql-compliance.md` (§ Query Surface Parity — JSON-LD
 only; Cypher excluded).
 **Baseline:** branch `test/sparql-testsuite-full-coverage`, rdf-tests
-`efccbc6b8`, register `testsuite-sparql/tests/registers/mod.rs` @ 604 entries
+`efccbc6b8`, register `testsuites/sparql/tests/registers/mod.rs` @ 604 entries
 (573 unique tests; the 31 syntax-update-1 tests are double-registered).
 **Ground-truth split:** 63 not-applicable entries + 541 gap entries. The parent
 audit's "538 gaps + 67 NA" headline is stale by 4; use 63/541.

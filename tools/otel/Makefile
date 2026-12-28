@@ -5,7 +5,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 # ── Paths ────────────────────────────────────────────────────────────────────
-ROOT_DIR   := $(shell cd .. && pwd)
+ROOT_DIR   := $(shell cd ../.. && pwd)
 FLUREE_DIR := $(CURDIR)/.fluree
 STORAGE    := $(FLUREE_DIR)/storage
 GEN_DIR    := $(CURDIR)/_data/generated

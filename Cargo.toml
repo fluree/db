@@ -6,7 +6,7 @@ members = [
     # reach the image id fluree-db-erasure pins.
     "fluree-db-redaction",
 ]
-exclude = ["testsuite-sparql", "testsuite-shacl", "testsuite-jsonld", "scripts/local/load", "fluree-sql-bridge", "fluree-prover"]
+exclude = ["testsuites", "scripts/local/load", "fluree-sql-bridge", "fluree-prover"]
 
 [workspace.package]
 version = "5.0.3"

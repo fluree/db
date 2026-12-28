@@ -403,7 +403,7 @@ JSON-LD regression test authored.
   they encode the extension being removed.
 - Projection / SPARQL-JSON writer — BUG-4. Shared by all queries; keep surgical.
 - `crates/fluree-db-api/src/view/query.rs` (`validate_sparql_for_view` + a new
-  within-ledger dataset build) and `testsuite-sparql/src/query_handler.rs`
+  within-ledger dataset build) and `testsuites/sparql/src/query_handler.rs`
   (pre-load FROM-referenced files) — dataset (Option A).
 
 ### Suggested PR composition

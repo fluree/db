@@ -6,10 +6,10 @@ publish = false
 
 [dependencies]
 # Fluree crates (for testing)
-fluree-db-api = { path = "../crates/fluree-db-api", features = ["native", "shacl"] }
-fluree-db-core = { path = "../crates/fluree-db-core" }
-fluree-graph-turtle = { path = "../crates/fluree-graph-turtle" }
-fluree-graph-ir = { path = "../crates/fluree-graph-ir" }
+fluree-db-api = { path = "../../crates/fluree-db-api", features = ["native", "shacl"] }
+fluree-db-core = { path = "../../crates/fluree-db-core" }
+fluree-graph-turtle = { path = "../../crates/fluree-graph-turtle" }
+fluree-graph-ir = { path = "../../crates/fluree-graph-ir" }
 
 # Test infrastructure
 anyhow = "1"

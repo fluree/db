@@ -14,7 +14,7 @@ decision.
 ## 0. The single fact that reframes this whole cluster
 
 Both registers are **syntax** suites. The harness worker
-(`testsuite-sparql/src/bin/run_w3c_test.rs:83-116`) runs **only**
+(`testsuites/sparql/src/bin/run_w3c_test.rs:83-116`) runs **only**
 `parse_sparql()` + `validate(ast, Capabilities::default())`. **It never lowers
 to IR and never touches storage or the query engine.** A positive test passes
 iff parse+validate produce no error; a negative test passes iff they do.

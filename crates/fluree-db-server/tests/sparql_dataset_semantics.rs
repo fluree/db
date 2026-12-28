@@ -2,7 +2,7 @@
 //! (`POST /v1/fluree/query/{ledger}`).
 //!
 //! The W3C `/dataset/` conformance family drives the *embedded* engine
-//! (`testsuite-sparql/src/query_handler.rs` calls `fluree.query(&db, sparql)`),
+//! (`testsuites/sparql/src/query_handler.rs` calls `fluree.query(&db, sparql)`),
 //! so it was structurally blind to the HTTP route, which builds its own
 //! `DatasetSpec`. That gap let azure-chat#50 ship: over HTTP, `FROM NAMED`
 //! registered the ledger alias as a second named-graph key, doubling every

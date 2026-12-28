@@ -361,7 +361,7 @@ Analyzes **all traces** in an export: aggregate statistics, anomaly detection ac
 3. Click the JSON download button on a trace or search result
 4. Save to a file and pass to either skill
 
-See the [OTEL dev harness](../../otel/README.md) for running a local Jaeger instance.
+See the [OTEL dev harness](../../tools/otel/README.md) for running a local Jaeger instance.
 
 ## Related Documentation
 

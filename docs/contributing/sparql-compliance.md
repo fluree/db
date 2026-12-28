@@ -14,14 +14,14 @@ The ratio is extraordinary: ~700 lines of Rust infrastructure drive 700+ W3C tes
 
 ## Quick Start
 
-> **Important:** The `testsuite-sparql` crate is **excluded from the Cargo workspace** (see root `Cargo.toml`). You must `cd testsuite-sparql/` before running any `cargo` or `make` commands. Using `cargo test -p testsuite-sparql` from the workspace root will fail.
+> **Important:** The `testsuite-sparql` crate is **excluded from the Cargo workspace** (see root `Cargo.toml`). You must `cd testsuites/sparql/` before running any `cargo` or `make` commands. Using `cargo test -p testsuite-sparql` from the workspace root will fail.
 
-All commands below assume you are already in `testsuite-sparql/`.
+All commands below assume you are already in `testsuites/sparql/`.
 
 ### Run All Tests
 
 ```bash
-cd testsuite-sparql
+cd testsuites/sparql
 cargo test
 ```
 
@@ -62,7 +62,7 @@ The suite writes progress to stderr (`Running test N: <test_id> ...`) and a summ
 
 ### Using the Makefile
 
-The `testsuite-sparql/Makefile` provides convenience targets:
+The `testsuites/sparql/Makefile` provides convenience targets:
 
 ```bash
 # --- Running tests ---
@@ -239,15 +239,15 @@ Every W3C test references a `.rq` (query) or `.ru` (update) file. The failure me
 
 ```
 URL:   https://w3c.github.io/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
-Local: testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
+Local: testsuites/sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
 ```
 
-The pattern: strip `https://w3c.github.io/rdf-tests/` and prepend `testsuite-sparql/rdf-tests/`.
+The pattern: strip `https://w3c.github.io/rdf-tests/` and prepend `testsuites/sparql/rdf-tests/`.
 
 Read the query to understand what SPARQL feature is being tested:
 
 ```bash
-cat testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
+cat testsuites/sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
 ```
 
 ### Step 3: Reproduce in Isolation
@@ -319,14 +319,14 @@ Use this template:
 After making code changes:
 
 ```bash
-# Verify the specific test passes (from testsuite-sparql/)
+# Verify the specific test passes (from testsuites/sparql/)
 cargo test sparql11_syntax_query_tests -- --nocapture 2>&1 | grep "test_34"
 
 # Verify you haven't regressed other tests
 make test
 
 # Run the parser's own tests (from workspace root)
-cd .. && cargo test -p fluree-db-sparql
+cd ../.. && cargo test -p fluree-db-sparql
 
 # Full CI parity check
 cargo clippy -p fluree-db-sparql --all-features -- -D warnings
@@ -344,7 +344,7 @@ I'm working on W3C SPARQL compliance in Fluree. The following test is failing:
 Test ID: https://w3c.github.io/rdf-tests/sparql/sparql11/syntax-query/manifest.ttl#test_34
 Category: Positive syntax test (parser should accept this query but rejects it)
 
-The query file is at: testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
+The query file is at: testsuites/sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
 
 The SPARQL parser is in crates/fluree-db-sparql/. The parse entry point is
 `parse_sparql()` which returns `ParseOutput<SparqlAst>` — check `has_errors()`.
@@ -363,9 +363,9 @@ Please:
 I'm working on W3C SPARQL compliance. This query evaluation test is failing:
 
 Test ID: https://w3c.github.io/rdf-tests/sparql/sparql11/aggregates/manifest.ttl#agg01
-Test data: testsuite-sparql/rdf-tests/sparql/sparql11/aggregates/agg01.ttl
-Query file: testsuite-sparql/rdf-tests/sparql/sparql11/aggregates/agg01.rq
-Expected results: testsuite-sparql/rdf-tests/sparql/sparql11/aggregates/agg01.srx
+Test data: testsuites/sparql/rdf-tests/sparql/sparql11/aggregates/agg01.ttl
+Query file: testsuites/sparql/rdf-tests/sparql/sparql11/aggregates/agg01.rq
+Expected results: testsuites/sparql/rdf-tests/sparql/sparql11/aggregates/agg01.srx
 
 The test harness creates an in-memory Fluree ledger, loads the data via
 stage_owned().insert_turtle(), executes the query via query_sparql(), and
@@ -383,20 +383,20 @@ When asking Claude Code for help, these files provide essential context:
 
 | Context Needed                                  | File(s)                                           |
 | ----------------------------------------------- | ------------------------------------------------- |
-| Test harness architecture                       | `testsuite-sparql/src/lib.rs`, `src/evaluator.rs` |
-| Subprocess timeout isolation                    | `testsuite-sparql/src/subprocess.rs`              |
-| Subprocess worker binary                        | `testsuite-sparql/src/bin/run_w3c_test.rs`        |
-| How manifests are parsed                        | `testsuite-sparql/src/manifest.rs`                |
-| Syntax test handlers                            | `testsuite-sparql/src/sparql_handlers.rs`         |
-| Eval test handler (data load + query + compare) | `testsuite-sparql/src/query_handler.rs`           |
-| Expected result parsing (.srx/.srj)             | `testsuite-sparql/src/result_format.rs`           |
-| Isomorphic result comparison                    | `testsuite-sparql/src/result_comparison.rs`       |
+| Test harness architecture                       | `testsuites/sparql/src/lib.rs`, `src/evaluator.rs` |
+| Subprocess timeout isolation                    | `testsuites/sparql/src/subprocess.rs`              |
+| Subprocess worker binary                        | `testsuites/sparql/src/bin/run_w3c_test.rs`        |
+| How manifests are parsed                        | `testsuites/sparql/src/manifest.rs`                |
+| Syntax test handlers                            | `testsuites/sparql/src/sparql_handlers.rs`         |
+| Eval test handler (data load + query + compare) | `testsuites/sparql/src/query_handler.rs`           |
+| Expected result parsing (.srx/.srj)             | `testsuites/sparql/src/result_format.rs`           |
+| Isomorphic result comparison                    | `testsuites/sparql/src/result_comparison.rs`       |
 | SPARQL parser entry point                       | `crates/fluree-db-sparql/src/lib.rs` (`parse_sparql()`)  |
 | Parser grammar rules                            | `crates/fluree-db-sparql/src/parser/`                    |
 | SPARQL AST types                                | `crates/fluree-db-sparql/src/ast/`                       |
 | Query engine                                    | `crates/fluree-db-query/src/`                            |
 | API orchestration                               | `crates/fluree-db-api/src/`                              |
-| W3C SPARQL test categories                      | `testsuite-sparql/tests/w3c_sparql.rs`            |
+| W3C SPARQL test categories                      | `testsuites/sparql/tests/w3c_sparql.rs`            |
 
 ### Batch Processing Tips
 
@@ -408,7 +408,7 @@ These 3 tests all timeout in the parser on BIND expressions:
 - test_40: SELECT (CONCAT(?x, "!") AS ?label)
 - test_65: subquery with SELECT expression
 
-All are in testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/.
+All are in testsuites/sparql/rdf-tests/sparql/sparql11/syntax-query/.
 
 The parser code for BIND is in crates/fluree-db-sparql/src/parser/. Please find the
 common root cause and fix all three.
@@ -444,7 +444,7 @@ SPARQL, JSON-LD query, and Cypher (`fluree-db-cypher`) all compile to the **same
 ### Validation after shared-code changes
 
 ```bash
-# SPARQL W3C tests (from testsuite-sparql/)
+# SPARQL W3C tests (from testsuites/sparql/)
 make test-cat CAT=<suite fn name>
 
 # JSON-LD query tests (from workspace root) — integration tests are grouped
@@ -459,7 +459,7 @@ cargo test -p fluree-db-api --test grp_query_sparql
 ### Crate Structure
 
 ```
-testsuite-sparql/
+testsuites/sparql/
 ├── Cargo.toml                      # Excluded from workspace, publish = false
 ├── Makefile                        # Developer convenience targets
 ├── scripts/
@@ -585,20 +585,20 @@ The user-facing statement is in [compatibility.md](../reference/compatibility.md
 
 ## Updating the rdf-tests Submodule
 
-The W3C test data lives in a git submodule at `testsuite-sparql/rdf-tests/`. To update to the latest W3C tests:
+The W3C test data lives in a git submodule at `testsuites/sparql/rdf-tests/`. To update to the latest W3C tests:
 
 ```bash
-cd testsuite-sparql/rdf-tests
+cd testsuites/sparql/rdf-tests
 git pull origin main
-cd ../..
-git add testsuite-sparql/rdf-tests
+cd ../../..
+git add testsuites/sparql/rdf-tests
 git commit -m "chore: update W3C rdf-tests submodule"
 ```
 
 After updating, run the full suite to check for new tests or changed expectations:
 
 ```bash
-cd testsuite-sparql
+cd testsuites/sparql
 cargo test
 ```
 
