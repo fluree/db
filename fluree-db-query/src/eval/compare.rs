@@ -772,6 +772,7 @@ mod tests {
             sid: Sid::new(1, Arc::from("alice")),
             t: None,
             op: None,
+            home: None,
         }));
         assert!(binding_is_resource_flavored(&Binding::EncodedSid {
             s_id: 7,

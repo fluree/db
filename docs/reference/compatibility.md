@@ -396,6 +396,10 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 
 Changes within v1 that a client may need to account for.
 
+#### `ENCODE_FOR_URI` keeps the unreserved characters (breaking)
+
+`ENCODE_FOR_URI`, and `encodeForUri` in a JSON-LD query, percent-encoded `-`, `_`, `.` and `~`, so `"2026-12-21"` came back as `"2026%2D12%2D21"`. Both now leave those four characters as they are, as SPARQL 1.1 §17.4.3.11 requires. An IRI or key already stored in the old spelling keeps it, and the same expression no longer produces it, so a pipeline that mints IRIs this way writes a second node unless the stored ones are rewritten first.
+
 #### The CLI applies its policy and tracking flags on every route (breaking)
 
 `fluree query` ran a query whose dataset names another ledger (SPARQL `FROM` / `FROM NAMED`, a JSON-LD `from` list, a history range), a query given `--connection`, and a query of a graph source with none of its policy flags: `--as`, `--policy-class`, `--policy` / `--policy-file`, `--policy-values` / `--policy-values-file`, `--default-allow` / `--no-default-allow`. There was no warning. In local mode such a query ran with no policy at all; through a server it ran with the token's own access. These queries now apply the flags as a single-ledger query does, so **a query that used to over-return now returns what the policy allows**: a preview with `--as` shows what that identity sees, and `--no-default-allow` reads nothing that no policy grants. The same routes now honor `--track`, `--track-fuel`, `--track-time`, `--track-policy` and `--max-fuel`, which they also dropped.
@@ -408,6 +412,17 @@ Related changes, all toward applying what a request asks for:
 - **`fluree query --cypher --explain` through a server** now sends the policy flags with the explain request.
 
 See [fluree query](../cli/query.md#policy-flags) and [Testing policies from the CLI](../security/policy-in-queries.md#testing-policies-from-the-cli).
+
+#### `REPLACE` reads its replacement by XPath's rules (breaking)
+
+`REPLACE`, and `replace` in a JSON-LD query, read the replacement string in the syntax of the regex library beneath them, where `$1x` and `$2_` name groups. There is no such group, so the reference was dropped with the text joined to it, without an error. Both now follow XPath's `fn:replace`, as SPARQL 1.1 §17.4.3.15 requires, so with the pattern `([0-9]+)-([0-9]+)`, `$2_$1` turns `2026-12` into `12_2026` rather than `2026`:
+
+- `$N` is group N, whatever follows it. With fewer groups than N, the last digits are text: with one group, `$10` is group 1 and a `0`.
+- `\$` is a dollar sign and `\\` a backslash. Both used to keep the backslash.
+- A `$` before anything but a digit or `{` is text, so `$cost` stays `$cost`, and `$$` still writes one `$`. XPath makes both an error.
+- Under the `q` flag, the replacement is taken literally.
+
+`${1}` and `${name}` still name a group, as an extension.
 
 #### A list of lists is stored as one list (breaking)
 

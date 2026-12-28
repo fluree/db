@@ -5955,6 +5955,8 @@ impl Fluree {
     ///
     /// - Looks up the latest nameservice record for the ledger
     /// - If the ledger is cached, compares local state vs remote and updates if stale
+    /// - If the ledger is being loaded, waits for that load, then applies the
+    ///   latest record
     /// - Does NOT cold-load: if the ledger isn't cached, returns `NotLoaded`
     ///
     /// # Returns
@@ -6033,7 +6035,10 @@ impl Fluree {
         // already meets `min_t`: a ledger created under the name since starts
         // again at `t` 1, so only the record tells the two apart. The cached
         // line is taken first: an index this record names is not installed
-        // over a reload since.
+        // over a reload since. A load in flight is waited for first: it may
+        // have read the record before a commit that has since returned, and
+        // the record read next is applied only to a ledger it has loaded.
+        mgr.join_load(&ledger_id).await;
         let planned_on = mgr.line_of(&ledger_id).await;
         let ns_record = match self.nameservice().lookup(&ledger_id).await? {
             Some(record) => record,

@@ -198,6 +198,7 @@ fn binding_for_value(value: &FlakeValue) -> Binding {
             sid: sid.clone(),
             t: None,
             op: None,
+            home: None,
         },
         literal => match default_literal_datatype(literal) {
             Some(dt_sid) => Binding::Lit {
@@ -211,6 +212,7 @@ fn binding_for_value(value: &FlakeValue) -> Binding {
                 sid: Sid::new(EMPTY, NON_REPRESENTABLE_VALUE_IRI),
                 t: None,
                 op: None,
+                home: None,
             },
         },
     }

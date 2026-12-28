@@ -279,6 +279,8 @@ impl ServiceOperator {
             Err(e) => return Err(e),
         }
 
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
+
         loop {
             let batch = match inner.next_batch(ctx_to_use).await {
                 Ok(Some(b)) => b,
@@ -350,7 +352,7 @@ impl ServiceOperator {
                             .get(inner_row_idx, *var)
                             .cloned()
                             .unwrap_or(Binding::Unbound);
-                        merged_row.push(crossing.leave(binding)?);
+                        merged_row.push(entry.binding(crossing.leave(binding)?));
                     }
                 }
 
