@@ -284,4 +284,8 @@ unless an AWS backend is configured. To build a CLI *without* it:
 cargo build -p fluree-db-cli --no-default-features --features server,iceberg,shacl
 ```
 
+Running as a member of a [Raft cluster](../operations/raft-clusters.md) requires the `raft`
+feature, also **on by default**. It is dormant unless the server's configuration
+enables Raft; a build without the feature refuses to start when it does.
+
 Without this feature, S3 storage configs in the connection config will produce a clear error at startup.

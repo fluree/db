@@ -25,7 +25,7 @@ fluree cluster init [OPTIONS]
 | `--addr <URL>`          | Admin URL of the seed node (e.g. `http://node-1-private:9090`).             |
 | `--node-id <U64>`       | This node's id. Must be unique in the cluster and stable across restarts.   |
 | `--raft-url <URL>`      | This node's inter-node Raft RPC URL (e.g. `http://node-1-private:9090/raft`). |
-| `--client-url <URL>`    | This node's client-facing URL — used by peers when forwarding writes (e.g. `http://node-1:8080`). |
+| `--client-url <URL>`    | This node's client-facing URL — used by peers when forwarding writes (e.g. `http://node-1:8090`). |
 
 **Example:**
 
@@ -34,7 +34,7 @@ fluree cluster init \
   --addr        http://node-1-private:9090 \
   --node-id     1 \
   --raft-url    http://node-1-private:9090/raft \
-  --client-url  http://node-1:8080
+  --client-url  http://node-1:8090
 ```
 
 Returns immediately on success. Fails with `409 Conflict` if the cluster has already been initialized.
@@ -66,7 +66,7 @@ fluree cluster add \
   --leader      http://node-1-private:9090 \
   --node-id     2 \
   --raft-url    http://node-2-private:9090/raft \
-  --client-url  http://node-2:8080
+  --client-url  http://node-2:8090
 ```
 
 `--blocking true` (default) is the right choice for orchestration scripts that immediately follow up with `cluster promote` — it removes the race between replication and the promote call.

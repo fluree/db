@@ -4,7 +4,7 @@ This document provides a complete reference for HTTP status codes and error resp
 
 ## Error Response Format
 
-`fluree-server` errors return a consistent JSON structure:
+Fluree server errors return a consistent JSON structure:
 
 ```json
 {

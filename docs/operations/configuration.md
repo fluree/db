@@ -1295,7 +1295,7 @@ want, for example
 
 ```bash
 cargo build --release -p fluree-db-cli --no-default-features \
-  --features server,iceberg,sql,delta,shacl,aws,graphql
+  --features server,raft,iceberg,sql,delta,shacl,aws,graphql
 ```
 
 **Embedding Fluree in your own binary:** a library cannot choose the

@@ -92,7 +92,7 @@ curl http://localhost:8090/v1/fluree/whoami \
 
 Discovery document used by the CLI when adding a remote (`fluree remote add`) or when running `fluree auth login` with no configured auth type.
 
-Standalone `fluree-server` returns:
+The Fluree server returns:
 
 - `{"version":1,"api_base_url":"/v1/fluree"}` when no auth is enabled
 - `{"version":1,"api_base_url":"/v1/fluree","auth":{"type":"token"}}` when any server auth mode is enabled (data/events/admin)

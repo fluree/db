@@ -1,6 +1,6 @@
 # Raft clusters (replicated transaction servers)
 
-This guide is for operators who want to run `fluree-server` as a Raft-replicated cluster instead of a single-node transaction server. In this mode every node accepts client traffic, but writes are committed through a Raft log so the cluster survives the loss of any minority of nodes.
+This guide is for operators who want to run the Fluree server as a Raft-replicated cluster instead of a single-node transaction server. In this mode every node accepts client traffic, but writes are committed through a Raft log so the cluster survives the loss of any minority of nodes.
 
 Coverage:
 
@@ -48,12 +48,12 @@ Each node listens on **two ports**:
 
 | Port                                              | Default     | Faces        | Routes                                                | Auth                                                              |
 | ------------------------------------------------- | ----------- | ------------ | ----------------------------------------------------- | ----------------------------------------------------------------- |
-| Client (`--listen-addr`)                          | `0.0.0.0:8080` | Public / load balancer | `/fluree/*`, `/api/*`, `/admin/*`, etc.                | Same as single-node: `--events-auth-*`, `--data-auth-*`, `--admin-auth-*` |
+| Client (`--listen-addr`)                          | `0.0.0.0:8090` | Public / load balancer | `/fluree/*`, `/api/*`, `/admin/*`, etc.                | Same as single-node: `--events-auth-*`, `--data-auth-*`, `--admin-auth-*` |
 | Raft (`--raft-listen-addr`)                       | (no default; required) | VPC-internal | `/raft/*` (inter-node RPC), `/cluster/*` (admin) | `/raft/*`: none (network trust). `/cluster/*`: `--admin-auth-mode` |
 
-The client port is the public surface and behaves identically to a non-Raft `fluree-server` — reads work on every node, writes are accepted but transparently forwarded to the current leader by middleware. The Raft port is for inter-node openraft traffic plus operator-facing cluster admin; expose it only on a trusted network segment.
+The client port is the public surface and behaves identically to a non-Raft server — reads work on every node, writes are accepted but transparently forwarded to the current leader by middleware. The Raft port is for inter-node openraft traffic plus operator-facing cluster admin; expose it only on a trusted network segment.
 
-### Embedding without `fluree-server`
+### Embedding in your own process
 
 Everything above is reachable from a process that embeds the engine
 directly. `fluree_db_consensus::raft::integration::RaftIntegration::bootstrap`
@@ -70,7 +70,7 @@ engine handle. `fluree-db-consensus/tests/it_embedded_node.rs` is a complete
 worked example with no server dependency.
 
 **`cluster_admin_router()` carries no authentication.** It exposes
-membership changes — adding and removing voters. `fluree-server` layers
+membership changes — adding and removing voters. The Fluree server layers
 `require_admin_token` over `/cluster/*`; an embedding host mounting the
 router itself gets no such protection and must wrap it in its own
 authorization, or mount it only on an interface it trusts.
@@ -138,11 +138,7 @@ Snapshot ids arriving from peers are validated before any disk write: non-empty,
 
 ## Per-node configuration
 
-Raft mode is built behind a `raft` Cargo feature. A build without the feature has no `--raft-*` flags at all, so single-node binaries don't pull in openraft.
-
-Unlike single-node deployments, which run the server through `fluree server run`, Raft nodes run the standalone `fluree-server` binary built with the feature (`cargo build --release -p fluree-db-server --features raft`). The Raft bootstrap lives in that binary's startup path; `fluree server run` does not start Raft.
-
-When the feature is enabled, four CLI/env switches govern Raft mode:
+Every node runs the standard `fluree` release: `fluree server run`, `fluree server start`, or the `fluree/server` Docker image. Raft is off until a node's configuration enables it, with four settings:
 
 | CLI flag                | Env var                        | Required when raft is on |
 | ----------------------- | ------------------------------ | ------------------------ |
@@ -155,9 +151,16 @@ When the feature is enabled, four CLI/env switches govern Raft mode:
 
 `--raft-storage-path` must also be disjoint from `--storage-path` (see [Storage layering](#storage-layering)).
 
-The same options are accepted in `.fluree/config.toml`:
+A node must also name the store the cluster shares, with `--storage-path` or `--connection-config` (see [Storage backend choice](#storage-backend-choice)). It refuses to start without one: the default, `.fluree/storage` in its own directory, is a store the other nodes never see.
+
+Give the settings in whichever of three ways suits the deployment. They mix, and a flag or environment variable overrides the file.
+
+**In the config file**, `.fluree/config.toml`, for a server you install on a host:
 
 ```toml
+[server]
+storage_path = "/shared/fluree"
+
 [server.raft]
 enabled      = true
 node_id      = 1
@@ -165,7 +168,17 @@ storage_path = "/var/lib/fluree/raft"
 listen_addr  = "0.0.0.0:9090"
 ```
 
-CLI / env override file values; file values override defaults.
+**In the environment**, for containers. See [Raft Cluster Member](docker.md#raft-cluster-member) for a full `docker run`.
+
+**As flags**, after `--`, which passes them through to the server:
+
+```bash
+fluree server run --storage-path /shared/fluree -- \
+  --raft-enabled --raft-node-id 1 \
+  --raft-storage-path /var/lib/fluree/raft --raft-listen-addr 0.0.0.0:9090
+```
+
+A `fluree` built from source with `--no-default-features` needs the `raft` feature to join a cluster. One built without it refuses to start when Raft is enabled.
 
 ### Storage backend choice
 
@@ -179,9 +192,12 @@ The `RaftNameService` on each node sees committed log state; the CAS backend jus
 ### A complete per-node startup
 
 ```bash
-fluree-server \
-  --listen-addr 0.0.0.0:8080 \
+fluree init   # once, in the directory the server runs from
+
+fluree server run \
+  --listen-addr 0.0.0.0:8090 \
   --connection-config /etc/fluree/s3.jsonld \
+  -- \
   --raft-enabled \
   --raft-node-id 1 \
   --raft-storage-path /var/lib/fluree/raft \
@@ -194,7 +210,7 @@ After this the node is **idle** — it has joined no cluster yet. Subsequent adm
 
 The general shape is:
 
-1. Start `fluree-server` on every node with its per-node config.
+1. Start the server on every node with its per-node config.
 2. On **one** node — call it node 1 — initialize the cluster as a single-voter cluster (node 1 auto-elects itself).
 3. Add nodes 2 and 3 as **learners**; the leader replicates the existing log to each new peer.
 4. Promote the learners to **voters** so they participate in quorum.
@@ -211,7 +227,7 @@ fluree cluster init \
   --addr       http://node-1-private:9090 \
   --node-id    1 \
   --raft-url   http://node-1-private:9090/raft \
-  --client-url http://node-1:8080
+  --client-url http://node-1:8090
 
 # 3. Add nodes 2 and 3 as learners, blocking on catch-up so the
 #    follow-up promote can't race replication.
@@ -219,13 +235,13 @@ fluree cluster add \
   --leader     http://node-1-private:9090 \
   --node-id    2 \
   --raft-url   http://node-2-private:9090/raft \
-  --client-url http://node-2:8080
+  --client-url http://node-2:8090
 
 fluree cluster add \
   --leader     http://node-1-private:9090 \
   --node-id    3 \
   --raft-url   http://node-3-private:9090/raft \
-  --client-url http://node-3:8080
+  --client-url http://node-3:8090
 
 # 4. Promote both learners into the voting set.
 fluree cluster promote \
@@ -407,7 +423,7 @@ curl -X POST http://node-1-private:9090/cluster/initialize \
         "members": {
           "1": {
             "raft_addr":   "http://node-1-private:9090/raft",
-            "client_addr": "http://node-1:8080"
+            "client_addr": "http://node-1:8090"
           }
         }
       }'
@@ -425,7 +441,7 @@ curl -X POST http://node-1-private:9090/cluster/add-learner \
   -d '{
         "node_id":     2,
         "raft_addr":   "http://node-2-private:9090/raft",
-        "client_addr": "http://node-2:8080",
+        "client_addr": "http://node-2:8090",
         "blocking":    true
       }'
 ```
