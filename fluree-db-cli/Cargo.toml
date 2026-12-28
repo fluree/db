@@ -20,8 +20,12 @@ path = "src/lib.rs"
 # reuses the dist binary) can use S3 storage + DynamoDB nameservice via
 # connection config. Dormant unless configured; ~+2 MB over the AWS SDK that
 # `iceberg` already pulls in.
-default = ["server", "iceberg", "sql", "delta", "http", "shacl", "aws", "graphql", "mimalloc"]
+default = ["server", "raft", "iceberg", "sql", "delta", "http", "shacl", "aws", "graphql", "mimalloc"]
 server = ["dep:fluree-db-server", "dep:fluree-db-backup"]
+# Lets `fluree server` run as a member of a Raft cluster. On by default so the
+# released binary and Docker image can form one; a server takes part only when
+# its configuration enables it.
+raft = ["fluree-db-server?/raft"]
 iceberg = ["fluree-db-api/iceberg"]
 # SQL graph sources (R2RML over a Trino-protocol endpoint)
 sql = ["iceberg", "fluree-db-api/sql", "fluree-db-server?/sql"]

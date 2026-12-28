@@ -1028,22 +1028,22 @@ pub struct ServerConfig {
     // leader-only routes, and exposes the inter-node RPC + cluster
     // admin routers on `raft_listen_addr` (a separate private
     // listener). All four fields below are required when raft is
-    // on; validation rejects partial configs.
+    // on; validation rejects partial configs. A build without the
+    // `raft` feature takes the settings too, so that validation can
+    // refuse them: ignored, they would leave a single server its
+    // operator takes for a cluster member.
     /// Replicate writes through a Raft cluster.
-    #[cfg(feature = "raft")]
     #[arg(long, env = "FLUREE_RAFT_ENABLED")]
     pub raft_enabled: bool,
 
     /// This node's id in the Raft cluster. Must be unique and
     /// stable across restarts — the openraft log + snapshots are
     /// keyed by it.
-    #[cfg(feature = "raft")]
     #[arg(long, env = "FLUREE_RAFT_NODE_ID")]
     pub raft_node_id: Option<u64>,
 
     /// Root directory for the Raft log and snapshots. Distinct
     /// from `--storage-path` — losing this directory loses commits.
-    #[cfg(feature = "raft")]
     #[arg(long, env = "FLUREE_RAFT_STORAGE_PATH")]
     pub raft_storage_path: Option<PathBuf>,
 
@@ -1051,7 +1051,6 @@ pub struct ServerConfig {
     /// admin listener. Distinct from `--listen-addr` (the
     /// client-facing port). No auth — operators enforce trust at
     /// the network layer.
-    #[cfg(feature = "raft")]
     #[arg(long, env = "FLUREE_RAFT_LISTEN_ADDR")]
     pub raft_listen_addr: Option<SocketAddr>,
 }
@@ -1162,13 +1161,9 @@ impl Default for ServerConfig {
             admin_auth_trusted_issuers: Vec::new(),
             admin_auth_insecure_accept_any_issuer: false,
             // Raft defaults
-            #[cfg(feature = "raft")]
             raft_enabled: false,
-            #[cfg(feature = "raft")]
             raft_node_id: None,
-            #[cfg(feature = "raft")]
             raft_storage_path: None,
-            #[cfg(feature = "raft")]
             raft_listen_addr: None,
         }
     }
@@ -1246,11 +1241,7 @@ impl ServerConfig {
     /// server's root, and Raft nodes share one payload root, both on
     /// purpose.
     pub fn owns_storage_root(&self) -> bool {
-        #[cfg(feature = "raft")]
-        if self.raft_enabled {
-            return false;
-        }
-        self.server_role != ServerRole::Peer
+        !self.raft_enabled && self.server_role != ServerRole::Peer
     }
 
     /// The local directory a server it owns would lock: file storage named
@@ -1383,6 +1374,91 @@ impl ServerConfig {
         }
     }
 
+    /// Raft settings, when enabled: all of them are needed, and proxy
+    /// storage is incompatible (raft replicates writes via the log; proxy
+    /// mode forwards to a remote tx server). `compiled_in` is whether this
+    /// build can run Raft at all.
+    fn validate_raft(&self, compiled_in: bool) -> Result<(), String> {
+        if !self.raft_enabled {
+            return Ok(());
+        }
+        if !compiled_in {
+            return Err(
+                "raft.enabled=true, but this build has no Raft support; rebuild it with the \
+                 `raft` feature"
+                    .to_string(),
+            );
+        }
+        if self.raft_node_id.is_none() {
+            return Err("raft.enabled=true requires --raft-node-id".to_string());
+        }
+        if self.raft_storage_path.is_none() {
+            return Err("raft.enabled=true requires --raft-storage-path".to_string());
+        }
+        if self.raft_listen_addr.is_none() {
+            return Err("raft.enabled=true requires --raft-listen-addr".to_string());
+        }
+        if self.is_proxy_storage_mode() {
+            return Err(
+                "raft.enabled=true is incompatible with storage-access-mode=proxy".to_string(),
+            );
+        }
+        // The log outlives the process; the ledger data it points at
+        // would not.
+        if self.memory {
+            return Err("raft.enabled=true is incompatible with --memory".to_string());
+        }
+        // Only a cluster member can publish an index: each branch's
+        // owner builds its own and publishes it through the leader. A
+        // separate indexer process has no way in, so a member that does
+        // not index leaves its branches' novelty to grow until writes
+        // wait.
+        if !self.indexing_enabled {
+            return Err(
+                "raft.enabled=true is incompatible with --indexing-enabled=false: \
+                 each cluster member indexes the branches it owns, and no process \
+                 outside the cluster can publish their indexes"
+                    .to_string(),
+            );
+        }
+        // Every member reads and writes the cluster's one store. The
+        // defaults are directories of this server's own.
+        if self.storage_path.is_none() && self.connection_config.is_none() {
+            return Err(
+                "raft.enabled=true requires --storage-path or --connection-config: every \
+                 cluster member must name the same shared storage"
+                    .to_string(),
+            );
+        }
+        // The raft log + snapshot tree (raft_storage_path) and
+        // the ledger content store (storage_path) both manage
+        // their own directory layouts; overlapping them lets
+        // either side blow away the other's files on
+        // compaction/eviction, and tends to surface only after a
+        // restart corrupts state. Catch the misconfiguration up
+        // front rather than mid-recovery. Comparison is lexical
+        // (the dirs may not exist yet at validation time, so
+        // `canonicalize` would fail); operators using symlink
+        // aliasing tricks bypass this knowingly.
+        if let (Some(raft_path), Some(storage_path)) =
+            (self.raft_storage_path.as_ref(), self.storage_path.as_ref())
+        {
+            if raft_path == storage_path
+                || raft_path.starts_with(storage_path)
+                || storage_path.starts_with(raft_path)
+            {
+                return Err(format!(
+                    "raft.storage_path ({}) must not equal or be nested under \
+                     storage.path ({}) (or vice versa) — the raft log + state-machine \
+                     snapshots and ledger content store need disjoint filesystem subtrees",
+                    raft_path.display(),
+                    storage_path.display(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate all configuration at startup
     pub fn validate(&self) -> Result<(), String> {
         // Validate JWKS issuer configs (parse early to catch format errors)
@@ -1461,71 +1537,7 @@ impl ServerConfig {
             );
         }
 
-        // Raft validation: when enabled, node_id + storage_path +
-        // listen_addr must all be set, and proxy storage is
-        // incompatible with raft (raft replicates writes via the
-        // log; proxy mode forwards to a remote tx server).
-        #[cfg(feature = "raft")]
-        if self.raft_enabled {
-            if self.raft_node_id.is_none() {
-                return Err("raft.enabled=true requires --raft-node-id".to_string());
-            }
-            if self.raft_storage_path.is_none() {
-                return Err("raft.enabled=true requires --raft-storage-path".to_string());
-            }
-            if self.raft_listen_addr.is_none() {
-                return Err("raft.enabled=true requires --raft-listen-addr".to_string());
-            }
-            if self.is_proxy_storage_mode() {
-                return Err(
-                    "raft.enabled=true is incompatible with storage-access-mode=proxy".to_string(),
-                );
-            }
-            // The log outlives the process; the ledger data it points at
-            // would not.
-            if self.memory {
-                return Err("raft.enabled=true is incompatible with --memory".to_string());
-            }
-            // Only a cluster member can publish an index: each branch's
-            // owner builds its own and publishes it through the leader. A
-            // separate indexer process has no way in, so a member that does
-            // not index leaves its branches' novelty to grow until writes
-            // wait.
-            if !self.indexing_enabled {
-                return Err(
-                    "raft.enabled=true is incompatible with --indexing-enabled=false: \
-                     each cluster member indexes the branches it owns, and no process \
-                     outside the cluster can publish their indexes"
-                        .to_string(),
-                );
-            }
-            // The raft log + snapshot tree (raft_storage_path) and
-            // the ledger content store (storage_path) both manage
-            // their own directory layouts; overlapping them lets
-            // either side blow away the other's files on
-            // compaction/eviction, and tends to surface only after a
-            // restart corrupts state. Catch the misconfiguration up
-            // front rather than mid-recovery. Comparison is lexical
-            // (the dirs may not exist yet at validation time, so
-            // `canonicalize` would fail); operators using symlink
-            // aliasing tricks bypass this knowingly.
-            if let (Some(raft_path), Some(storage_path)) =
-                (self.raft_storage_path.as_ref(), self.storage_path.as_ref())
-            {
-                if raft_path == storage_path
-                    || raft_path.starts_with(storage_path)
-                    || storage_path.starts_with(raft_path)
-                {
-                    return Err(format!(
-                        "raft.storage_path ({}) must not equal or be nested under \
-                         storage.path ({}) (or vice versa) — the raft log + state-machine \
-                         snapshots and ledger content store need disjoint filesystem subtrees",
-                        raft_path.display(),
-                        storage_path.display(),
-                    ));
-                }
-            }
-        }
+        self.validate_raft(cfg!(feature = "raft"))?;
 
         // Peer mode validation
         if self.server_role == ServerRole::Peer {
@@ -1670,7 +1682,7 @@ fn shellexpand(path: &str) -> String {
     path.to_string()
 }
 
-#[cfg(all(test, feature = "raft"))]
+#[cfg(test)]
 mod raft_validation_tests {
     use super::*;
     use std::net::SocketAddr;
@@ -1761,14 +1773,33 @@ mod raft_validation_tests {
     }
 
     #[test]
-    fn accepts_raft_without_local_storage_path() {
-        // Connection-config-driven deployments don't set
-        // `storage_path` at all — the disjoint check should noop.
+    fn a_member_names_the_shared_store() {
         let mut cfg = raft_enabled_base();
         cfg.raft_storage_path = Some(PathBuf::from("/var/lib/fluree/raft"));
-        cfg.storage_path = None;
-        cfg.validate()
-            .expect("missing storage_path should skip the disjoint check");
+        let err = cfg.validate().expect_err("its own default is not shared");
+        assert!(err.contains("--storage-path"), "{err}");
+
+        // A connection config names one without a local path, so there is
+        // nothing for the disjoint check to compare.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        cfg.connection_config = Some(file.path().to_path_buf());
+        cfg.validate().expect("a connection config names the store");
+    }
+
+    /// Ignored, the settings would leave a single server its operator takes
+    /// for a cluster member.
+    #[test]
+    fn a_build_without_raft_refuses_its_settings() {
+        let mut cfg = raft_enabled_base();
+        cfg.raft_storage_path = Some(PathBuf::from("/srv/raft"));
+        cfg.storage_path = Some(PathBuf::from("/srv/data"));
+        let err = cfg.validate_raft(false).expect_err("nothing could run it");
+        assert!(err.contains("no Raft support"), "{err}");
+        cfg.validate_raft(true).expect("a build that has Raft");
+
+        cfg.raft_enabled = false;
+        cfg.validate_raft(false)
+            .expect("settings alone enable nothing");
     }
 }
 

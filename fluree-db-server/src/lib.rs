@@ -258,8 +258,7 @@ async fn shutdown_signal() {
 impl FlureeServer {
     /// Create a new server with the given configuration.
     ///
-    /// Sugar for `FlureeServerBuilder` with no extras. For Raft
-    /// mode, use [`FlureeServerBuilder::with_raft`].
+    /// Sugar for `FlureeServerBuilder` with no extras.
     pub async fn new(config: ServerConfig) -> std::result::Result<Self, fluree_db_api::ApiError> {
         FlureeServerBuilder::for_config(config).build().await
     }
@@ -742,8 +741,10 @@ impl FlureeServerBuilder {
         self
     }
 
-    /// Attach a [`RaftIntegration`](crate::raft::RaftIntegration) and
-    /// the private listener address. The resulting server mounts the
+    /// Attach a [`RaftIntegration`](crate::raft::RaftIntegration) the
+    /// caller started, and the private listener address. Without this,
+    /// [`build`](Self::build) starts one when the configuration enables
+    /// Raft. The resulting server mounts the
     /// leader-forward middleware over write routes and serves the
     /// inter-node RPC + cluster admin routers on `listen_addr`.
     /// `listen_addr` should be a VPC-internal interface — those
@@ -773,11 +774,57 @@ impl FlureeServerBuilder {
 
     /// Build the server.
     ///
+    /// Start this node's Raft core when the configuration enables Raft and
+    /// the caller attached none. The node joins no cluster by itself; see
+    /// [`RaftIntegration::bootstrap`](crate::raft::RaftIntegration::bootstrap).
+    #[cfg(feature = "raft")]
+    async fn start_configured_raft(mut self) -> std::result::Result<Self, fluree_db_api::ApiError> {
+        use fluree_db_api::ApiError;
+
+        if self.raft.is_some() || !self.config.raft_enabled {
+            return Ok(self);
+        }
+        let node_id = self.config.raft_node_id.expect("validated");
+        let storage_path = self.config.raft_storage_path.clone().expect("validated");
+        let listen_addr = self.config.raft_listen_addr.expect("validated");
+
+        info!(
+            node_id,
+            raft_listen = %listen_addr,
+            storage = %storage_path.display(),
+            "Starting Raft"
+        );
+        let mut bootstrap = crate::raft::RaftBootstrapConfig::new(node_id, storage_path);
+        // Followers buffering a body the leader's routes would refuse is
+        // wasted memory; cap the forward relay at the limit the public
+        // routes enforce.
+        bootstrap.network_config.transport.forward_max_body_bytes = self.config.body_limit;
+        let integration = crate::raft::RaftIntegration::bootstrap(bootstrap)
+            .await
+            .map_err(|e| ApiError::config(format!("could not start Raft: {e}")))?;
+        self.raft = Some((Arc::new(integration), listen_addr));
+        Ok(self)
+    }
+
+    /// Build the server, starting Raft first when the configuration
+    /// enables it.
+    pub async fn build(self) -> std::result::Result<FlureeServer, fluree_db_api::ApiError> {
+        // Before anything opens the storage or the Raft log.
+        self.config
+            .validate()
+            .map_err(fluree_db_api::ApiError::config)?;
+        #[cfg(feature = "raft")]
+        let builder = self.start_configured_raft().await?;
+        #[cfg(not(feature = "raft"))]
+        let builder = self;
+        builder.assemble().await
+    }
+
     /// Single construction path: pick the `Fluree` constructor
     /// (default vs raft-replicated nameservice) based on whether
     /// raft is attached, then build `AppState` around it, then warm
     /// JWKS, preload ledgers, and build the router.
-    pub async fn build(self) -> std::result::Result<FlureeServer, fluree_db_api::ApiError> {
+    async fn assemble(self) -> std::result::Result<FlureeServer, fluree_db_api::ApiError> {
         // The same refusal `ServerConfig::validate` makes for
         // `raft.enabled`, for an embedder that attaches the integration
         // directly.

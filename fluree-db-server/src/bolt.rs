@@ -473,10 +473,7 @@ async fn execute_run(
 /// commit path publishes through the local commit machinery, so replicated
 /// (Raft) and peer deployments must reject BEGIN clearly.
 fn explicit_tx_supported(state: &AppState) -> bool {
-    let single_node = !state.config.is_peer_mode();
-    #[cfg(feature = "raft")]
-    let single_node = single_node && !state.config.raft_enabled;
-    single_node
+    !state.config.is_peer_mode() && !state.config.raft_enabled
 }
 
 async fn handle_begin(

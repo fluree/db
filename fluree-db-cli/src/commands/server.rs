@@ -282,6 +282,11 @@ async fn run_start(
     }
     let dirs = config::require_fluree_dir(config_override)?;
 
+    // The child checks this too, but its answer only reaches the log.
+    server_config
+        .validate()
+        .map_err(|e| CliError::Server(format!("invalid configuration: {e}")))?;
+
     if dry_run {
         print_resolved_config(&server_config, &dirs);
         return Ok(());
@@ -995,7 +1000,10 @@ fn build_server_config(
     }
 
     // Nothing named a storage location: use the project's `.fluree/storage`.
+    // Not for a Raft member: that directory is this node's alone, and the
+    // server refuses a member that names no shared one.
     if !server_config.memory
+        && !server_config.raft_enabled
         && server_config.storage_path.is_none()
         && server_config.connection_config.is_none()
     {
@@ -1254,6 +1262,18 @@ fn print_resolved_config(config: &ServerConfig, dirs: &FlureeDir) {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(memory)".into())
         );
+    }
+    if config.raft_enabled {
+        eprintln!("  raft:");
+        if let Some(id) = config.raft_node_id {
+            eprintln!("    node_id:     {id}");
+        }
+        if let Some(ref path) = config.raft_storage_path {
+            eprintln!("    storage:     {}", path.display());
+        }
+        if let Some(addr) = config.raft_listen_addr {
+            eprintln!("    listen_addr: {addr}");
+        }
     }
     eprintln!("  log_level:    {}", config.log_level);
     eprintln!(
