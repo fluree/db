@@ -6143,3 +6143,70 @@ async fn what_stands_beside_a_jsonld_block_reads_the_joined_row() {
         assert_eq!(jsonld_rows_of(&out, &["?k", "?n"]), expected, "{where_}");
     }
 }
+
+/// A source's IRI and the same IRI read from another ledger are one term,
+/// also when the outer ledger is indexed and holds it nowhere.
+#[tokio::test]
+async fn a_sources_iris_meet_another_ledgers_over_an_indexed_outer_ledger() {
+    let _lock = KILL_SWITCH.lock().await;
+    let block = "GRAPH <shop-sql:main> { ?c ex:name ?n }";
+    let blocked = "GRAPH <flags:main> { ?c ex:blocked true }";
+    let kept: &[&str] = &["n=Bo", "n=Cy"];
+    let one: &[&str] = &["c=http://example.org/customer/1"];
+    let shapes = [
+        (
+            "MINUS",
+            "?n",
+            format!("{block} MINUS {{ {blocked} }}"),
+            kept,
+        ),
+        (
+            "MINUS after an OPTIONAL block",
+            "?n",
+            format!("?x ex:is ?tier OPTIONAL {{ {block} }} MINUS {{ {blocked} }}"),
+            kept,
+        ),
+        (
+            "DISTINCT",
+            "DISTINCT ?c",
+            format!("{{ GRAPH <shop-sql:main> {{ ?c ex:name \"Ada\" }} }} UNION {{ {blocked} }}"),
+            one,
+        ),
+        ("a join", "?c", format!("{block} {blocked}"), one),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for indexed in [false, true] {
+        let (_server, fluree) = setup().await;
+        for (id, turtle) in [
+            ("crm:main", "<http://example.org/x> ex:is \"open\" ."),
+            (
+                "flags:main",
+                "<http://example.org/customer/1> ex:blocked true .",
+            ),
+        ] {
+            let ledger = fluree.create_ledger(id).await.expect("ledger");
+            let turtle = format!("@prefix ex: <http://example.org/> .\n{turtle}");
+            fluree.insert_turtle(ledger, &turtle).await.expect("insert");
+            if indexed {
+                fluree
+                    .reindex(id, fluree_db_api::ReindexOptions::default())
+                    .await
+                    .expect("reindex");
+                fluree.disconnect_ledger(id).await;
+            }
+        }
+        for (what, select, body, expected) in &shapes {
+            let sparql = format!(
+                "{PREFIX}SELECT {select} FROM <crm:main> FROM NAMED <shop-sql:main> \
+                 FROM NAMED <flags:main> WHERE {{ {body} }}"
+            );
+            let rows = rows_of(&query(&fluree, &sparql).await);
+            if rows != *expected {
+                failures.push(format!(
+                    "{what}, indexed {indexed}: {rows:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

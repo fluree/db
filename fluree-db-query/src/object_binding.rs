@@ -242,6 +242,10 @@ pub(crate) fn late_materialized_object_binding(
 /// so its decoded `Sid` resolves to the id its encoded form carries.
 ///
 /// Returns `None` when the binding is already canonical or has no encoded
+/// An `Iri` or `IriMatch` neither dictionary holds has no id, and takes the
+/// `Sid` the ledger codes it by: the form a decoded producer (VALUES, a block
+/// over another ledger) binds the same IRI in.
+///
 /// equivalent: neither of [`TermDicts`]' dictionaries holds the value, or its
 /// datatype stays materialized on every lane. That is sound because every
 /// lane, a batched one with novelty pending included, assigns ids from those
@@ -255,7 +259,11 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
     match binding {
         Binding::Sid { t, op, .. } => Some(canonical_iri_id(binding, dicts)?.into_binding(*t, *op)),
         Binding::Iri(_) | Binding::IriMatch { .. } => {
-            Some(canonical_iri_id(binding, dicts)?.into_binding(None, None))
+            let sid = coded_iri(binding, dicts)?;
+            Some(match dicts.decoded_iri_id(&sid) {
+                Some(id) => id.into_binding(None, None),
+                None => Binding::sid(sid),
+            })
         }
         Binding::EncodedPid { .. } => encoded_iri_canonical(binding, dicts).flatten(),
         Binding::Lit {
@@ -645,14 +653,25 @@ pub(crate) fn canonical_iri_id(binding: &Binding, dicts: TermDicts<'_>) -> Optio
         Binding::EncodedSid { s_id, .. } => Some(IriId::Subject(*s_id)),
         Binding::EncodedPid { p_id } => Some(dicts.predicate_iri_id(*p_id)),
         Binding::Sid { sid, .. } => dicts.decoded_iri_id(sid),
-        Binding::Iri(iri) | Binding::IriMatch { iri, .. } => {
-            dicts.decoded_iri_id(&dicts.store.encode_iri(iri.as_ref()))
+        Binding::Iri(_) | Binding::IriMatch { .. } => {
+            dicts.decoded_iri_id(&coded_iri(binding, dicts)?)
         }
         _ => None,
     }
 }
 
 fn is_xsd(dt: &Sid, name: &str) -> bool {
+/// The `Sid` the ledger codes a binding's IRI by, for one that carries the
+/// IRI (`Iri`, `IriMatch`). An IRI no dictionary holds keys by it, so that it
+/// meets the same IRI bound as a `Sid`.
+#[inline]
+pub(crate) fn coded_iri(binding: &Binding, dicts: TermDicts<'_>) -> Option<Sid> {
+    match binding {
+        Binding::Iri(iri) | Binding::IriMatch { iri, .. } => Some(dicts.store.encode_iri(iri)),
+        _ => None,
+    }
+}
+
     dt.namespace_code == fluree_vocab::namespaces::XSD && dt.name.as_ref() == name
 }
 

@@ -96,7 +96,7 @@ async fn rows(fluree: &MemoryFluree, sparql: &str) -> Result<Vec<Vec<String>>, S
     let mut vars: Vec<String> = Vec::new();
     let mut depth = 0;
     let mut last = String::new();
-    for word in select.split_whitespace() {
+    for word in select.split_whitespace().filter(|w| *w != "DISTINCT") {
         depth += word.matches('(').count() as i32 - word.matches(')').count() as i32;
         if let Some((_, name)) = word.rsplit_once('?') {
             last = name.trim_end_matches(')').to_string();
@@ -126,18 +126,29 @@ fn table(cells: &[&[&str]]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Index both ledgers, and drop the handles cached before it: a query right
+/// after would read through one of those, without the index.
+async fn index_both(fluree: &MemoryFluree) {
+    for id in [ALPHA, BETA] {
+        build_and_publish_index(fluree, id).await;
+        fluree.disconnect_ledger(id).await;
+    }
+}
+
 /// Run `checks` over the ledgers unindexed and then indexed.
 async fn each_state(checks: &[(&str, String, Vec<Vec<String>>)]) {
-    let fluree = seed().await;
+    each_state_of(&seed().await, checks).await;
+}
+
+async fn each_state_of(fluree: &MemoryFluree, checks: &[(&str, String, Vec<Vec<String>>)]) {
     for indexed in [false, true] {
         if indexed {
-            build_and_publish_index(&fluree, ALPHA).await;
-            build_and_publish_index(&fluree, BETA).await;
+            index_both(fluree).await;
         }
         let wrong: Vec<String> = {
             let mut wrong = Vec::new();
             for (what, sparql, expected) in checks {
-                let got = rows(&fluree, sparql).await;
+                let got = rows(fluree, sparql).await;
                 if got.as_ref() != Ok(expected) {
                     wrong.push(format!("{what}: {got:?}, expected {expected:?}\n{sparql}"));
                 }
@@ -225,8 +236,7 @@ async fn a_property_join_over_both_ledgers_keys_subjects_by_iri() {
     );
     for indexed in [false, true] {
         if indexed {
-            build_and_publish_index(&fluree, ALPHA).await;
-            build_and_publish_index(&fluree, BETA).await;
+            index_both(&fluree).await;
         }
         let profile = QueryProfile::new();
         let got = profile.scope(rows(&fluree, &sparql)).await;
@@ -249,8 +259,7 @@ async fn a_jsonld_star_over_carried_subjects_reads_them_by_iri() {
     let fluree = seed().await;
     for indexed in [false, true] {
         if indexed {
-            build_and_publish_index(&fluree, ALPHA).await;
-            build_and_publish_index(&fluree, BETA).await;
+            index_both(&fluree).await;
         }
         let got = fluree
             .query_from()
@@ -295,8 +304,7 @@ async fn a_search_hit_from_another_ledger_joins_by_iri() {
         .expect("a search index over beta");
     for indexed in [false, true] {
         if indexed {
-            build_and_publish_index(&fluree, ALPHA).await;
-            build_and_publish_index(&fluree, BETA).await;
+            index_both(&fluree).await;
         }
         for from in [
             json!({"from": ALPHA}),
@@ -558,8 +566,7 @@ async fn a_batched_block_hands_on_its_parent_rows_as_they_came_in() {
     let fluree = seed().await;
     for indexed in [false, true] {
         if indexed {
-            build_and_publish_index(&fluree, ALPHA).await;
-            build_and_publish_index(&fluree, BETA).await;
+            index_both(&fluree).await;
         }
         for from in [json!(ALPHA), json!([ALPHA, BETA])] {
             let x = json!(["values", ["?x", [{"@id": "a:b1"}]]]);
@@ -585,4 +592,99 @@ async fn a_batched_block_hands_on_its_parent_rows_as_they_came_in() {
             );
         }
     }
+}
+
+/// An IRI the primary ledger holds nowhere has no id there, yet it is one term
+/// in every form a dataset binds it in: a graph's name, a VALUES cell, a
+/// minted IRI, and what a block over the other ledger hands on. `alpha` codes
+/// the namespace of `b:lone` and has none for `new.example` or a graph's name.
+#[tokio::test]
+async fn an_iri_only_the_other_ledger_holds_is_one_term_in_every_form() {
+    let fluree = seed().await;
+    insert_turtle(
+        &fluree,
+        BETA,
+        &format!(
+            "@prefix b: <{B}> . <{BETA}> b:hidden true .
+             b:lone b:blocked true . <http://new.example/n1> b:blocked true ."
+        ),
+    )
+    .await;
+    let blocked = format!("GRAPH <{BETA}> {{ ?x b:blocked true }}");
+    let minted = "BIND(IRI(CONCAT(\"http://new.example/\", \"n1\")) AS ?x)";
+    let named = "GRAPH ?g { ?s b:rank 11 }";
+    let hidden = format!("GRAPH <{BETA}> {{ ?g b:hidden true }}");
+    let checks = vec![
+        (
+            "a graph's name, by MINUS",
+            dataset(&format!("{named} MINUS {{ {hidden} }}"), "?g"),
+            table(&[]),
+        ),
+        (
+            "a graph's name, by DISTINCT",
+            dataset(
+                &format!("{{ {named} }} UNION {{ {hidden} }}"),
+                "DISTINCT ?g",
+            ),
+            table(&[&[BETA]]),
+        ),
+        (
+            "VALUES cells, by MINUS",
+            dataset(
+                &format!(
+                    "VALUES ?x {{ b:lone <http://new.example/n1> a:b1 }} MINUS {{ {blocked} }}"
+                ),
+                "?x",
+            ),
+            table(&[&["a:b1"]]),
+        ),
+        (
+            "VALUES cells, by EXISTS",
+            dataset(
+                &format!("VALUES ?x {{ b:lone a:b1 }} FILTER EXISTS {{ {blocked} }}"),
+                "?x",
+            ),
+            table(&[&["b:lone"]]),
+        ),
+        (
+            "VALUES cells, grouped",
+            dataset(
+                &format!("{{ VALUES ?x {{ b:lone }} }} UNION {{ {blocked} }}"),
+                "?x (COUNT(*) AS ?n)",
+            ) + " GROUP BY ?x",
+            table(&[&["b:lone", "2"], &["http://new.example/n1", "1"]]),
+        ),
+        (
+            "a minted IRI, by DISTINCT",
+            dataset(
+                &format!("{{ {minted} }} UNION {{ {blocked} }}"),
+                "DISTINCT ?x",
+            ),
+            table(&[&["b:lone"], &["http://new.example/n1"]]),
+        ),
+        (
+            "a minted IRI, by MINUS",
+            dataset(&format!("{minted} MINUS {{ {blocked} }}"), "?x"),
+            table(&[]),
+        ),
+    ];
+    each_state_of(&fluree, &checks).await;
+
+    // The JSON-LD surface, over the ledgers as they are now, indexed.
+    let got = fluree
+        .query_from()
+        .jsonld(&json!({
+            "@context": {"a": A, "b": B},
+            "from": ALPHA,
+            "fromNamed": [BETA],
+            "select": ["?x"],
+            "where": [
+                ["values", ["?x", [{"@id": "b:lone"}, {"@id": "a:b1"}]]],
+                ["minus", ["graph", BETA, {"@id": "?x", "b:blocked": true}]]
+            ]
+        }))
+        .execute_formatted()
+        .await
+        .expect("JSON-LD MINUS");
+    assert_eq!(got, json!([["a:b1"]]));
 }
