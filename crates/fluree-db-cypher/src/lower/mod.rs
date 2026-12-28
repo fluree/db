@@ -1,7 +1,7 @@
 //! Cypher AST → fluree-db-query IR.
 //!
 //! This module is read-path only; write-path lowering lives in
-//! `fluree-db-transact/src/lower_cypher_update.rs`. See
+//! `crates/fluree-db-transact/src/lower_cypher_update.rs`. See
 //! `docs/concepts/cypher.md` for how Cypher maps onto the RDF model.
 
 mod annotation_use;

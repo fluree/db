@@ -7,7 +7,7 @@ reframes the slice before any code, because the code investigation overturned th
 ## The reframe: the machinery already exists — C5 is (probably) a dataset-path admission gap, not "build new"
 
 The slate scoped C5 as building aggregate pushdown from scratch. The code says otherwise.
-`fluree-db-query/src/r2rml/fused_aggregate.rs` (PR-6 / F22) **already** computes:
+`crates/fluree-db-query/src/r2rml/fused_aggregate.rs` (PR-6 / F22) **already** computes:
 - single-`TriplesMap` grouped `COUNT`/`SUM`/`AVG` with GROUP BY keys, folding columnar with no
   per-row RDF materialization (module doc lines 13-14; the `'scan` fold loop at `:1049`);
 - the **fact⋈dim** fused aggregate — group by a dim attribute reached via an FK join, with the

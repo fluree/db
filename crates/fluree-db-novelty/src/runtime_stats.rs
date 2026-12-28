@@ -98,7 +98,7 @@ pub mod stats_merge_site {
 /// proportional to the window. Measured worst case — every flake a duplicate
 /// on its own `(s, p)`, so the probe cache misses on every one, release build,
 /// local file-backed ledger (`issue_1391_reconciliation_cost` in
-/// `fluree-db-api/tests/it_fast_stats_1391_regression.rs`, run with
+/// `crates/fluree-db-api/tests/it_fast_stats_1391_regression.rs`, run with
 /// `--ignored`):
 ///
 /// ```text
@@ -916,7 +916,7 @@ struct BaseIndexProbe<'a> {
     /// could leave a retraction in the window whose matching assert has already
     /// moved into a base this probe reads as of an earlier `t`, charging `0`
     /// where the truth is `-1`. It is, by construction: both production callers
-    /// of `Novelty::clear_up_to` (`fluree-db-ledger/src/lib.rs`) pass
+    /// of `Novelty::clear_up_to` (`crates/fluree-db-ledger/src/lib.rs`) pass
     /// `new_snapshot.t` — the cutoff and the snapshot installed alongside it are
     /// the same value — and both refuse a snapshot whose `t` is below the
     /// current index `t`, so it cannot lag.

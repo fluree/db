@@ -36,10 +36,10 @@ Act with memory_update (same id; an update that changes no field means "re-verif
 ### Memories — 3 of 12 flagged, 12 listed (flagged first)
 - mem:fact-01JDXYZ... [narration:SHIPPED,iso-date] refs: 2 ok
 - mem:fact-01JDABC... refs: 1 ok, MISSING src/moved.rs
-- mem:decision-01JDDEF... refs: 3 ok, 1 churned since last verified (fluree-db-query/src/join.rs 2026-07-29)
+- mem:decision-01JDDEF... refs: 3 ok, 1 churned since last verified (crates/fluree-db-query/src/join.rs 2026-07-29)
 
 ### Changed on this branch with no memory coverage — capture only what code/docs can't show:
-- fluree-db-iceberg/src/manifest.rs
+- crates/fluree-db-iceberg/src/manifest.rs
 ```
 
 ## What the flags mean

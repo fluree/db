@@ -337,7 +337,7 @@ struct Case {
 const PREFIX: &str = "PREFIX bsbm: <http://example.org/bsbm/>\n";
 
 /// Shapes chosen to trigger specific `detect_*` fast paths (see
-/// `fluree-db-query/src/execute/operator_tree.rs`); each comment names the
+/// `crates/fluree-db-query/src/execute/operator_tree.rs`); each comment names the
 /// intended target. Detection is shape-based, so a case that stops matching
 /// after planner changes silently degrades to generic-vs-generic — keep
 /// shapes in sync with the detectors when they evolve.

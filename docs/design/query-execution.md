@@ -29,16 +29,16 @@ flowchart TD
 ## Where this exists in code
 
 - **API entrypoints**
-  - `fluree-db-api/src/view/query.rs`: single-ledger `GraphDb` queries (`query`)
-  - `fluree-db-api/src/view/dataset_query.rs`: dataset queries (`DataSetDb`)
+  - `crates/fluree-db-api/src/view/query.rs`: single-ledger `GraphDb` queries (`query`)
+  - `crates/fluree-db-api/src/view/dataset_query.rs`: dataset queries (`DataSetDb`)
 
 - **Unified query runner**
-  - `fluree-db-query/src/execute/runner.rs`
+  - `crates/fluree-db-query/src/execute/runner.rs`
     - `prepare_execution(db: GraphDbRef<'_>, query: &ExecutableQuery)` builds derived facts/ontology (if enabled), rewrites patterns, and builds the operator tree.
     - `execute_prepared(...)` runs the operator tree using an `ExecutionContext`.
 
 - **Dataset operator**
-  - `fluree-db-query/src/dataset_operator.rs`
+  - `crates/fluree-db-query/src/dataset_operator.rs`
     - `DatasetOperator` wraps every triple-pattern scan. In single-graph mode (the common case) it passes through to one inner `BinaryScanOperator` with negligible overhead. In multi-graph mode (FROM/FROM NAMED datasets) it fans out one inner operator per active graph, drives their lifecycles, and stamps ledger provenance (`Binding::IriMatch`) on results that span multiple ledgers.
     - In a dataset that spans ledgers, a default graph holding only the primary (first) ledger's graphs is not stamped: it reads through that ledger's index and binds its own `Sid`s and ids. What another ledger's scope binds (a `GRAPH` or `SERVICE` body, a search hit) enters it through `ScopeEntry`, as the primary's `Sid` for the IRI with the ledger it came from beside it (`HomeLedger`), which hydration expands the subject from. A new producer of such bindings must go through `ScopeEntry` too.
     - `DatasetBuilder` trait (factory pattern): the planner constructs a `ScanDatasetBuilder` at plan time; `DatasetOperator` calls `build()` at execution time during `open()` to produce per-graph `BinaryScanOperator`s.
@@ -46,12 +46,12 @@ flowchart TD
     - Default-union SET semantics (SPARQL §13.2): when the active default graph is a `>= 2`-member `FROM` union in current mode, `DatasetOperator` deduplicates emitted rows across members (`BatchDeduper`, reusing `DistinctOperator`'s `EqualityNorm` so encoded/decoded twins collapse). Cost model: this is the one place a scan is not bounded-memory streaming — the seen-set grows O(distinct emitted rows), each retained row charges one unit of fuel, and `COUNT(*)` over a union forgoes the per-member count-only shortcut (EXPLAIN reports `default_union_set_merge`). Single-graph, `FROM NAMED`-only, and history-mode scans are untouched (history unions stay bags: per-event rows must not merge). The plan must emit every variable column when the dedup can arm (`emit_is_full`), and the operator fails loud otherwise.
 
 - **Scan operators**
-  - `fluree-db-query/src/binary_scan.rs`
+  - `crates/fluree-db-query/src/binary_scan.rs`
     - `BinaryScanOperator` handles single-graph scanning only. Selects between binary cursor (streaming, integer-ID pipeline) and range fallback at `open()` time based on the `ExecutionContext`.
 
 - **Range fallback**
-  - `fluree-db-core/src/range.rs`: `range_with_overlay(snapshot, g_id, overlay, ...)`
-  - `fluree-db-core/src/range_provider.rs`: `RangeProvider` trait implemented by the binary range provider
+  - `crates/fluree-db-core/src/range.rs`: `range_with_overlay(snapshot, g_id, overlay, ...)`
+  - `crates/fluree-db-core/src/range_provider.rs`: `RangeProvider` trait implemented by the binary range provider
 
 ## Graph scoping (`g_id`)
 
@@ -118,7 +118,7 @@ left-exclusive (hence `t: i64::MIN`); `rhs` is inclusive.
 ## Planner fast paths
 
 Before building the generic operator tree, `build_operator_tree_inner`
-(`fluree-db-query/src/execute/operator_tree.rs`) runs a chain of `detect_*`
+(`crates/fluree-db-query/src/execute/operator_tree.rs`) runs a chain of `detect_*`
 shape recognizers. When one matches, it builds a specialized `FastPathOperator`
 that captures the slow generic tree as a `fallback`; the operator returns
 `Ok(None)` from its `open()`-time closure to defer to that fallback whenever its
@@ -192,7 +192,7 @@ each join multiplies the redundancy into the next hop. On a real 6-hop
 biomedical query this reached 10.17M intermediate rows carrying 4,086 distinct
 values (2,490× redundancy, ~400× slowdown).
 
-The WHERE planner (`fluree-db-query/src/execute/where_plan.rs`,
+The WHERE planner (`crates/fluree-db-query/src/execute/where_plan.rs`,
 `build_sequential_join_block` / `build_sequential_triple_chain`) counters this
 with **early dedup**: at each join step it computes the live-variable set
 (post-WHERE required vars ∪ vars referenced by not-yet-executed

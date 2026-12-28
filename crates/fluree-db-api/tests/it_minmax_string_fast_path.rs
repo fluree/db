@@ -1,4 +1,4 @@
-//! MIN/MAX string fast path (`fluree-db-query/src/fast_min_max_string.rs`).
+//! MIN/MAX string fast path (`crates/fluree-db-query/src/fast_min_max_string.rs`).
 //!
 //! Bulk imports assign string dictionary IDs in lexicographic order
 //! (`lex_sorted_string_ids`), which the fast path relies on to answer

@@ -175,7 +175,7 @@ type GraphTagSets = Vec<(GraphId, Vec<(u32, Vec<u8>)>)>;
 /// The historical tail section appended after the classes section.
 ///
 /// This is the reader-only mirror of the format owned by
-/// `fluree-db-binary-index/src/format/stats_wire.rs` — see the encoder there
+/// `crates/fluree-db-binary-index/src/format/stats_wire.rs` — see the encoder there
 /// for the wire layout and the evolution rules that make the tail safe for
 /// readers on both sides of the change.
 struct HistoricalTail {

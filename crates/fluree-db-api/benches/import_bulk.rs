@@ -35,7 +35,7 @@
 //!   cargo bench -p fluree-db-api --bench import_bulk -- --test
 //!   FLUREE_BENCH_SCALE=medium cargo bench -p fluree-db-api --bench import_bulk
 //!
-//! ## Cargo.toml + budget already wired (see fluree-db-api/Cargo.toml,
+//! ## Cargo.toml + budget already wired (see crates/fluree-db-api/Cargo.toml,
 //! regression-budget.json).
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};

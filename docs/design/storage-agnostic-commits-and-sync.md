@@ -47,12 +47,12 @@ When the server does not support the pack endpoint (returns 404, 405, 406, or 50
 
 | Component | Location |
 |-----------|----------|
-| Wire format (encode/decode), estimation constants | `fluree-db-core/src/pack.rs` |
-| Server-side pack generation + index artifact diff | `fluree-db-api/src/pack.rs` |
-| Server HTTP endpoint | `fluree-db-server/src/routes/pack.rs` |
-| Client-side streaming ingest (`ingest_pack_stream`, `peek_pack_header`, `ingest_pack_stream_with_header`) | `fluree-db-nameservice-sync/src/pack_client.rs` |
-| Origin fetcher pack methods | `fluree-db-nameservice-sync/src/origin.rs` |
-| CLI pull/clone with index transfer + size confirmation | `fluree-db-cli/src/commands/sync.rs` |
-| `set_index_head()` API method | `fluree-db-api/src/commit_transfer.rs` |
+| Wire format (encode/decode), estimation constants | `crates/fluree-db-core/src/pack.rs` |
+| Server-side pack generation + index artifact diff | `crates/fluree-db-api/src/pack.rs` |
+| Server HTTP endpoint | `crates/fluree-db-server/src/routes/pack.rs` |
+| Client-side streaming ingest (`ingest_pack_stream`, `peek_pack_header`, `ingest_pack_stream_with_header`) | `crates/fluree-db-nameservice-sync/src/pack_client.rs` |
+| Origin fetcher pack methods | `crates/fluree-db-nameservice-sync/src/origin.rs` |
+| CLI pull/clone with index transfer + size confirmation | `crates/fluree-db-cli/src/commands/sync.rs` |
+| `set_index_head()` API method | `crates/fluree-db-api/src/commit_transfer.rs` |
 
 For the full design document including graph source packing and protocol evolution, see `STORAGE_AGNOSTIC_COMMITS_AND_SYNC.md` (repo root).

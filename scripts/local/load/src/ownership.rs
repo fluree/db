@@ -1,4 +1,4 @@
-//! Local mirror of `fluree-db-consensus/src/raft/ownership.rs`.
+//! Local mirror of `crates/fluree-db-consensus/src/raft/ownership.rs`.
 //!
 //! Same xxh64 seed, same key-digest construction, same tie-break
 //! (higher NodeId wins on score tie), so this tool can compute the

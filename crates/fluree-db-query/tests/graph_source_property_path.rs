@@ -10,16 +10,16 @@
 //!
 //! * `prefix_*` reproduces the MECHANISM of the reported behavior. A
 //!   graph-source view is a `LedgerSnapshot::genesis(gs_id)` — an EMPTY native
-//!   snapshot (see `fluree-db-api/src/view/fluree_ext.rs`). `PropertyPathOperator`
+//!   snapshot (see `crates/fluree-db-api/src/view/fluree_ext.rs`). `PropertyPathOperator`
 //!   reads edges only through `range_with_overlay` over that snapshot's SPOT/POST/PSOT
-//!   indexes (`fluree-db-query/src/property_path.rs`), so it sees zero edges. The
+//!   indexes (`crates/fluree-db-query/src/property_path.rs`), so it sees zero edges. The
 //!   arm asserts the exact reported matrix falls out of running the path operator
 //!   against a genesis snapshot: `+` empty, `*`/`?` identity-only.
 //!
 //! * `guard_*` asserts what the engine does on the same route: the R2RML
 //!   rewrite flags a residual `Pattern::PropertyPath` as an unsupported sub-scope
-//!   (`fluree-db-query/src/r2rml/rewrite.rs`) and `GraphOperator` refuses the
-//!   query (`fluree-db-query/src/graph.rs`), instead of returning the silent
+//!   (`crates/fluree-db-query/src/r2rml/rewrite.rs`) and `GraphOperator` refuses the
+//!   query (`crates/fluree-db-query/src/graph.rs`), instead of returning the silent
 //!   wrong answer. A fixed-length triple in the same block still lowers to an
 //!   R2RML scan and reaches the provider.
 //!
@@ -29,7 +29,7 @@
 //!   the API layer runs before execution to refuse those; here we pin both that
 //!   it flags them and that the executor alone does not, which is why the check
 //!   has to exist at all. The end-to-end routing assertions live in
-//!   `fluree-db-api/src/view/query.rs`, where the graph-source view is built.
+//!   `crates/fluree-db-api/src/view/query.rs`, where the graph-source view is built.
 
 use async_trait::async_trait;
 use fluree_db_core::{GraphDbRef, LedgerSnapshot, NoOverlay, Sid, Tracker};
@@ -146,7 +146,7 @@ fn path_query(snapshot: &LedgerSnapshot, modifier: PathModifier) -> (VarRegistry
 
 /// Wrap `inner` in `GRAPH <fs3repro:main> { … }`, exactly as
 /// `maybe_wrap_for_graph_source` does for a query addressed to a graph source
-/// (`fluree-db-api/src/view/query.rs`).
+/// (`crates/fluree-db-api/src/view/query.rs`).
 fn wrap_in_graph(query: &mut Query) {
     let inner = std::mem::take(&mut query.patterns);
     query.patterns = vec![Pattern::Graph {

@@ -1,7 +1,7 @@
 //! Batched `rdf:type` lookup must resolve overlay lifecycles.
 //!
 //! `RangeProvider::lookup_subject_predicate_refs_batched` is the latency path
-//! policy enforcement uses for `f:onClass` (`fluree-db-policy/src/class_lookup.rs`)
+//! policy enforcement uses for `f:onClass` (`crates/fluree-db-policy/src/class_lookup.rs`)
 //! and the indexer uses for class/property stats. It has three internal paths,
 //! picked by what the persisted index can contribute; the one taken when the
 //! target graph has no PSOT branch served the overlay assert-only, with no

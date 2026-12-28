@@ -176,7 +176,7 @@ Anything else in an import graph — in particular, instance data —
 **does not surface** in the reasoner's view. See
 `fluree_db_core::{is_schema_predicate, is_schema_class}` for the canonical
 checks and
-`fluree-db-api/tests/it_reasoning_imports.rs::instance_data_in_schema_graph_does_not_leak`
+`crates/fluree-db-api/tests/it_reasoning_imports.rs::instance_data_in_schema_graph_does_not_leak`
 for the regression test.
 
 ## Caching
@@ -250,7 +250,7 @@ see the full closure on `g_id=0` reads.
 ## Testing
 
 The acceptance suite lives in
-`fluree-db-api/tests/it_reasoning_imports.rs` and covers:
+`crates/fluree-db-api/tests/it_reasoning_imports.rs` and covers:
 
 - Same-ledger auto resolution of a named schema source.
 - Transitive `A → B` with a subclass edge in `B`.

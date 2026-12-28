@@ -386,7 +386,7 @@ async fn build_policy_context_from_opts_inner(
     //
     // Deliberately the ESTIMATE merge (#1391). Policy enforcement reads which
     // properties a class *has*, never how many facts carry them
-    // (`fluree-db-policy/src/index.rs`), and this builder runs uncached on
+    // (`crates/fluree-db-policy/src/index.rs`), and this builder runs uncached on
     // every governed query, where per-fact base probes would be a real cost.
     //
     // "Never reads a count" is not quite "count drift cannot matter", though:

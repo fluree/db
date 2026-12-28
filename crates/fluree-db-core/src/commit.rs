@@ -642,7 +642,7 @@ pub enum GraphRegistrationProbe {
 /// future optimization (see follow-up notes in the PR description that
 /// added this helper).
 ///
-/// [^1]: `fluree-db-api/src/indexer_config_provider.rs`
+/// [^1]: `crates/fluree-db-api/src/indexer_config_provider.rs`
 pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
     store: &C,
     head_id: &ContentId,

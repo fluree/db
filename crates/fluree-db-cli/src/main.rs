@@ -90,7 +90,7 @@ fn init_tracing(cli: &Cli) {
 
 /// Initialize the OTEL tracing layer (same configuration as fluree-db-server).
 ///
-/// SYNC: This function mirrors `fluree-db-server/src/telemetry.rs::init_otel_layer`.
+/// SYNC: This function mirrors `crates/fluree-db-server/src/telemetry.rs::init_otel_layer`.
 /// If you change the exporter, sampler, batch processor, or Targets filter here,
 /// apply the same change there. Both must stay in lock-step.
 /// See CLAUDE.md § "Tracing & OTEL Spans" for the maintenance protocol.
@@ -173,7 +173,7 @@ fn init_otel_layer(
 
     // Register W3C TraceContext propagator (kept in sync with fluree-db-server).
     //
-    // SYNC: fluree-db-server/src/telemetry.rs::init_otel_layer registers the
+    // SYNC: crates/fluree-db-server/src/telemetry.rs::init_otel_layer registers the
     // same propagator. See CLAUDE.md § "Tracing & OTEL Spans".
     global::set_text_map_propagator(opentelemetry_sdk::propagation::TraceContextPropagator::new());
 

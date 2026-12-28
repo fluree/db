@@ -49,7 +49,7 @@
 //!
 //! Both scenarios bind a subject, which is what keeps their matched set
 //! small. One caller does not: `probe_timestamp_axis`
-//! (`fluree-db-api/src/time_resolve.rs:154`, the `@iso:`/timestamp
+//! (`crates/fluree-db-api/src/time_resolve.rs:154`, the `@iso:`/timestamp
 //! time-travel probe) issues `RangeMatch::predicate(..)` — predicate only, no
 //! subject, no object — with `flake_limit(1)` against the txn-meta graph, and
 //! adds `object_bounds` when resolving `after: Some`. Its matched set is one
@@ -82,7 +82,7 @@
 //!   cargo bench -p fluree-db-api --bench query_overlay_only_range -- --test
 //!   FLUREE_BENCH_SCALE=medium cargo bench -p fluree-db-api --bench query_overlay_only_range
 //!
-//! ## Cargo.toml + budget already wired (see fluree-db-api/Cargo.toml,
+//! ## Cargo.toml + budget already wired (see crates/fluree-db-api/Cargo.toml,
 //! regression-budget.json).
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};

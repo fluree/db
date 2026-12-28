@@ -4537,7 +4537,7 @@ fn deferred_storage_builder(
 /// Takes OWNED handles (Arcs + owned config) so it can be called BOTH eagerly and
 /// from the deferred [`LazyS3Storage`] builder — which must be `'static`, because
 /// the Parquet reads `Arc::clone` the storage into `tokio::spawn` (in
-/// `fluree-db-iceberg/src/io/send_parquet.rs`) and the provider holds `fluree: &'a`
+/// `crates/fluree-db-iceberg/src/io/send_parquet.rs`) and the provider holds `fluree: &'a`
 /// (a borrow that cannot cross the spawn). A future refactor that narrows this back
 /// to `&'a` will not fail here — it surfaces as a `'static`-bound lifetime error at
 /// that spawn site, so the ownership is load-bearing, not incidental. This runs ONLY when

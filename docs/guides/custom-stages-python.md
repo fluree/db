@@ -7,7 +7,7 @@ owns. Queries, datalog rules and later steps then read that graph like any
 other data, and every published result stays queryable as of the commit
 that published it.
 
-The [reference worker](https://github.com/fluree/db/tree/main/fluree-db-python/examples/reference_worker)
+The [reference worker](https://github.com/fluree/db/tree/main/crates/fluree-db-python/examples/reference_worker)
 is a working example of the pattern, built only on the
 [Python package](../getting-started/python.md)'s ordinary query and
 transaction calls. Its manifest format is experimental.

@@ -1,6 +1,6 @@
 //! The whole-graph memory backstop, in a binary of its own.
 //!
-//! `whole_graph_scan_limit()` (fluree-db-transact/src/stage.rs) reads
+//! `whole_graph_scan_limit()` (crates/fluree-db-transact/src/stage.rs) reads
 //! `FLUREE_MAX_GRAPH_SCAN_FLAKES` from the process environment on every scan
 //! and has no programmatic override, so setting that variable is the only way
 //! to exercise the cap.

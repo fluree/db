@@ -2,7 +2,7 @@
 
 Branch: `perf/family-c-filter-join` (base `perf/browse-parity` @ `d21001854`).
 The widening lifts the join-path blanket filter decline in
-`fluree-db-query/src/r2rml/fused_aggregate.rs::resolve_join_at_open` and ports the
+`crates/fluree-db-query/src/r2rml/fused_aggregate.rs::resolve_join_at_open` and ports the
 single-table `FilterPlan` machinery to the join path (fact-side residual in the
 fact fold; terminal-dim residual during the FK→GKey map build). Closes the two
 deployed production DNFs (P4-famc-probe.md).
@@ -12,8 +12,8 @@ Rides `FLUREE_FUSED_R2RML_AGG_JOIN` as a widening — the join sub-switch OFF �
 `resolve_join_at_open` is never reached ⇒ a filtered join reverts to materialize.
 
 ## cargo fmt --check (my files) — CLEAN
-`rustfmt --edition 2021 --check fluree-db-query/src/r2rml/fused_aggregate.rs
-fluree-bench-virtual/src/corpus.rs` → exit 0. (The pre-existing `hash_join.rs`
+`rustfmt --edition 2021 --check crates/fluree-db-query/src/r2rml/fused_aggregate.rs
+crates/fluree-bench-virtual/src/corpus.rs` → exit 0. (The pre-existing `hash_join.rs`
 whitespace drift noted in DEC-002 is NOT my file and was left untouched.)
 
 ## clippy — CLEAN for my code (--all-targets --no-deps)

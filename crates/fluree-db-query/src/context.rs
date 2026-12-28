@@ -120,7 +120,7 @@ pub const GROUP_EST_BYTES: usize = 128;
 /// This is the sound, minimal static form. A dynamic divisor equal to the ACTUAL
 /// live concurrency (so a lone query keeps the full budget) needs a process-wide
 /// active-*top-level*-query count — which only the server request boundary
-/// (`fluree-db-server/src/query_control.rs`) can measure without miscounting
+/// (`crates/fluree-db-server/src/query_control.rs`) can measure without miscounting
 /// nested policy/reasoning/sub-queries that re-enter the engine. Deferred there.
 pub fn query_budget_share_div() -> usize {
     std::env::var("FLUREE_QUERY_BUDGET_SHARE_DIV")

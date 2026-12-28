@@ -226,7 +226,7 @@ For Vim with CoC:
 git checkout -b feature/my-feature
 
 # Edit code
-vim fluree-db-query/src/execute.rs
+vim crates/fluree-db-query/src/execute.rs
 
 # Format
 cargo fmt
@@ -375,16 +375,16 @@ perf report
 
 ### Add New Query Feature
 
-1. Add to query parser (fluree-db-query/src/parse/)
-2. Add to query executor (fluree-db-query/src/execute/)
-3. Add tests (fluree-db-query/tests/)
+1. Add to query parser (crates/fluree-db-query/src/parse/)
+2. Add to query executor (crates/fluree-db-query/src/execute/)
+3. Add tests (crates/fluree-db-query/tests/)
 4. Update documentation (docs/query/)
 
 ### Add New Transaction Feature
 
-1. Add to transaction parser (fluree-db-transact/src/parse/)
-2. Add to staging logic (fluree-db-transact/src/stage.rs)
-3. Add tests (fluree-db-transact/tests/)
+1. Add to transaction parser (crates/fluree-db-transact/src/parse/)
+2. Add to staging logic (crates/fluree-db-transact/src/stage.rs)
+3. Add tests (crates/fluree-db-transact/tests/)
 4. Update documentation (docs/transactions/)
 
 ### Add New Storage Backend
@@ -400,7 +400,7 @@ perf report
 ### Module Structure
 
 ```text
-fluree-db-query/
+crates/fluree-db-query/
 ├── src/
 │   ├── lib.rs           # Public API and re-exports
 │   ├── triple.rs        # TriplePattern, Ref, Term, DatatypeConstraint

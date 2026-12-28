@@ -53,7 +53,7 @@ exactly. The docs are trustworthy design inputs *after* the corrections below.
    (`sparql12-wave1.md` §1.2), which is folded into the same PR.
 3. **"Removing the #1279 default-graph enumeration updates exactly two tests"**
    (`named-graph-dataset.md` §6). A third test pins the extension:
-   `fluree-db-api/tests/it_upsert_duplicate_ids_repro.rs:228` (file-backed,
+   `crates/fluree-db-api/tests/it_upsert_duplicate_ids_repro.rs:228` (file-backed,
    binary-index path). *Hedge:* PR-G1's blast radius and reviewer sign-off
    scope include all three test updates.
 4. **"#1317 plausibly shares BUG-2's root cause"** (`named-graph-dataset.md`
@@ -87,10 +87,10 @@ exactly. The docs are trustworthy design inputs *after* the corrections below.
    change. It becomes an explicitly at-risk item inside PR-X2 with its own
    bench gate, deferrable with a register entry.
 8. **"All RDF-lexical double output paths = the 4 cited sites"**
-   (`lexer-formatter.md` §1b). Misses `fluree-db-api/src/export.rs:1236-1249`
+   (`lexer-formatter.md` §1b). Misses `crates/fluree-db-api/src/export.rs:1236-1249`
    and `:1465-1477` (N-Triples/N-Quads export, `format!("{f:E}")` → `"1E6"`),
    and `LiteralValue::lexical()` is also consumed by the R2RML extractor
-   (`fluree-db-r2rml/src/loader/extractor.rs:457,478`). *Hedge:* PR-L2 scope
+   (`crates/fluree-db-r2rml/src/loader/extractor.rs:457,478`). *Hedge:* PR-L2 scope
    includes the export sites; the R2RML/Iceberg workstream is flagged on the
    PR; DoD requires a whole-workspace consumer grep.
 9. **"The bnode-dot lexer fix strictly widens what lexes; byte-identical for
@@ -283,7 +283,7 @@ Cross-cluster file-collision watchlist: `validate/mod.rs` (PR-2, PR-U1, PR-2's
 wave-2 negative — merge-order only, no semantic conflict; note PR-U1 *removes*
 the DELETE-WHERE-GRAPH rejection while others add checks);
 `parse/query/term.rs`/`pattern.rs` (PR-1's P1/P8 before PR-W2A/W2BC);
-`fluree-graph-turtle/src/lex/lexer.rs` (PR-L1 vs PR-W15 — land L1 first,
+`crates/fluree-graph-turtle/src/lex/lexer.rs` (PR-L1 vs PR-W15 — land L1 first,
 tiny); `where_plan.rs` (PR-X1 D1 vs W-1); `graph.rs` (PR-G1 vs residual A1-A4
 — merged by construction here).
 
@@ -423,7 +423,7 @@ Independent of W3C work; all confirmed end-to-end through public surfaces.
 
 1. **SPARQL UPDATE: multi-operation (`;`) requests silently execute only the
    first operation.** `parse_sparql` returns after one operation with no
-   trailing-token check (`fluree-db-sparql/src/parse/query/mod.rs:40-74,
+   trailing-token check (`crates/fluree-db-sparql/src/parse/query/mod.rs:40-74,
    193-207`); `parse_and_lower_sparql_update` lowers the single body. A request
    like `INSERT …; DELETE …` commits the INSERT and silently discards
    everything after the first `;` — verified through
@@ -436,7 +436,7 @@ Independent of W3C work; all confirmed end-to-end through public surfaces.
    query API; the same filter with any variable reference works. Root cause:
    `required_vars = referenced_vars()` is empty, so the filter is "eligible"
    before any triple binds and is inlined against the seed row
-   (`fluree-db-query/src/execute/where_plan.rs:697, :990`). Silent wrong
+   (`crates/fluree-db-query/src/execute/where_plan.rs:697, :990`). Silent wrong
    results; planner-only fix (evaluate constant filters once per stream).
 3. **DATATYPE()/LANG() reject any non-variable argument.**
    `eval/rdf.rs:58-62` bails unless the argument is a bare `Expression::Var`;
@@ -450,7 +450,7 @@ Independent of W3C work; all confirmed end-to-end through public surfaces.
    `DELETE {…} USING <g3> WHERE { GRAPH <g2> {…} }` deletes rows it must not
    (dawg-delete-using-02a: expected 5 triples remain, got 3). Single-operation,
    verified; the explicit GRAPH block is polluted by USING scoping
-   (`fluree-db-transact/src/stage.rs:1382-1399` region). Data loss in a
+   (`crates/fluree-db-transact/src/stage.rs:1382-1399` region). Data loss in a
    supported UPDATE form.
 5. **`GRAPH ?g` binds the graph name as an `xsd:string` literal and enumerates
    the default graph.** `graph.rs:314-323` builds `Binding::Lit{String}` where
@@ -466,7 +466,7 @@ Independent of W3C work; all confirmed end-to-end through public surfaces.
    correlated/EXISTS contexts.
 7. **Turtle import fails on `_:label.` (blank-node label followed by the
    statement dot).** `parse_blank_node_name`
-   (`fluree-graph-turtle/src/lex/lexer.rs:477-490`) greedily consumes the dot
+   (`crates/fluree-graph-turtle/src/lex/lexer.rs:477-490`) greedily consumes the dot
    then hard-errors ("unexpected character '_'"), rejecting valid Turtle that
    every other store ingests. Fix design must use trailing-dot rewind so
    `_:a..b` (valid, currently accepted) keeps lexing (§1.1-9).

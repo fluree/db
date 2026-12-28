@@ -1,4 +1,4 @@
-//! Per-distinct-string fold fast path (`fluree-db-query/src/fast_string_fold.rs`).
+//! Per-distinct-string fold fast path (`crates/fluree-db-query/src/fast_string_fold.rs`).
 //!
 //! Covers the six Sparqloscope timeout shapes: COUNT(*) with REGEX/CONTAINS
 //! filters and SUM of STRLEN / STRLEN∘STRBEFORE / STRLEN∘STRAFTER /

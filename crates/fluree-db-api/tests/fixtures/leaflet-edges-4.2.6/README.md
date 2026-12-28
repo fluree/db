@@ -15,7 +15,7 @@ Each index was built with `leaflet_rows = 2` and `leaflets_per_leaf = 3`.
 `storage/` is the file store the run below wrote, without its lock files.
 
 The generator ran as an ignored test appended to
-`fluree-db-api/tests/it_query_sparql_indexed.rs` on `main`, with
+`crates/fluree-db-api/tests/it_query_sparql_indexed.rs` on `main`, with
 `FIXTURE_OUT=<dir>`:
 
 ```rust

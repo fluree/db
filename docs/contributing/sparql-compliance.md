@@ -267,7 +267,7 @@ If you suspect an infinite loop, the subprocess timeout will catch it automatica
 
 ### Step 4: Investigate the Root Cause
 
-For **parser issues**, the relevant code is in `fluree-db-sparql/`. Start with:
+For **parser issues**, the relevant code is in `crates/fluree-db-sparql/`. Start with:
 
 - `src/parser/` — Grammar rules and parser combinators
 - `src/ast/` — AST types the parser emits
@@ -346,13 +346,13 @@ Category: Positive syntax test (parser should accept this query but rejects it)
 
 The query file is at: testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/syntax-select-expr-04.rq
 
-The SPARQL parser is in fluree-db-sparql/. The parse entry point is
+The SPARQL parser is in crates/fluree-db-sparql/. The parse entry point is
 `parse_sparql()` which returns `ParseOutput<SparqlAst>` — check `has_errors()`.
 
 Please:
 1. Read the failing query file
 2. Understand what SPARQL feature it tests
-3. Find the relevant parser grammar in fluree-db-sparql/src/parser/
+3. Find the relevant parser grammar in crates/fluree-db-sparql/src/parser/
 4. Identify why the parser rejects this input
 5. Propose a fix
 ```
@@ -391,11 +391,11 @@ When asking Claude Code for help, these files provide essential context:
 | Eval test handler (data load + query + compare) | `testsuite-sparql/src/query_handler.rs`           |
 | Expected result parsing (.srx/.srj)             | `testsuite-sparql/src/result_format.rs`           |
 | Isomorphic result comparison                    | `testsuite-sparql/src/result_comparison.rs`       |
-| SPARQL parser entry point                       | `fluree-db-sparql/src/lib.rs` (`parse_sparql()`)  |
-| Parser grammar rules                            | `fluree-db-sparql/src/parser/`                    |
-| SPARQL AST types                                | `fluree-db-sparql/src/ast/`                       |
-| Query engine                                    | `fluree-db-query/src/`                            |
-| API orchestration                               | `fluree-db-api/src/`                              |
+| SPARQL parser entry point                       | `crates/fluree-db-sparql/src/lib.rs` (`parse_sparql()`)  |
+| Parser grammar rules                            | `crates/fluree-db-sparql/src/parser/`                    |
+| SPARQL AST types                                | `crates/fluree-db-sparql/src/ast/`                       |
+| Query engine                                    | `crates/fluree-db-query/src/`                            |
+| API orchestration                               | `crates/fluree-db-api/src/`                              |
 | W3C SPARQL test categories                      | `testsuite-sparql/tests/w3c_sparql.rs`            |
 
 ### Batch Processing Tips
@@ -410,13 +410,13 @@ These 3 tests all timeout in the parser on BIND expressions:
 
 All are in testsuite-sparql/rdf-tests/sparql/sparql11/syntax-query/.
 
-The parser code for BIND is in fluree-db-sparql/src/parser/. Please find the
+The parser code for BIND is in crates/fluree-db-sparql/src/parser/. Please find the
 common root cause and fix all three.
 ```
 
 ## Query Surface Parity (JSON-LD)
 
-SPARQL, JSON-LD query, and Cypher (`fluree-db-cypher`) all compile to the **same intermediate representation** (`fluree-db-query/src/ir.rs`) and share the entire execution engine. Team guideline — every W3C compliance fix must classify itself as one of:
+SPARQL, JSON-LD query, and Cypher (`fluree-db-cypher`) all compile to the **same intermediate representation** (`crates/fluree-db-query/src/ir.rs`) and share the entire execution engine. Team guideline — every W3C compliance fix must classify itself as one of:
 
 1. **IR/engine-level fix** (evaluation semantics, planner, operators, storage): the fix lands once and applies to all surfaces implicitly — the user-facing syntax of each surface is unchanged. Still add a JSON-LD regression test for the fixed behavior (see below): the W3C submodule guards the SPARQL surface, but nothing guards the same semantics through the JSON-LD surface unless we write it.
 
@@ -430,16 +430,16 @@ SPARQL, JSON-LD query, and Cypher (`fluree-db-cypher`) all compile to the **same
 
 **Regression-test rule:** a compliance fix is not done when the W3C test goes green — it is done when the register entry is removed AND an equivalent JSON-LD test exists for behavior that JSON-LD can express.
 
-**Known corpus blind spot — CONSTRUCT result-graph serialization.** The W3C CONSTRUCT suites do run through the JSON-LD serializer (`query_handler.rs` formats the result with `to_construct`, then compares graphs for isomorphism), so a serializer defect is *reachable* by the suite — but the corpus contains no test where one subject carries the **same object under two different predicates**. A formatter that deduplicated objects per subject instead of per predicate therefore dropped a distinct triple while all 1,420 tests stayed green. Isomorphism comparison also cannot see a triple emitted twice, so neither direction of an RDF-set-semantics bug is corpus-guarded. Serialization changes that touch the CONSTRUCT/DESCRIBE graph path need engine-side regression tests regardless of a green suite: `fluree-graph-format/tests/construct_value_dedup.rs` (serializer alone) and the set-semantics block in `fluree-db-api/tests/it_query_construct.rs` (JSON-LD and RDF/XML, novelty and indexed), whose output-format gate in the same file also runs Turtle and N-Triples and every other `OutputFormat`.
+**Known corpus blind spot — CONSTRUCT result-graph serialization.** The W3C CONSTRUCT suites do run through the JSON-LD serializer (`query_handler.rs` formats the result with `to_construct`, then compares graphs for isomorphism), so a serializer defect is *reachable* by the suite — but the corpus contains no test where one subject carries the **same object under two different predicates**. A formatter that deduplicated objects per subject instead of per predicate therefore dropped a distinct triple while all 1,420 tests stayed green. Isomorphism comparison also cannot see a triple emitted twice, so neither direction of an RDF-set-semantics bug is corpus-guarded. Serialization changes that touch the CONSTRUCT/DESCRIBE graph path need engine-side regression tests regardless of a green suite: `crates/fluree-graph-format/tests/construct_value_dedup.rs` (serializer alone) and the set-semantics block in `crates/fluree-db-api/tests/it_query_construct.rs` (JSON-LD and RDF/XML, novelty and indexed), whose output-format gate in the same file also runs Turtle and N-Triples and every other `OutputFormat`.
 
 ### Where to add parity tests
 
 | Language | Test files |
 | -------- | ---------- |
-| SPARQL   | `fluree-db-api/tests/it_query_sparql.rs` |
-| JSON-LD  | `fluree-db-api/tests/it_query.rs`, `it_query_analytical.rs`, `it_query_grouping.rs` |
-| UPDATE / transact | `fluree-db-api/tests/it_transact_update.rs`, `it_named_graphs.rs` (SPARQL UPDATE and JSON-LD transactions share the `Txn` IR — fixes to either surface add the counterpart test here) |
-| Shared   | Unit tests in `fluree-db-query/src/` modules |
+| SPARQL   | `crates/fluree-db-api/tests/it_query_sparql.rs` |
+| JSON-LD  | `crates/fluree-db-api/tests/it_query.rs`, `it_query_analytical.rs`, `it_query_grouping.rs` |
+| UPDATE / transact | `crates/fluree-db-api/tests/it_transact_update.rs`, `it_named_graphs.rs` (SPARQL UPDATE and JSON-LD transactions share the `Txn` IR — fixes to either surface add the counterpart test here) |
+| Shared   | Unit tests in `crates/fluree-db-query/src/` modules |
 
 ### Validation after shared-code changes
 

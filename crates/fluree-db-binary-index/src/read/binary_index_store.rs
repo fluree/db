@@ -482,7 +482,7 @@ pub struct BinaryIndexStore {
     /// `dyn ContentStore::miss_register`, a vtable call, at six sites and up
     /// to ~3 times per leaf open. Caching it also takes dyn dispatch out of
     /// the `residency`-enabled build, which is the build the api benches
-    /// compile (see the dev-dependency note in `fluree-db-api/Cargo.toml`),
+    /// compile (see the dev-dependency note in `crates/fluree-db-api/Cargo.toml`),
     /// narrowing the gap between what is measured and what ships.
     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
     residency_mode: bool,

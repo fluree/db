@@ -7672,7 +7672,7 @@ mod tests {
         // later triple may join ahead of it. (An OPTIONAL written FIRST is a
         // different query — `LeftJoin({}, O)` — and must stay first; see
         // `leading_optional_is_joined_not_left_joined` in
-        // fluree-db-api/tests/it_optional_after_union.rs.)
+        // crates/fluree-db-api/tests/it_optional_after_union.rs.)
         let s = VarId(0);
         let o1 = VarId(1);
         let o2 = VarId(2);

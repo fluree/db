@@ -4,7 +4,7 @@
 **Branch:** `perf/r2rml-pr6-rollup-fusedagg` (off `perf/r2rml-pr4b-batched-optional` HEAD `01abe5412`)
 **Status:** APPROVED (§11) — **6a IMPLEMENTED + GREEN** (§12.1: all four gates fuse, 0 mismatch, q032 70s→308ms, sentinel + q008-decline confirmed); 6b + F9 not started.
 **Companions:** `05-diagnosis.md` (H6 deferred behind H1), `09-stacked-rebaseline.md` §3 (q008/q009/q032 are now operator-bound — the H6 case, visible post-PR-2), `ROADMAP.md` PR-6, `04-findings-register.md` F9.
-**Code read at this HEAD:** `fluree-db-query/src/r2rml/fused_aggregate.rs`, `.../r2rml/operator.rs`, `.../ir/adapters.rs` (`R2rmlPattern`), `.../execute/operator_tree.rs` (the fused hook), `fluree-db-api/src/format/{sparql.rs,iri.rs,sparql_xml.rs}`.
+**Code read at this HEAD:** `crates/fluree-db-query/src/r2rml/fused_aggregate.rs`, `.../r2rml/operator.rs`, `.../ir/adapters.rs` (`R2rmlPattern`), `.../execute/operator_tree.rs` (the fused hook), `crates/fluree-db-api/src/format/{sparql.rs,iri.rs,sparql_xml.rs}`.
 
 ---
 
@@ -192,8 +192,8 @@ Both ride the same kill switch (§8). If review prefers, 6b can be a follow-on P
 ## 12. Implementation status — commit 6a (0/1-hop) IN PROGRESS
 
 **Files changed (only these two; no unrelated fmt):**
-- `fluree-db-query/src/r2rml/fused_aggregate.rs` — the join fold.
-- `fluree-db-query/src/execute/operator_tree.rs` — the HAVING wrap in the fused hook (+9 lines).
+- `crates/fluree-db-query/src/r2rml/fused_aggregate.rs` — the join fold.
+- `crates/fluree-db-query/src/execute/operator_tree.rs` — the HAVING wrap in the fused hook (+9 lines).
 
 **What 6a does:**
 - **Sub-switch** `fused_r2rml_agg_join_enabled()` (`FLUREE_FUSED_R2RML_AGG_JOIN`, on by default); the master `FLUREE_FUSED_R2RML_AGG` still gates the whole path.
@@ -245,4 +245,4 @@ Both ride the same kill switch (§8). If review prefers, 6b can be a follow-on P
 
 Unit suite **1209 passed / 0 failed** (added `order_chain_orders_linear_and_declines_nonlinear` — orders a shuffled 3-pattern chain, declines a 3-cycle and a branch). The cycle-guard is `order_chain`'s "no root ⇒ decline" + the walk's `seen[]` check.
 
-**F9 rider** (separate 3rd commit): one line at `fluree-db-api/src/format/sparql.rs:332` — `Binding::Iri(iri)` now renders via `compactor.compact_id_iri(iri)` (the exact call `IriMatch` uses), so a virtual R2RML predicate/type IRI CURIE-compacts against the query `@context` + snapshot namespaces identically to a native `Sid` binding. SPARQL-results-JSON only; JSON-LD + SPARQL-XML untouched (both already emit full IRIs on both sides). DoD: q002/q042 flip hash-green vs the native oracle (validation in flight).
+**F9 rider** (separate 3rd commit): one line at `crates/fluree-db-api/src/format/sparql.rs:332` — `Binding::Iri(iri)` now renders via `compactor.compact_id_iri(iri)` (the exact call `IriMatch` uses), so a virtual R2RML predicate/type IRI CURIE-compacts against the query `@context` + snapshot namespaces identically to a native `Sid` binding. SPARQL-results-JSON only; JSON-LD + SPARQL-XML untouched (both already emit full IRIs on both sides). DoD: q002/q042 flip hash-green vs the native oracle (validation in flight).

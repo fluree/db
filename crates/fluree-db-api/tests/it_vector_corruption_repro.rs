@@ -820,7 +820,7 @@ async fn sparql_insert_data_embedding_vector_literal_round_trips_after_indexing(
 /// After the vector-retraction PR, `incremental_resolve` pre-loads the base
 /// vector arena into `shared.vectors` so chunk inserts return globally
 /// correct handles by appending. The downstream upload code in
-/// `fluree-db-indexer/src/build/incremental.rs` (the "Extending an
+/// `crates/fluree-db-indexer/src/build/incremental.rs` (the "Extending an
 /// existing vector arena" arm), however, still treats `arena.raw_values()`
 /// as if it held only chunk-new entries. With the pre-load it actually
 /// holds base + chunk, so:

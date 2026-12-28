@@ -20,7 +20,7 @@ The engine runs single-threaded on the worker's event loop. No tokio runtime is 
 cargo check --target wasm32-unknown-unknown -p fluree-db-wasm --all-targets
 cargo clippy -p fluree-db-wasm --all-targets --no-deps
 wasm-pack test --headless --chrome fluree-db-wasm          # Rust-level, in a worker
-cd fluree-db-wasm/js && node scripts/build.mjs && node scripts/smoke-browser.mjs   # shipped package
+cd crates/fluree-db-wasm/js && node scripts/build.mjs && node scripts/smoke-browser.mjs   # shipped package
 ```
 
 CI runs the last two in the `wasm-smoke` job (`.github/workflows/ci.yml`) next to the `wasm32` compile check.

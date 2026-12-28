@@ -12,7 +12,7 @@ When you run `fluree memory mcp-install`, a short "rules file" gets written alon
 | Windsurf | Not written — add your own guidance to Windsurf's memory / rules UI |
 | Zed | Not written — add your own guidance via Zed's assistant settings |
 
-The canonical source for the default text lives in `fluree-db-memory/rules/fluree_rules.md` in the repo; the Cursor and VS Code installers copy it verbatim. The Claude Code installer appends a short variant directly to `CLAUDE.md`. Windsurf and Zed don't have a conventional per-project rules-file slot that `mcp-install` targets automatically — the paragraph below is a reasonable starting point if you want to paste one in yourself.
+The canonical source for the default text lives in `crates/fluree-db-memory/rules/fluree_rules.md` in the repo; the Cursor and VS Code installers copy it verbatim. The Claude Code installer appends a short variant directly to `CLAUDE.md`. Windsurf and Zed don't have a conventional per-project rules-file slot that `mcp-install` targets automatically — the paragraph below is a reasonable starting point if you want to paste one in yourself.
 
 ## What the default says
 

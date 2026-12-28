@@ -99,7 +99,7 @@ Requires the pinned Rust toolchain plus the `wasm32-unknown-unknown` target, the
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version "$(grep -A1 'name = "wasm-bindgen"$' ../../../Cargo.lock | tail -1 | cut -d'"' -f2)" --locked
-cd fluree-db-wasm/js && npm install
+cd crates/fluree-db-wasm/js && npm install
 node scripts/build.mjs            # → pkg/ (wasm + glue) and dist/ (TS output); prints sizes
 node scripts/serve.mjs            # http://127.0.0.1:8787/demo/
 node scripts/smoke-browser.mjs    # headless-Chrome end-to-end check (positive ran-marker)

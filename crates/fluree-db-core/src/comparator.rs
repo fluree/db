@@ -81,7 +81,7 @@ impl IndexType {
     /// prefers OPST for *any* constant object when subject and predicate are
     /// unbound, excluding only undatatyped plain strings (ambiguous `xsd:string`
     /// vs `rdf:langString`, so `(o_type, o_key)` may not be encodable at `open()`).
-    /// See `fluree-db-query/src/binary_scan.rs`. Callers that want the broader
+    /// See `crates/fluree-db-query/src/binary_scan.rs`. Callers that want the broader
     /// behavior should pass an explicit index hint rather than relying on this.
     pub fn for_query(s_bound: bool, p_bound: bool, o_bound: bool, o_is_ref: bool) -> IndexType {
         if s_bound {

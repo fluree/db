@@ -1,5 +1,5 @@
 //! Tests for the reverse-POST `ORDER BY DESC(?o) LIMIT k` fast path
-//! (`fluree-db-query/src/fast_post_order_limit.rs`).
+//! (`crates/fluree-db-query/src/fast_post_order_limit.rs`).
 //!
 //! These run against the **binary index** (data is indexed before querying) so
 //! the fast path is actually exercised: the base lane (no overlay) for the

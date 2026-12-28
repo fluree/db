@@ -36,7 +36,7 @@ later operation reversed back to how the base had it is dropped), and one
 commit publishes.
 
 The Cypher driver builds on the same machinery, factored into a reusable
-`SequentialStager` (`fluree-db-api/src/tx.rs`). What Cypher adds over SPARQL
+`SequentialStager` (`crates/fluree-db-api/src/tx.rs`). What Cypher adds over SPARQL
 `;` is **row threading**: clauses pipe *rows* (variable bindings), not just
 graph state. The driver is therefore an execute-time loop, not a static
 decomposition:

@@ -1,6 +1,6 @@
 # Delta test-fixture generators
 
-The tables under `fluree-db-delta/tests/fixtures` are committed copies of what
+The tables under `crates/fluree-db-delta/tests/fixtures` are committed copies of what
 these two scripts write. Each builds its tables with a reference writer, checks
 that writer's own reads against independently constructed expected rows, and
 records them in a `manifest.json`. The reader's tests restate the expected rows

@@ -9,7 +9,7 @@
 //! These run at the lowering entry point, so each shape is one assertion
 //! rather than a ledger round-trip. The end-to-end contract (a stored rule is
 //! storable, and deletable afterwards) is pinned in
-//! `fluree-db-api/tests/it_datalog_rules_annotations.rs`.
+//! `crates/fluree-db-api/tests/it_datalog_rules_annotations.rs`.
 
 use fluree_db_transact::parse::edge_annotations::{
     document_has_annotation_keys, lower_edge_annotations,

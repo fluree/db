@@ -1,6 +1,6 @@
 //! Query fuel floor + touch-rescale integration tests.
 //!
-//! Companion to the unit tests in `fluree-db-core/src/tracking.rs`, which pin
+//! Companion to the unit tests in `crates/fluree-db-core/src/tracking.rs`, which pin
 //! the schedule values (floor = 1.000, I/O touch = 0.010). These tests verify
 //! the floor is wired into the query entry paths: every fuel-tracked query
 //! reports at least the floor, a parse error still reports it, and a `max-fuel`

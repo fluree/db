@@ -2,7 +2,7 @@
 //! Cypher range on a reified ledger.
 //!
 //! `-[rs:T*m..n]->` expands to a UNION of fixed-length join chains
-//! (`fluree-db-cypher/src/lower/pattern.rs`), and binding `rs` (or a path
+//! (`crates/fluree-db-cypher/src/lower/pattern.rs`), and binding `rs` (or a path
 //! variable) gives every hop of every chain its own edge identity: a
 //! `Pattern::Optional([EdgeAnnotation])` probe per hop, coalesced with the
 //! synthesized relationship value. The hop count is triangular in the range —
@@ -12,7 +12,7 @@
 //! Each probe expands to the reifier's `rdf:reifies` link, its term
 //! components and an existence check on the base edge, which the OPTIONAL
 //! batched hash-join lane (`PlanTreeOptionalBuilder::build_batch`,
-//! `fluree-db-query/src/optional.rs`) evaluates once per batch of driving rows
+//! `crates/fluree-db-query/src/optional.rs`) evaluates once per batch of driving rows
 //! rather than per row. Whatever a probe operator pays up front is
 //! **independent of the result size**, so it is the term this bench is built
 //! to hold down: the scenarios below bind a relationship variable and never

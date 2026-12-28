@@ -1,6 +1,6 @@
 //! Hot-cache SPARQL property-path latency on a synthetic cluster graph.
 //!
-//! Property paths are a hot operator (`fluree-db-query/src/property_path.rs`)
+//! Property paths are a hot operator (`crates/fluree-db-query/src/property_path.rs`)
 //! and the burn-down roadmap requires every PR touching it to gate on this
 //! bench (docs/audit/burn-down/ROADMAP.md §2 PR-PP, §7 DoD-3). Four
 //! scenarios, each pinned to a distinct execution mode of the operator:

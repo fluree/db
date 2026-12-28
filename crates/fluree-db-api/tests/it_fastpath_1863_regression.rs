@@ -264,7 +264,7 @@ enum Routing {
     MustNotFire,
 }
 
-/// The `label` of `count_rows_operator` (`fluree-db-query/src/fast_count.rs`).
+/// The `label` of `count_rows_operator` (`crates/fluree-db-query/src/fast_count.rs`).
 const SITE: &str = "COUNT rows";
 
 struct Case {

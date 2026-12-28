@@ -86,7 +86,7 @@ analyzing object map types to determine which predicates can be pushed.
 
 ## Testing
 
-See `fluree-db-api/tests/it_graph_source_r2rml.rs` for integration tests:
+See `crates/fluree-db-api/tests/it_graph_source_r2rml.rs` for integration tests:
 
 - `engine_e2e_ref_object_map_join_execution` - E2E join with orphan FK handling
 - `test_ref_object_map_composite_key_parsing` - Composite join key parsing

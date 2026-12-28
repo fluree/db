@@ -25,7 +25,7 @@
 //!   cargo bench -p fluree-db-api --bench transact_commit -- --test
 //!   FLUREE_BENCH_SCALE=medium cargo bench -p fluree-db-api --bench transact_commit
 //!
-//! ## Adding to Cargo.toml — already wired (see fluree-db-api/Cargo.toml)
+//! ## Adding to Cargo.toml — already wired (see crates/fluree-db-api/Cargo.toml)
 //!
 //! ## Adding a regression budget — already wired (see regression-budget.json
 //! "transact_commit" entry)

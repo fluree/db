@@ -382,7 +382,7 @@ pub fn cursor_projection_otype_okey() -> ColumnProjection {
 /// - lang strings (tag `11`);
 /// - `XSD_DURATION`: although it sits inside the `is_temporal()` range, generic
 ///   `xsd:duration` has no total order and is stored as a string-dict id of its
-///   canonical lexical (see `fluree-db-indexer/.../resolver.rs`, "General
+///   canonical lexical (see `crates/fluree-db-indexer/.../resolver.rs`, "General
 ///   xsd:duration has no total order — store as canonical string"), so its
 ///   `o_key` is insertion-ordered like any other dict-backed type. The inline
 ///   `xsd:yearMonthDuration`/`xsd:dayTimeDuration` subtypes are separate

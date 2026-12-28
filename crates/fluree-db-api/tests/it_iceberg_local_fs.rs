@@ -47,14 +47,14 @@
 //!
 //! ```bash
 //! python3 scripts/local/write_local_iceberg_table.py /tmp/fluree-local-iceberg
-//! cp -r /tmp/fluree-local-iceberg/silver/people fluree-db-api/tests/fixtures/iceberg/silver/people
-//! cp -r /tmp/fluree-local-iceberg/silver/people_backlog fluree-db-api/tests/fixtures/iceberg/silver/people_backlog
-//! cp -r /tmp/fluree-local-iceberg/silver/people_window fluree-db-api/tests/fixtures/iceberg/silver/people_window
-//! cp -r /tmp/fluree-local-iceberg/silver/people_paged fluree-db-api/tests/fixtures/iceberg/silver/people_paged
-//! cp -r /tmp/fluree-local-iceberg/silver/amounts fluree-db-api/tests/fixtures/iceberg/silver/amounts
-//! cp -r /tmp/fluree-local-iceberg/silver/literals fluree-db-api/tests/fixtures/iceberg/silver/literals
-//! cp -r /tmp/fluree-local-iceberg/silver/versions fluree-db-api/tests/fixtures/iceberg/silver/versions
-//! cp -r /tmp/fluree-local-iceberg/silver/tombstones fluree-db-api/tests/fixtures/iceberg/silver/tombstones
+//! cp -r /tmp/fluree-local-iceberg/silver/people crates/fluree-db-api/tests/fixtures/iceberg/silver/people
+//! cp -r /tmp/fluree-local-iceberg/silver/people_backlog crates/fluree-db-api/tests/fixtures/iceberg/silver/people_backlog
+//! cp -r /tmp/fluree-local-iceberg/silver/people_window crates/fluree-db-api/tests/fixtures/iceberg/silver/people_window
+//! cp -r /tmp/fluree-local-iceberg/silver/people_paged crates/fluree-db-api/tests/fixtures/iceberg/silver/people_paged
+//! cp -r /tmp/fluree-local-iceberg/silver/amounts crates/fluree-db-api/tests/fixtures/iceberg/silver/amounts
+//! cp -r /tmp/fluree-local-iceberg/silver/literals crates/fluree-db-api/tests/fixtures/iceberg/silver/literals
+//! cp -r /tmp/fluree-local-iceberg/silver/versions crates/fluree-db-api/tests/fixtures/iceberg/silver/versions
+//! cp -r /tmp/fluree-local-iceberg/silver/tombstones crates/fluree-db-api/tests/fixtures/iceberg/silver/tombstones
 //! ```
 //!
 //! The `sets` tables were written under `/tmp/fluree-local-iceberg-sets`, the
@@ -64,10 +64,10 @@
 //!
 //! ```bash
 //! python3 scripts/local/write_local_iceberg_table.py /tmp/fluree-local-iceberg-sets
-//! rm -rf fluree-db-api/tests/fixtures/iceberg/sets/{customers_history,customers_current,orders}
-//! cp -r /tmp/fluree-local-iceberg-sets/sets/customers_history fluree-db-api/tests/fixtures/iceberg/sets/customers_history
-//! cp -r /tmp/fluree-local-iceberg-sets/sets/customers_current fluree-db-api/tests/fixtures/iceberg/sets/customers_current
-//! cp -r /tmp/fluree-local-iceberg-sets/sets/orders fluree-db-api/tests/fixtures/iceberg/sets/orders
+//! rm -rf crates/fluree-db-api/tests/fixtures/iceberg/sets/{customers_history,customers_current,orders}
+//! cp -r /tmp/fluree-local-iceberg-sets/sets/customers_history crates/fluree-db-api/tests/fixtures/iceberg/sets/customers_history
+//! cp -r /tmp/fluree-local-iceberg-sets/sets/customers_current crates/fluree-db-api/tests/fixtures/iceberg/sets/customers_current
+//! cp -r /tmp/fluree-local-iceberg-sets/sets/orders crates/fluree-db-api/tests/fixtures/iceberg/sets/orders
 //! ```
 //!
 //! The `sql-sqlite` extra is what brings `sqlalchemy`, which the script's SQL

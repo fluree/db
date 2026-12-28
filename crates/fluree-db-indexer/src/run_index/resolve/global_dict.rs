@@ -673,7 +673,7 @@ impl SharedDictAllocator {
 /// new entries touch the shared allocator.
 ///
 /// Follows the same pattern as [`WorkerCache`] in
-/// `fluree-db-transact/src/namespace.rs`.
+/// `crates/fluree-db-transact/src/namespace.rs`.
 pub struct DictWorkerCache {
     alloc: Arc<SharedDictAllocator>,
     /// Local reverse map: IRI string → id. Populated from snapshot,

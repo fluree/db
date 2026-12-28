@@ -2,7 +2,7 @@
 //!
 //! `fluree-db-sparql` had parser-level tests for the legacy RDF-star form
 //! (`<< s p ?o >> f:t ?t`) but no test that ran one against a real ledger.
-//! The lowering path in `fluree-db-sparql/src/lower/rdf_star.rs` was
+//! The lowering path in `crates/fluree-db-sparql/src/lower/rdf_star.rs` was
 //! therefore uncovered end-to-end, and the docs drifted away from it.
 //!
 //! These tests pin the documented behaviour in `docs/query/sparql.md`

@@ -257,7 +257,7 @@ inherits = "release"
 # Inert for every native build: profiles only apply when selected with
 # `--profile wasm-release`. Inherits release's fat LTO / strip / single
 # codegen unit; overrides opt-level because the shipped .wasm is download-
-# size-bound (see fluree-db-wasm/README.md for the measured level trade-off).
+# size-bound (see crates/fluree-db-wasm/README.md for the measured level trade-off).
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"

@@ -4,7 +4,7 @@
 //! for use by the remote SERVICE executor. URIs are mapped to `Binding::Iri`,
 //! literals to `Binding::Lit`, and blank nodes to `Binding::Iri` with `_:` prefix.
 //!
-//! This is the inverse of `fluree-db-api/src/format/sparql.rs`.
+//! This is the inverse of `crates/fluree-db-api/src/format/sparql.rs`.
 
 use crate::binding::Binding;
 use crate::error::{QueryError, Result};

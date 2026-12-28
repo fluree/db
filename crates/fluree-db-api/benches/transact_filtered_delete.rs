@@ -10,7 +10,7 @@
 //! ## What the two scenarios separate
 //!
 //! Staging skips list-position hydration entirely when the index root AND
-//! novelty both report no `@list` rows (`fluree-db-transact/src/stage.rs`,
+//! novelty both report no `@list` rows (`crates/fluree-db-transact/src/stage.rs`,
 //! the `has_list_meta == Some(false) && !novelty.has_list_meta` gate).
 //! The two sides of that gate have very different cost profiles — 0.9 s
 //! vs 3.1 s on the same 40.5k-retraction delete when the fix landed — so
@@ -56,7 +56,7 @@
 //!   cargo bench -p fluree-db-api --bench transact_filtered_delete -- --test
 //!   FLUREE_BENCH_SCALE=medium cargo bench -p fluree-db-api --bench transact_filtered_delete
 //!
-//! ## Cargo.toml + budget already wired (see fluree-db-api/Cargo.toml,
+//! ## Cargo.toml + budget already wired (see crates/fluree-db-api/Cargo.toml,
 //! regression-budget.json).
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};

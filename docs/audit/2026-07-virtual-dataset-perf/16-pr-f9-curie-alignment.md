@@ -12,13 +12,13 @@ The lead's rider 1 asked me to pin down the compaction mechanism in the doc befo
 
 ## (1)+(rider-1) Mechanism — pinned down in code, position-independent, `@context`-driven
 
-The vbench hash is computed over `FormatterConfig::sparql_json()` (`exec.rs:226/284`). In that formatter, every IRI-valued binding is compacted (or not) as follows (`fluree-db-api/src/format/sparql.rs`, streaming `write_term` and DOM `format_binding`):
+The vbench hash is computed over `FormatterConfig::sparql_json()` (`exec.rs:226/284`). In that formatter, every IRI-valued binding is compacted (or not) as follows (`crates/fluree-db-api/src/format/sparql.rs`, streaming `write_term` and DOM `format_binding`):
 
 - **`Binding::Sid { sid }`** (NATIVE emits this for predicates/types/refs) → `compactor.compact_id_sid(sid)` → `decode_sid` (Sid→full IRI via the namespace map) **then** `compact_id_iri(iri)`.
 - **`Binding::IriMatch { iri }`** (multi-ledger) → `compact_id_iri(iri)`.
 - **`Binding::Iri(iri)`** (VIRTUAL / R2RML emits this — the code comment literally says *"Raw IRI string (from graph source, not in namespace table)"*) → **written RAW** (`write_node(out, iri.as_ref())` at line 333; the DOM twin at line 487), **bypassing the compactor entirely.**
 
-`compact_id_iri` → `ContextCompactor::compact_id` (`fluree-graph-json-ld/src/compact.rs:60`) keys **exclusively on the parsed `@context`** (`reverse_context(context, include_vocab=false, include_base=true)` → exact-term then longest-prefix match). **It never reads the namespace-code map.** The namespace map (`IriCompactor.namespace_codes`) is consulted only by `decode_sid` (Sid→IRI) and by the *display-only* `compact_for_display`/`try_fallback` path — which the SPARQL/JSON/XML result formatters do **not** call.
+`compact_id_iri` → `ContextCompactor::compact_id` (`crates/fluree-graph-json-ld/src/compact.rs:60`) keys **exclusively on the parsed `@context`** (`reverse_context(context, include_vocab=false, include_base=true)` → exact-term then longest-prefix match). **It never reads the namespace-code map.** The namespace map (`IriCompactor.namespace_codes`) is consulted only by `decode_sid` (Sid→IRI) and by the *display-only* `compact_for_display`/`try_fallback` path — which the SPARQL/JSON/XML result formatters do **not** call.
 
 **Why native compacts and virtual does not** is therefore NOT a namespace-map gap. Both native and virtual carry the identical query context: `query_view_with_r2rml_options` parses the SPARQL the same way native does (`parse_sparql_to_ir`, `query.rs:269`) and builds the result via the same `build_query_result(... context: parsed.context ...)` (`helpers.rs:403`), so `result.context` holds `PREFIX edw: <http://ns.fluree.dev/edw#>` on **both** paths. The *only* divergence is the binding variant: native's `Binding::Sid` runs through `compact_id_sid → compact_id_iri` (compacts against the context), while virtual's `Binding::Iri` is written raw.
 
@@ -88,13 +88,13 @@ The lead required, before code, that every `Binding::Iri` construction site be e
 
 | site | trigger | native-reachable via |
 |---|---|---|
-| `fluree-db-query/src/eval/value.rs:522` | `ComparableValue::Iri` not encodable to a SID — the code comment names `UUID`, `IRI()` | `BIND(IRI("…"))` / `UUID()` / constructed IRIs on any query |
-| `fluree-db-query/src/sparql_results.rs:84,88` (via `fluree-db-api/src/remote_service.rs:153`) | remote SPARQL-Results `uri`/`bnode` term | `SERVICE <…> { }` federation (the lead's named hazard) |
-| `fluree-db-query/src/graph.rs:343,440` (via `Binding::iri()`) | the `?g` graph-variable value | `GRAPH ?g { }` projection |
-| `fluree-db-query/src/bm25/operator.rs:615` | full-text hit IRI not encodable to a SID | native BM25 search (cross-ledger/unencodable hit) |
-| `fluree-db-query/src/vector/operator.rs:350` | vector hit IRI not encodable to a SID | native vector search (same) |
+| `crates/fluree-db-query/src/eval/value.rs:522` | `ComparableValue::Iri` not encodable to a SID — the code comment names `UUID`, `IRI()` | `BIND(IRI("…"))` / `UUID()` / constructed IRIs on any query |
+| `crates/fluree-db-query/src/sparql_results.rs:84,88` (via `crates/fluree-db-api/src/remote_service.rs:153`) | remote SPARQL-Results `uri`/`bnode` term | `SERVICE <…> { }` federation (the lead's named hazard) |
+| `crates/fluree-db-query/src/graph.rs:343,440` (via `Binding::iri()`) | the `?g` graph-variable value | `GRAPH ?g { }` projection |
+| `crates/fluree-db-query/src/bm25/operator.rs:615` | full-text hit IRI not encodable to a SID | native BM25 search (cross-ledger/unencodable hit) |
+| `crates/fluree-db-query/src/vector/operator.rs:350` | vector hit IRI not encodable to a SID | native vector search (same) |
 
-**Virtual/graph-source-only (the intended target, safe to compact):** `fluree-db-query/src/r2rml/operator.rs` — 1628/1629 (predicate/blank), 2117/2163/2169/2193/2200/2225/2226 (class / rdf:type / predicate emission). These go through the `Binding::iri()` constructor from the R2RML materialization only.
+**Virtual/graph-source-only (the intended target, safe to compact):** `crates/fluree-db-query/src/r2rml/operator.rs` — 1628/1629 (predicate/blank), 2117/2163/2169/2193/2200/2225/2226 (class / rdf:type / predicate emission). These go through the `Binding::iri()` constructor from the R2RML materialization only.
 
 **Test-only (not production):** `graph.rs:958`, `optional.rs:2528+`, `eval/types.rs:150-151`, `eval/rdf.rs:451`, `format/sparql_xml.rs:782`, `format/delimited.rs:850-862`.
 

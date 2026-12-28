@@ -14,7 +14,7 @@ The design splits the work: the Raft log replicates **decisions** (branch head m
 
 ## Component map
 
-The Raft consensus crate (`fluree-db-consensus/src/raft/`) is structured as a set of cooperating components. The application-agnostic pieces — durable log/snapshot storage, node identity, rendezvous ownership — have been extracted to `fluree-raft-core` so other replicated groups can reuse them; paths below say which crate a component lives in when it is not `fluree-db-consensus`:
+The Raft consensus crate (`crates/fluree-db-consensus/src/raft/`) is structured as a set of cooperating components. The application-agnostic pieces — durable log/snapshot storage, node identity, rendezvous ownership — have been extracted to `fluree-raft-core` so other replicated groups can reuse them; paths below say which crate a component lives in when it is not `fluree-db-consensus`:
 
 | Component                  | Lives where                                              | Job                                                                                                         |
 | -------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |

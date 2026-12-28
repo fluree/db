@@ -25,7 +25,7 @@
 //! GROWTH_MAX_SLOPE_US_PER_1K (unset = report only; set = assert slope <= value).
 //!
 //! The richer profiling driver (CSV + flamegraph modes) lives at
-//! `fluree-db-api/examples/transact_growth_profile.rs`; this test is the
+//! `crates/fluree-db-api/examples/transact_growth_profile.rs`; this test is the
 //! self-contained, dependency-light gate.
 
 #![cfg(feature = "native")]

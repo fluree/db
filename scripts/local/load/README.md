@@ -204,7 +204,7 @@ Optionally polls `/cluster/status` on a target URL (typically a raft
 listener at the `9091`+ port) and prints annotation lines when the
 cluster's leader, term, or voter set changes. On voter-set changes it
 also reports — locally via a rendezvous-hash mirror of
-`fluree-db-consensus/src/raft/ownership.rs` — how many of the
+`crates/fluree-db-consensus/src/raft/ownership.rs` — how many of the
 currently-known ledger main-branch owners would reassign.
 
 ```

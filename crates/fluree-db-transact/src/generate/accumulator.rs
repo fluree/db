@@ -64,7 +64,7 @@ pub struct FlakeAccumulator<'l> {
 /// Dedup is keyed by **(graph, fact)**, not fact alone.
 ///
 /// `Flake`'s `Eq`/`Hash` intentionally ignore the graph component `g`
-/// (`fluree-db-core/src/flake.rs`), so a single fact asserted/retracted in two
+/// (`crates/fluree-db-core/src/flake.rs`), so a single fact asserted/retracted in two
 /// different graphs within one transaction would otherwise collapse into one
 /// bucket — silently dropping the second graph's flake, or cross-cancelling an
 /// assertion in one graph against a retraction in another. Nesting the maps by

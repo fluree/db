@@ -5,11 +5,11 @@
 //!
 //! 1. **`minus_count`** — `COUNT(*)` over `MINUS`. The right side is built in
 //!    its own scope and a single shared reference key is held in a compact
-//!    subject-ID set (`fluree-db-query/src/minus.rs`).
+//!    subject-ID set (`crates/fluree-db-query/src/minus.rs`).
 //! 2. **`not_exists_after_optional`** — `FILTER NOT EXISTS` whose key is left
 //!    unbound by an `OPTIONAL` on some rows. The semijoin answers those rows
 //!    from a projected key set instead of evaluating the body per row
-//!    (`fluree-db-query/src/semijoin.rs`).
+//!    (`crates/fluree-db-query/src/semijoin.rs`).
 //! 3. **`join_count`** — ungrouped `COUNT(*)` over a two-hop join, counted
 //!    as matches rather than emitted as rows.
 //! 4. **`grouped_join_count`** — grouped `COUNT(*)` over the same join, with

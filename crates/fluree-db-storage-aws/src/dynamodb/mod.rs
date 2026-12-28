@@ -5,7 +5,7 @@
 //!
 //! For the schema specification, see:
 //! - `docs/operations/dynamodb-guide.md` (operator-focused)
-//! - `fluree-db-storage-aws/src/dynamodb/schema.rs` (authoritative attribute constants)
+//! - `crates/fluree-db-storage-aws/src/dynamodb/schema.rs` (authoritative attribute constants)
 
 mod lifecycle;
 pub mod schema;

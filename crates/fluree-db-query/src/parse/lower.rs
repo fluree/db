@@ -1405,7 +1405,7 @@ fn lower_select_computations<'a, E: IriEncoder>(
 /// lowers to an alternation-transitive path whose closure follows an edge of
 /// any branch per hop. Branches must be simple forward predicate IRIs —
 /// inverse/compound branches are rejected. Mirrors the SPARQL lowering in
-/// `fluree-db-sparql/src/lower/path.rs::extract_transitive_predicate_iris`.
+/// `crates/fluree-db-sparql/src/lower/path.rs::extract_transitive_predicate_iris`.
 fn extract_transitive_predicate_iris(path: &UnresolvedPathExpr) -> Result<Vec<&Arc<str>>> {
     match path {
         UnresolvedPathExpr::Alternative(alts) => alts.iter().map(expect_simple_iri).collect(),

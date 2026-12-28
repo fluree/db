@@ -6,7 +6,7 @@
 //! build (FLI3 leaves, FBR3 branches) → FIR6 root publish.
 //!
 //! Reindex always rebuilds the full index from scratch (per
-//! `fluree-db-api/src/admin.rs:958` doc comment), so the measurement is
+//! `crates/fluree-db-api/src/admin.rs:958` doc comment), so the measurement is
 //! end-to-end build time including I/O.
 //!
 //! ## Scenarios

@@ -329,7 +329,7 @@ fn process<S: Storage>(storage: &S)
 
 ## Extension Traits
 
-Additional traits using `StorageExtResult<T>` for richer error handling (e.g. `PreconditionFailed` for CAS operations). These live alongside the core traits in `fluree-db-core/src/storage.rs`.
+Additional traits using `StorageExtResult<T>` for richer error handling (e.g. `PreconditionFailed` for CAS operations). These live alongside the core traits in `crates/fluree-db-core/src/storage.rs`.
 
 ### StorageList
 

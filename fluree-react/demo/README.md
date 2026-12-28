@@ -59,15 +59,15 @@ http://localhost:5173/?mode=peer&token=<bearer>
 The token is moved into `sessionStorage` and stripped from the URL on load,
 so it does not linger in history or logs. Peer mode needs:
 
-1. `@fluree/db-wasm`'s generated glue — `cd fluree-db-wasm/js && npm install
-   && node scripts/build.mjs`, which writes `fluree-db-wasm/js/pkg/`. Without
+1. `@fluree/db-wasm`'s generated glue — `cd crates/fluree-db-wasm/js && npm install
+   && node scripts/build.mjs`, which writes `crates/fluree-db-wasm/js/pkg/`. Without
    it, `vite.config.ts` swaps in a stub that explains itself, so the demo
    still builds and remote mode still runs;
 2. a server with `--storage-proxy-enabled` and a trusted issuer, plus a
    bearer token carrying **both** `fluree.events.*` and `fluree.storage.*`
    claims. The shipped `fluree-events-token` CLI only mints the events half —
    the storage claim has to be added by hand;
-3. `server.fs.allow` covering `fluree-react/` and `fluree-db-wasm/js/`
+3. `server.fs.allow` covering `fluree-react/` and `crates/fluree-db-wasm/js/`
    (already set here). Both aliases resolve outside `demo/`, and Vite's dev
    server otherwise 403s the worker module and the `.wasm` — which surfaces
    only as `engine_crashed`, with nothing in the page console, because the

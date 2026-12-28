@@ -200,7 +200,7 @@ async fn prepare(fluree: &Fluree, ledger_id: &str, base_nodes: usize, delta: usi
 
 /// `FOLD_MODE=import`: bulk-import a real RDF file, building the base index.
 ///
-/// Mirrors the CLI's `run_bulk_import` (`fluree-db-cli/src/commands/create.rs`):
+/// Mirrors the CLI's `run_bulk_import` (`crates/fluree-db-cli/src/commands/create.rs`):
 /// `fluree.create(ledger).import(path)`, optional tuning setters, terminal
 /// `.execute()`. Tuning is applied only when its env var is set.
 async fn run_import(fluree: &Fluree, ledger_id: &str) {

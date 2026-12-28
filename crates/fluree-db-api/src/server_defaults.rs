@@ -43,7 +43,7 @@ pub const DEFAULT_INDEXING_ENABLED: bool = true;
 ///
 /// `fluree-db-server` takes `fluree-db-indexer` as an OPTIONAL dependency, gated
 /// behind the `raft` feature, which the default feature set does not enable. So
-/// naming `fluree_db_indexer::` directly in `fluree-db-server/src/config.rs`
+/// naming `fluree_db_indexer::` directly in `crates/fluree-db-server/src/config.rs`
 /// compiles under `--all-features` and fails the default build with E0433.
 /// `fluree-db-api` depends on the indexer unconditionally, and the server already
 /// sources its other clap defaults from this module, so routing it here keeps one

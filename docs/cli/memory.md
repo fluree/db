@@ -126,7 +126,7 @@ echo "The index format uses postcard encoding" | fluree memory add --kind fact -
 # Store a decision with rationale and alternatives
 fluree memory add --kind decision --text "Use postcard for compact index encoding" \
   --rationale "no_std compatible, smaller output than bincode" \
-  --alternatives "bincode, CBOR, MessagePack" --refs fluree-db-indexer/
+  --alternatives "bincode, CBOR, MessagePack" --refs crates/fluree-db-indexer/
 
 # Store a fact with rationale
 fluree memory add --kind fact --text "PSOT queries return supersets — post-filter required" \

@@ -2249,7 +2249,7 @@ fn detect_union_star_count_all(
 /// non-fused paths — and always builds the generic operator pipeline.
 ///
 /// This exists for the differential correctness harness
-/// (`fluree-db-api/tests/it_differential_fastpath.rs`), which runs the same
+/// (`crates/fluree-db-api/tests/it_differential_fastpath.rs`), which runs the same
 /// query with fast paths on and off and asserts identical results, and as
 /// an operational escape hatch when triaging a suspected fast-path bug.
 /// It is NOT a tuning knob: runtime operator-internal optimizations

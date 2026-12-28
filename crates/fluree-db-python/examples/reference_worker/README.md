@@ -23,5 +23,5 @@ with fluree.connect("./data") as conn:
 python worker.py manifest.json --storage ./data
 ```
 
-`fluree-db-python/tests/test_reference_worker.py` runs the worker against
+`crates/fluree-db-python/tests/test_reference_worker.py` runs the worker against
 this data.

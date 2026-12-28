@@ -12,7 +12,7 @@ row/join corridor.
 
 ## Verdict: a new operator, not a widening of the fused aggregate
 
-`fluree-db-query/src/r2rml/fused_aggregate.rs` is structurally a fold-to-accumulator
+`crates/fluree-db-query/src/r2rml/fused_aggregate.rs` is structurally a fold-to-accumulator
 operator: it never emits rows, it folds typed `ColumnBatch` cells into `Acc`s keyed by
 group. A row-returning join (`SELECT ?ol ?cat WHERE { … } LIMIT n`, no aggregate) has no
 fold — it must emit surviving rows. Bolting row emission onto this operator would mean

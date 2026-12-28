@@ -5127,7 +5127,7 @@ impl Fluree {
     /// no policy to enforce. A policy-gated caller must NOT route through here:
     /// it would choose the match-vs-create branch against unfiltered data. The
     /// consensus write path wraps the probe instead (see
-    /// `fluree-db-consensus/src/local.rs`), and any future policy-aware variant
+    /// `crates/fluree-db-consensus/src/local.rs`), and any future policy-aware variant
     /// of this method must do the same before calling
     /// [`resolve_conditional_cypher`](Self::resolve_conditional_cypher).
     pub async fn transact_cypher_with_params(
@@ -5346,7 +5346,7 @@ impl Fluree {
     /// `PolicyContext` — so passing an unwrapped view under an active policy
     /// would select the `MERGE` match-vs-create branch against unfiltered data,
     /// leaking existence. Callers under policy wrap first (see
-    /// `fluree-db-consensus/src/local.rs`, which wraps when the governance has
+    /// `crates/fluree-db-consensus/src/local.rs`, which wraps when the governance has
     /// any policy inputs).
     pub async fn resolve_conditional_cypher(
         &self,

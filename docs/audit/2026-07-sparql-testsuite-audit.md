@@ -224,7 +224,7 @@ Related confirmations: UPDATE `Modify` **does** parse `WITH`/`USING`
 reserved keywords but have no AST (only 4 ops in `ast/update.rs:20-32`).
 SERVICE is parsed and executed but **Fluree-only** (`fluree:ledger:` /
 `fluree:remote:` — external endpoints explicitly rejected,
-`fluree-db-query/src/service.rs:487-491`), which is the durable rationale
+`crates/fluree-db-query/src/service.rs:487-491`), which is the durable rationale
 for the service-suite register.
 
 ### 4.4 Legitimately not-applicable (durable skip register with rationale)

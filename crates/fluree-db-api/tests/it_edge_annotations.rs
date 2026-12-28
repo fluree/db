@@ -21,7 +21,7 @@
 //! Tests deliberately scope themselves to single-graph queries (or
 //! `Pattern::Graph`-wrapped patterns) to stay within the correctness
 //! envelope of the IR-level expansion in
-//! `fluree-db-query/src/execute/where_plan.rs::expand_edge_annotation_patterns`.
+//! `crates/fluree-db-query/src/execute/where_plan.rs::expand_edge_annotation_patterns`.
 
 use crate::support;
 

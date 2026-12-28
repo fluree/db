@@ -148,7 +148,7 @@ pub fn check(
 // Note: workspace reconciliation (bench Cargo.toml entries ↔
 // regression-budget.json) is implemented as the
 // `workspace_reconcile` integration test
-// (`fluree-bench-support/tests/workspace_reconcile.rs`) and invoked by
+// (`crates/fluree-bench-support/tests/workspace_reconcile.rs`) and invoked by
 // the `bench-gate` CI job. There is intentionally no library-level
 // `validate_against_workspace()` function — the test is the contract.
 

@@ -8,8 +8,8 @@ benches. It exists so the duplicated patterns observed across the five
 pre-2026-05 benches — verbatim `init_tracing_for_bench()` blocks, atomic
 ledger-alias counters, hand-rolled type aliases — live in one place.
 
-For orientation and per-bench documentation, see [`BENCHMARKING.md`](../BENCHMARKING.md)
-at the workspace root and [`docs/contributing/benches.md`](../docs/contributing/benches.md)
+For orientation and per-bench documentation, see [`BENCHMARKING.md`](../../BENCHMARKING.md)
+at the workspace root and [`docs/contributing/benches.md`](../../docs/contributing/benches.md)
 for the contributor guide.
 
 ## API surface
@@ -62,7 +62,7 @@ follow-up.
 workspace root. The `check(...)` helper compares observed nanoseconds to
 `baseline * (1 + budget_pct/100)` and returns a `BudgetViolation` on
 failure. The bench/budget reconciler runs as the `workspace_reconcile`
-integration test (`fluree-bench-support/tests/workspace_reconcile.rs`)
+integration test (`crates/fluree-bench-support/tests/workspace_reconcile.rs`)
 and is invoked by the `bench-gate` CI job — it is not exposed as a
 library function.
 
@@ -93,7 +93,7 @@ Build phase timings with `ScenarioMeta::with_phase_ns`, which derives each
 `BaselineFile` capture/compare behind the `bench-baseline` bin, including the
 host block, the refusal rules (host class, corpus identity, schema version),
 share-drift gating, and `NoiseStats` median + MAD accumulation. See
-[`BENCHMARKING.md`](../BENCHMARKING.md) ("Baselines: capture & compare") for
+[`BENCHMARKING.md`](../../BENCHMARKING.md) ("Baselines: capture & compare") for
 the operator-facing workflow.
 
 ## Templates
@@ -133,6 +133,6 @@ harness = false
 Then drop a file into `<crate>/benches/your_bench_name.rs` (start from
 `templates/BENCH_TEMPLATE.rs`).
 
-See [`docs/contributing/benches.md`](../docs/contributing/benches.md) for
+See [`docs/contributing/benches.md`](../../docs/contributing/benches.md) for
 the full step-by-step guide, including budget registration, category
 conventions, and CI integration.

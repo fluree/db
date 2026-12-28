@@ -2,7 +2,7 @@
 //!
 //! Tests the `drop_ledger` API behavior.
 //!
-//! Note: `drop_graph_source` exists in Rust (`fluree-db-api/src/admin.rs`) but does not
+//! Note: `drop_graph_source` exists in Rust (`crates/fluree-db-api/src/admin.rs`) but does not
 //! yet have integration-test coverage here.
 
 #![cfg(feature = "native")]

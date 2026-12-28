@@ -213,7 +213,7 @@ If you add a new phase to query execution (e.g., a new optimization pass):
 
 1. Add a `debug_span!` in the code path
 2. Add the span name to the hierarchy in `docs/operations/telemetry.md`
-3. Add a test in `fluree-db-api/tests/it_tracing_spans.rs` verifying the span emits
+3. Add a test in `crates/fluree-db-api/tests/it_tracing_spans.rs` verifying the span emits
 
 ### New operator
 
@@ -254,7 +254,7 @@ All new spans should have at least one test verifying they emit with expected fi
 
 ### Test utilities
 
-The test infrastructure lives in `fluree-db-api/tests/support/span_capture.rs`:
+The test infrastructure lives in `crates/fluree-db-api/tests/support/span_capture.rs`:
 
 ```rust
 mod support;
@@ -293,12 +293,12 @@ async fn my_new_span_not_visible_at_info() {
 
 ### Where to put tests
 
-- Tracing integration tests go in `fluree-db-api/tests/it_tracing_spans.rs`
-- The test utilities are in `fluree-db-api/tests/support/span_capture.rs`
+- Tracing integration tests go in `crates/fluree-db-api/tests/it_tracing_spans.rs`
+- The test utilities are in `crates/fluree-db-api/tests/support/span_capture.rs`
 
 ## OTEL Layer Configuration
 
-If you add a new crate that emits spans that should be exported via OTEL, add it to the `Targets` filter in `fluree-db-server/src/telemetry.rs`:
+If you add a new crate that emits spans that should be exported via OTEL, add it to the `Targets` filter in `crates/fluree-db-server/src/telemetry.rs`:
 
 ```rust
 let otel_filter = Targets::new()

@@ -472,7 +472,7 @@ impl BinaryHistoryScanOperator {
     /// the `Psot -> Post` promotion when object bounds are present, and the
     /// broadening to `Opst` for any encodable constant object with an unbound
     /// subject (`for_query` gates `Opst` on `o_is_ref`, but OPST holds every
-    /// object type — see `fluree-db-core/src/comparator.rs`).
+    /// object type — see `crates/fluree-db-core/src/comparator.rs`).
     ///
     /// The divergence is safe here because the caller passes
     /// `first = None, rhs = None, leftmost = true`, so the whole overlay is

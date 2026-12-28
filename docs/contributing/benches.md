@@ -7,7 +7,7 @@ gotchas.
 
 For *running* existing benches, see [`BENCHMARKING.md`](../../BENCHMARKING.md).
 For the chassis API, see
-[`fluree-bench-support/README.md`](../../fluree-bench-support/README.md).
+[`crates/fluree-bench-support/README.md`](../../crates/fluree-bench-support/README.md).
 For tracing conventions inside the database itself, see
 [`tracing-guide.md`](tracing-guide.md).
 
@@ -37,7 +37,7 @@ not `transact_commit`.
 ### 2. Copy the template
 
 ```bash
-cp fluree-bench-support/templates/BENCH_TEMPLATE.rs \
+cp crates/fluree-bench-support/templates/BENCH_TEMPLATE.rs \
    <crate>/benches/<category>_<name>.rs
 ```
 
@@ -206,9 +206,9 @@ documented.
 
 **Where benches actually live today:** every shipped bench (existing
 and new) is currently under one of three crates' `benches/` directories
-— `fluree-db-api/benches/`, `fluree-db-query/benches/`,
-`fluree-db-spatial/benches/`. The `index`, `novelty`, and `core`
-categories below are end-to-end-realised under `fluree-db-api/benches/`
+— `crates/fluree-db-api/benches/`, `crates/fluree-db-query/benches/`,
+`crates/fluree-db-spatial/benches/`. The `index`, `novelty`, and `core`
+categories below are end-to-end-realised under `crates/fluree-db-api/benches/`
 because their user-facing entry points (`Fluree::reindex`,
 `Fluree::trigger_index`, `fluree.graph(...).load()`) live there. If a
 future micro-bench wants to exercise `fluree-db-indexer`,
@@ -217,28 +217,28 @@ future micro-bench wants to exercise `fluree-db-indexer`,
 
 | Category | Hot path | Where it lives today |
 |---|---|---|
-| `import` | bulk Turtle / N-Quads / JSON-LD ingest | `fluree-db-api/benches/import_bulk.rs` |
-| `transact` | stage + commit | `fluree-db-api/benches/transact_commit.rs` |
-| `reindex` | full reindex; incremental | `fluree-db-api/benches/reindex_full.rs`, `fluree-db-api/benches/reindex_incremental.rs` |
-| `query_hot` | warm-cache query latency | `fluree-db-api/benches/query_hot_bsbm.rs` (BSBM Explore Q3/Q5/Q9), `fluree-db-api/benches/query_hot_bsbm_bi.rs` (BI-F2 bowtie / seed tie-break), `fluree-db-api/benches/query_hot_property_path.rs` (property-path traversal), `fluree-db-api/benches/query_hot_whole_graph_agg.rs` (Cypher metadata-lane aggregate folds vs. pipeline baseline), `fluree-db-api/benches/query_hot_list_view.rs` (what one unrelated list costs SPARQL queries, CONSTRUCTs and a JSON-LD crawl that do not read it, on ledgers with and without the list), `fluree-db-api/benches/query_hot_pooled_graphs.rs` (reads of small named graphs in the pooled tree: one graph whole, counted and by subject, a `GRAPH ?g` quad block, a cross-graph value lookup), `fluree-db-api/benches/query_hot_fanout_star.rs` (same-subject star with an unprojected fan-out object — the property-join semijoin demotion), `fluree-db-api/benches/query_hot_construct_formats.rs` (CONSTRUCT serialized as JSON-LD, RDF/XML, Turtle and N-Triples, with allocation peak and churn; plus the Graph Store `GET` queries, plain and with the annotation `UNION`, over the default and a named graph, before and after the ledger holds an annotation), `fluree-db-api/benches/query_hot_negation_count.rs` (MINUS and NOT EXISTS lanes, join COUNT(*) folds), `fluree-db-api/benches/query_hot_limit_startup.rs` (LIMIT startup goals and star probe windows), `fluree-db-api/benches/query_hot_grouped_projection.rs` (grouped queries projecting a SELECT expression, executed and rendered as SPARQL JSON, with allocation peak and churn) |
-| `query_cold` | reload + first-query latency | `fluree-db-api/benches/query_cold_reload.rs` |
-| `datalog` | rule materialization after a commit (derived-facts cache missed) | `fluree-db-api/benches/datalog_fixpoint.rs` |
-| `novelty` | replay, catch-up, bulk-apply | `fluree-db-api/benches/novelty_replay.rs` |
-| `vector_math` | SIMD vs scalar math micro-benches | `fluree-db-query/benches/vector_math.rs` |
-| `spatial` | S2 covering / build / query | `fluree-db-spatial/benches/spatial_bench.rs` |
-| `insert_formats` | JSON-LD vs Turtle insert format comparison | `fluree-db-api/benches/insert_formats.rs` |
-| `jsonld_parse` | JSON-LD transaction parsing alone (expansion, annotation lowering, templates; no staging) | `fluree-db-api/benches/jsonld_parse.rs` |
-| `format` | writing a query result in an output format, timed apart from the query | `fluree-db-api/benches/format_node_iris.rs` (stored and computed node IRIs in JSON-LD, typed JSON, SPARQL JSON and CSV display) |
-| `vector_query` | end-to-end vector similarity through the query engine | `fluree-db-api/benches/vector_query.rs` |
-| `fulltext_query` | full-text scoring through novelty + index | `fluree-db-api/benches/fulltext_query.rs` |
-| `graphql_schema` | GraphQL schema derivation + registration, and the GraphQL request path against the JSON-LD query it lowers to | `fluree-db-api/benches/graphql_schema.rs` |
-| `policy` | verified-claim parsing and request authorization binding | `fluree-db-api/benches/policy_authorization.rs` |
-| `content_hash` | content-ID minting and verification, SHA2-256 and SHA2-512, over commit-sized inputs | `fluree-db-api/benches/content_hash.rs` |
+| `import` | bulk Turtle / N-Quads / JSON-LD ingest | `crates/fluree-db-api/benches/import_bulk.rs` |
+| `transact` | stage + commit | `crates/fluree-db-api/benches/transact_commit.rs` |
+| `reindex` | full reindex; incremental | `crates/fluree-db-api/benches/reindex_full.rs`, `crates/fluree-db-api/benches/reindex_incremental.rs` |
+| `query_hot` | warm-cache query latency | `crates/fluree-db-api/benches/query_hot_bsbm.rs` (BSBM Explore Q3/Q5/Q9), `crates/fluree-db-api/benches/query_hot_bsbm_bi.rs` (BI-F2 bowtie / seed tie-break), `crates/fluree-db-api/benches/query_hot_property_path.rs` (property-path traversal), `crates/fluree-db-api/benches/query_hot_whole_graph_agg.rs` (Cypher metadata-lane aggregate folds vs. pipeline baseline), `crates/fluree-db-api/benches/query_hot_list_view.rs` (what one unrelated list costs SPARQL queries, CONSTRUCTs and a JSON-LD crawl that do not read it, on ledgers with and without the list), `crates/fluree-db-api/benches/query_hot_pooled_graphs.rs` (reads of small named graphs in the pooled tree: one graph whole, counted and by subject, a `GRAPH ?g` quad block, a cross-graph value lookup), `crates/fluree-db-api/benches/query_hot_fanout_star.rs` (same-subject star with an unprojected fan-out object — the property-join semijoin demotion), `crates/fluree-db-api/benches/query_hot_construct_formats.rs` (CONSTRUCT serialized as JSON-LD, RDF/XML, Turtle and N-Triples, with allocation peak and churn; plus the Graph Store `GET` queries, plain and with the annotation `UNION`, over the default and a named graph, before and after the ledger holds an annotation), `crates/fluree-db-api/benches/query_hot_negation_count.rs` (MINUS and NOT EXISTS lanes, join COUNT(*) folds), `crates/fluree-db-api/benches/query_hot_limit_startup.rs` (LIMIT startup goals and star probe windows), `crates/fluree-db-api/benches/query_hot_grouped_projection.rs` (grouped queries projecting a SELECT expression, executed and rendered as SPARQL JSON, with allocation peak and churn) |
+| `query_cold` | reload + first-query latency | `crates/fluree-db-api/benches/query_cold_reload.rs` |
+| `datalog` | rule materialization after a commit (derived-facts cache missed) | `crates/fluree-db-api/benches/datalog_fixpoint.rs` |
+| `novelty` | replay, catch-up, bulk-apply | `crates/fluree-db-api/benches/novelty_replay.rs` |
+| `vector_math` | SIMD vs scalar math micro-benches | `crates/fluree-db-query/benches/vector_math.rs` |
+| `spatial` | S2 covering / build / query | `crates/fluree-db-spatial/benches/spatial_bench.rs` |
+| `insert_formats` | JSON-LD vs Turtle insert format comparison | `crates/fluree-db-api/benches/insert_formats.rs` |
+| `jsonld_parse` | JSON-LD transaction parsing alone (expansion, annotation lowering, templates; no staging) | `crates/fluree-db-api/benches/jsonld_parse.rs` |
+| `format` | writing a query result in an output format, timed apart from the query | `crates/fluree-db-api/benches/format_node_iris.rs` (stored and computed node IRIs in JSON-LD, typed JSON, SPARQL JSON and CSV display) |
+| `vector_query` | end-to-end vector similarity through the query engine | `crates/fluree-db-api/benches/vector_query.rs` |
+| `fulltext_query` | full-text scoring through novelty + index | `crates/fluree-db-api/benches/fulltext_query.rs` |
+| `graphql_schema` | GraphQL schema derivation + registration, and the GraphQL request path against the JSON-LD query it lowers to | `crates/fluree-db-api/benches/graphql_schema.rs` |
+| `policy` | verified-claim parsing and request authorization binding | `crates/fluree-db-api/benches/policy_authorization.rs` |
+| `content_hash` | content-ID minting and verification, SHA2-256 and SHA2-512, over commit-sized inputs | `crates/fluree-db-api/benches/content_hash.rs` |
 
 **Reserved categories** (not yet in use; add a row here when you ship
 the first bench under that prefix): `core` (foundational ops —
-e.g., `fluree-db-core/benches/core_*.rs` once added), `query`
-(scan/join/aggregate micro-benches under `fluree-db-query/benches/`).
+e.g., `crates/fluree-db-core/benches/core_*.rs` once added), `query`
+(scan/join/aggregate micro-benches under `crates/fluree-db-query/benches/`).
 
 ## Common patterns
 
@@ -484,7 +484,7 @@ When reviewing someone else's bench, check:
 - `fixtures::load_or_generate` is a stub today; vendored fixture loading
   and remote fetch are tracked in the `bench-nightly` follow-up.
 - The bench/budget reconciler runs as the `workspace_reconcile`
-  integration test (`fluree-bench-support/tests/workspace_reconcile.rs`)
+  integration test (`crates/fluree-bench-support/tests/workspace_reconcile.rs`)
   and is invoked by the `bench-gate` CI job — there is no library
   function for it.
 

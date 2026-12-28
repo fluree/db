@@ -7,7 +7,7 @@
 //!
 //! 1. **`annotated_edges_small_outer`** — 200 annotated edges into one hub's
 //!    posts. The base-edge EXISTS seeds its build from the outer keys
-//!    (`fluree-db-query/src/semijoin.rs`).
+//!    (`crates/fluree-db-query/src/semijoin.rs`).
 //! 2. **`annotated_edges_past_one_chunk`** — the same over 1,100 edges, past
 //!    one seeded build's 1,024 keys: seeded a chunk at a time, not built over
 //!    the whole `ex:likes` predicate.
@@ -16,9 +16,9 @@
 //! 4. **`reified_pattern_count`** — `COUNT(*)` over every link of one
 //!    predicate, `<< ?s ex:likes ?o >> ex:at ?at`.
 //! 5. **`wildcard_into_posts`** — `?x ?p ?post` into one hub's posts: the
-//!    batched wildcard-predicate join (`fluree-db-query/src/join/wildcard.rs`).
+//!    batched wildcard-predicate join (`crates/fluree-db-query/src/join/wildcard.rs`).
 //! 6. **`independent_count_product`** — `COUNT(*)` over two independent
-//!    sides, answered as a product (`fluree-db-query/src/join/replay.rs`).
+//!    sides, answered as a product (`crates/fluree-db-query/src/join/replay.rs`).
 //!
 //! ## Matrix
 //!

@@ -44,7 +44,7 @@ pub fn parse_server_sse_event(
 }
 
 // ============================================================================
-// Payload parsing (matches fluree-db-server/src/routes/events.rs)
+// Payload parsing (matches crates/fluree-db-server/src/routes/events.rs)
 // ============================================================================
 
 #[derive(Debug, serde::Deserialize)]

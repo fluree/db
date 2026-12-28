@@ -395,17 +395,17 @@ Hosted docs live at [labs.flur.ee/docs](https://labs.flur.ee/docs). The source i
 
 | Path | What it is |
 |---|---|
-| [`fluree-db-cli`](fluree-db-cli) | Command-line interface for Fluree DB: the `fluree` binary |
-| [`fluree-db-server`](fluree-db-server) | HTTP REST API server for Fluree DB |
-| [`fluree-db-api`](fluree-db-api) | High-level API for Fluree DB operations (the Rust library entry point) |
-| [`fluree-db-core`](fluree-db-core) | Runtime-agnostic core library for Fluree DB queries |
-| [`fluree-db-query`](fluree-db-query) | Query execution engine |
-| [`fluree-db-sparql`](fluree-db-sparql) · [`fluree-db-cypher`](fluree-db-cypher) · [`fluree-db-graphql`](fluree-db-graphql) | SPARQL 1.1 and openCypher 9 parsers with LLM-friendly diagnostics; GraphQL schema derivation and query lowering |
-| [`fluree-db-transact`](fluree-db-transact) · [`fluree-db-indexer`](fluree-db-indexer) | Transaction support and index building |
-| [`fluree-db-policy`](fluree-db-policy) | Policy enforcement for queries and transactions |
-| [`fluree-db-mcp`](fluree-db-mcp) · [`fluree-db-memory`](fluree-db-memory) | The MCP service (memory and docs toolsets) and the developer memory layer |
-| [`fluree-db-doc`](fluree-db-doc) | Document ingestion: a folder of documents into a structure graph with retrieval chunks and embeddings |
-| [`fluree-db-python`](fluree-db-python) · [`fluree-db-wasm`](fluree-db-wasm) · [`fluree-react`](fluree-react) | Python package core, browser (wasm) bindings, and React hooks for live queries |
+| [`fluree-db-cli`](crates/fluree-db-cli) | Command-line interface for Fluree DB: the `fluree` binary |
+| [`fluree-db-server`](crates/fluree-db-server) | HTTP REST API server for Fluree DB |
+| [`fluree-db-api`](crates/fluree-db-api) | High-level API for Fluree DB operations (the Rust library entry point) |
+| [`fluree-db-core`](crates/fluree-db-core) | Runtime-agnostic core library for Fluree DB queries |
+| [`fluree-db-query`](crates/fluree-db-query) | Query execution engine |
+| [`fluree-db-sparql`](crates/fluree-db-sparql) · [`fluree-db-cypher`](crates/fluree-db-cypher) · [`fluree-db-graphql`](crates/fluree-db-graphql) | SPARQL 1.1 and openCypher 9 parsers with LLM-friendly diagnostics; GraphQL schema derivation and query lowering |
+| [`fluree-db-transact`](crates/fluree-db-transact) · [`fluree-db-indexer`](crates/fluree-db-indexer) | Transaction support and index building |
+| [`fluree-db-policy`](crates/fluree-db-policy) | Policy enforcement for queries and transactions |
+| [`fluree-db-mcp`](crates/fluree-db-mcp) · [`fluree-db-memory`](crates/fluree-db-memory) | The MCP service (memory and docs toolsets) and the developer memory layer |
+| [`fluree-db-doc`](crates/fluree-db-doc) | Document ingestion: a folder of documents into a structure graph with retrieval chunks and embeddings |
+| [`fluree-db-python`](crates/fluree-db-python) · [`fluree-db-wasm`](crates/fluree-db-wasm) · [`fluree-react`](fluree-react) | Python package core, browser (wasm) bindings, and React hooks for live queries |
 | [`docs/`](docs/README.md) | The documentation source, published to [fluree.github.io/db](https://fluree.github.io/db/) and embedded in the binary |
 | [`testsuite-sparql`](testsuite-sparql) · [`testsuite-shacl`](testsuite-shacl) | W3C conformance suites |
 | [`contrib/`](contrib) | Community packaging (Arch Linux AUR) |

@@ -426,7 +426,7 @@ pub fn analyze_to_term_freqs(text: &str) -> HashMap<String, u32> {
 //
 // Each language's stopword file is compile-time-included so the analyzer has
 // no runtime filesystem dependency. Files live under
-// `fluree-db-binary-index/resources/stopwords/{code}.txt` (one word per line,
+// `crates/fluree-db-binary-index/resources/stopwords/{code}.txt` (one word per line,
 // `#` starts a comment, blank lines allowed). Adding a language means:
 //   1. Create the resource file.
 //   2. Add an include_str! + Lazy static below.

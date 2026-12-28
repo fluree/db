@@ -6,7 +6,7 @@ use fluree_db_core::{CommitSummary, ContentId};
 
 /// How many commits `fluree log` shows when the invocation does not say.
 ///
-/// Matches `LOG_DEFAULT_LIMIT` in `fluree-db-server/src/routes/log.rs`, which
+/// Matches `LOG_DEFAULT_LIMIT` in `crates/fluree-db-server/src/routes/log.rs`, which
 /// the auto-routed and `--remote` lanes already applied. `--direct` did not, so
 /// the same command answered differently depending on whether a local server
 /// happened to be running, and only one of the two could exhaust memory.
@@ -23,7 +23,7 @@ const DEFAULT_LOG_LIMIT: usize = 100;
 /// How many characters of the hex digest identify a commit on screen.
 ///
 /// 48 bits, the prefix width the rest of the repo already uses to address a
-/// commit (`fluree-db-api/tests/it_graph_commit.rs`), and comfortably above
+/// commit (`crates/fluree-db-api/tests/it_graph_commit.rs`), and comfortably above
 /// `COMMIT_PREFIX_MIN_LEN`, the floor both prefix resolvers enforce — which is
 /// the binding constraint, since an id printed below it cannot be pasted back
 /// in at all.

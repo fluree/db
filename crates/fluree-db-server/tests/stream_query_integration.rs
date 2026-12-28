@@ -4,7 +4,7 @@
 //! These exercise the full server handler — content-type routing, the
 //! Single-vs-Dataset decision, NDJSON framing, and the security/parity
 //! refusals (policy headers, history `to`, ASK/CONSTRUCT) — which the
-//! API-producer tests in `fluree-db-api/tests/it_stream_query.rs` bypass.
+//! API-producer tests in `crates/fluree-db-api/tests/it_stream_query.rs` bypass.
 
 use axum::body::Body;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

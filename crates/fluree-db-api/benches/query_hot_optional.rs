@@ -1,6 +1,6 @@
 //! Hot-cache latency of the four `OPTIONAL` execution lanes.
 //!
-//! `OptionalOperator` (`fluree-db-query/src/optional.rs`) is a hot operator
+//! `OptionalOperator` (`crates/fluree-db-query/src/optional.rs`) is a hot operator
 //! with four builders, each with its own admission gates, its own batched
 //! probe, and its own fall-back to a per-row subplan rebuild — and until this
 //! bench, nothing in `regression-budget.json` covered any of it. The lanes are

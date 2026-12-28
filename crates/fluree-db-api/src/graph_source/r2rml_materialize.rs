@@ -237,7 +237,7 @@ pub struct MaterializeResult {
 /// incremental snapshot window), because a fake bypasses that code by construction. The
 /// storage seam for offline coverage now exists (`prepare_iceberg_scan` returns an
 /// [`IcebergStorageBackend`](fluree_db_iceberg::io::IcebergStorageBackend), whose `File`
-/// variant reads a local table), and `fluree-db-api/tests/it_iceberg_local_fs.rs` drives
+/// variant reads a local table), and `crates/fluree-db-api/tests/it_iceberg_local_fs.rs` drives
 /// the real scan against a committed pyiceberg fixture.
 #[async_trait::async_trait]
 pub trait MaterializeSource: Send + Sync {
@@ -860,7 +860,7 @@ impl Fluree {
         // `server_defaults.rs`) keeps novelty draining between chunks rather than
         // letting it accumulate toward the ceiling. A node without a local indexer
         // has no such drain, which is why the tracking worker only runs where
-        // indexing is enabled (`fluree-db-server/src/state.rs`).
+        // indexing is enabled (`crates/fluree-db-server/src/state.rs`).
         let txn_budget =
             txn_budget_override.unwrap_or((self.index_config.reindex_max_bytes / 4).max(1 << 20));
 

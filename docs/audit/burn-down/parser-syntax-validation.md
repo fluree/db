@@ -71,7 +71,7 @@ is `NIL` = the IRI `rdf:nil`. Spec §4.2.4 mandates desugaring to
 `rdf:first`/`rdf:rest`/`rdf:nil` triples with fresh blank nodes.
 
 Root cause: collections are **explicitly stubbed out**. `parse_subject`
-(`fluree-db-sparql/src/parse/query/term.rs:87-94`) and `parse_object`
+(`crates/fluree-db-sparql/src/parse/query/term.rs:87-94`) and `parse_object`
 (`term.rs:220-227`) both do:
 
 ```rust
@@ -83,7 +83,7 @@ if self.stream.check(&TokenKind::LParen) || self.stream.check(&TokenKind::Nil) {
 ```
 
 `is_term_start` already routes `(`/`Nil` into the triples-block parser
-(`fluree-db-sparql/src/parse/stream.rs:399-420`, includes `LParen` and `Nil`),
+(`crates/fluree-db-sparql/src/parse/stream.rs:399-420`, includes `LParen` and `Nil`),
 so a lone `( ?z )` reaches `parse_subject` and hits the same stub. Probe:
 every P1 query → `PARSE-REJECT "RDF collection (list) syntax is not yet
 supported"`. `syntax-forms-01/02` are the same production with blank-node
@@ -97,7 +97,7 @@ class permits **zero** characters, so `<>` is a valid (empty, relative) IRI
 reference that resolves against `BASE` (spec §4.1.1).
 
 Root cause: the SPARQL lexer rejects an empty IRI body.
-`parse_iri_content` (`fluree-db-sparql/src/lex/lexer.rs:199-201`):
+`parse_iri_content` (`crates/fluree-db-sparql/src/lex/lexer.rs:199-201`):
 
 ```rust
 if result.is_empty() {
@@ -125,7 +125,7 @@ expression parser only treats an IRI as a function call when the **next token
 is `LParen`** — it never checks for `Nil`:
 
 ```rust
-// parse_primary_expr — fluree-db-sparql/src/parse/expr.rs
+// parse_primary_expr — crates/fluree-db-sparql/src/parse/expr.rs
 if let Some((prefix, local, pn_span)) = tokens.consume_prefixed_name() { // :260
     ...
     if tokens.check(&TokenKind::LParen) {          // :265  ← misses Nil
@@ -150,7 +150,7 @@ Grammar: `OrderCondition ::= ( ('ASC'|'DESC') BrackettedExpression ) |
 FunctionCall`. So `ORDER BY str(?o)` (a bare `BuiltInCall`) is valid.
 
 Root cause: `parse_order_condition`
-(`fluree-db-sparql/src/parse/query/modifier.rs:239-300`) accepts only
+(`crates/fluree-db-sparql/src/parse/query/modifier.rs:239-300`) accepts only
 `ASC(...)`/`DESC(...)`, a bare `Var`, or a parenthesized expression; anything
 else falls to `return None` (`modifier.rs:289-292`) →
 `expected ordering condition`. The bare-builtin/function form is missing. Note
@@ -168,7 +168,7 @@ distinct causes:
 - **Bare sub-select as group content** (`test_21`
   `{ SELECT * { … } }`; `test_23` `{ {} OPTIONAL { SELECT * { … } } }`).
   `parse_group_graph_pattern`
-  (`fluree-db-sparql/src/parse/query/pattern.rs:39-206`) only recognizes a
+  (`crates/fluree-db-sparql/src/parse/query/pattern.rs:39-206`) only recognizes a
   sub-select when it is preceded by an explicit inner `{`
   (`pattern.rs:115-131`: `check(LBrace)` → advance → `check_keyword(KwSelect)`).
   When `SELECT` is the *first* token inside the group's own braces (opened by
@@ -195,7 +195,7 @@ Grammar: `InlineDataFull ::= ( NIL | '(' Var* ')' ) '{' ( '(' DataBlockValue*
 `VALUES () { () }` (zero vars, one empty row) are valid.
 
 Root cause: `parse_values_variables`
-(`fluree-db-sparql/src/parse/query/pattern.rs:487-523`) recognizes only
+(`crates/fluree-db-sparql/src/parse/query/pattern.rs:487-523`) recognizes only
 `LParen` (multi-var) or a single bare `Var`; the `Nil` token (`()`) matches
 neither → `expected variable or '(' after VALUES`. The zero-row/`NIL`-row form
 in the data block (`parse_values_row`, `pattern.rs:528-566`) is likewise not
@@ -210,7 +210,7 @@ Grammar: inside `[ … ]` (`BlankNodePropertyList`), the verb is
 `VerbPath | VerbSimple`, so `[ :p|:q|:r ?X ]` (an alternative path) is valid.
 
 Root cause: `parse_blank_node_property_list`
-(`fluree-db-sparql/src/parse/query/term.rs:438-481`) explicitly rejects paths:
+(`crates/fluree-db-sparql/src/parse/query/term.rs:438-481`) explicitly rejects paths:
 
 ```rust
 Verb::Path(_) => {
@@ -240,7 +240,7 @@ standalone, or missing dots are syntax errors.
 
 Root cause: the parser treats `.` as a freely-skippable token.
 `parse_group_graph_pattern` skips any dot anywhere
-(`fluree-db-sparql/src/parse/query/pattern.rs:162-164`):
+(`crates/fluree-db-sparql/src/parse/query/pattern.rs:162-164`):
 
 ```rust
 } else if self.stream.check(&TokenKind::Dot) {
@@ -269,7 +269,7 @@ Grammar: `Filter ::= 'FILTER' Constraint`;
 `Var` (or bare relational expression) is **not** a `Constraint`.
 
 Root cause: `parse_filter_pattern`
-(`fluree-db-sparql/src/parse/query/pattern.rs:355-370`) calls
+(`crates/fluree-db-sparql/src/parse/query/pattern.rs:355-370`) calls
 `parse_expression` directly, accepting anything the expression grammar
 accepts — including a bare `?x`. Probe: `{ ?s ?p ?o FILTER ?x }` → `ACCEPT`.
 
@@ -310,7 +310,7 @@ validates only the WHERE pattern). Probe (all → `ACCEPT`):
 Requires (a) an "expression uses only group-keys-or-aggregates" walk over
 `Expression` (an aggregate-detection predicate + a free-variable collector) and
 (b) the group-key set built from `GroupByClause` conditions
-(`fluree-db-sparql/src/ast/query.rs` `GroupCondition::{Var, Expr{alias}}`).
+(`crates/fluree-db-sparql/src/ast/query.rs` `GroupCondition::{Var, Expr{alias}}`).
 
 ### V5 — `BIND` target variable must not be in-scope
 
@@ -336,7 +336,7 @@ it.
 
 Spec §9.1 / `SelectClause` note: an `AS` variable must not be assigned twice
 (nor collide with a variable already in scope). Root cause: `parse_select_variables`
-(`fluree-db-sparql/src/parse/query/select.rs:87-95`) just collects items; no
+(`crates/fluree-db-sparql/src/parse/query/select.rs:87-95`) just collects items; no
 uniqueness check, and no validate pass. Probe: `SELECT (1 AS ?X) (1 AS ?X) {}`
 → `ACCEPT`.
 
@@ -361,7 +361,7 @@ Desugar per spec §4.2.4 using the **existing blank-node machinery**
   recursion), covering `syntax-forms-01/02`.
 
 This adds only ordinary triples over `rdf:first`/`rdf:rest`/`rdf:nil`
-(constants already in `fluree-vocab/src/lib.rs:70,73,76`) — **no** new
+(constants already in `crates/fluree-vocab/src/lib.rs:70,73,76`) — **no** new
 `GraphPattern`, **no** IR, **no** engine change. `Iri::rdf_type`
 (`ast/term.rs:89`) is the pattern to copy for `Iri::rdf_first/rest/nil`
 helpers.
@@ -464,7 +464,7 @@ lowering/prepare-time caveats, neither on the per-row path:
 1. **P1 collections lower to `rdf:first`/`rdf:rest`/`rdf:nil` BGP triples** —
    ordinary triples the engine already executes. Confirmed the eval side
    matches: Fluree's Turtle ingest *also* desugars collections to the same
-   predicates (`fluree-graph-turtle/src/parser.rs:18` `RDF_FIRST`, `:298`
+   predicates (`crates/fluree-graph-turtle/src/parser.rs:18` `RDF_FIRST`, `:298`
    `rdf_first`, `:308` `rdf_rest`). So the parse-time desugaring is spec-correct
    **and** eval-compatible: it additionally turns the currently-registered eval
    failures `basic#list-1..4` (`SPARQL10_QUERY_EVAL`) and
@@ -506,7 +506,7 @@ with no JSON-LD analogue. Two carry genuine cross-surface semantics:
   express `groupBy`/`bind`). Decision to record: implement the check in the
   SPARQL `validate()` pass now (satisfies the W3C cluster), **and** author
   JSON-LD analytical regression tests asserting the same rejection
-  (`fluree-db-api/tests/it_query_analytical.rs`,
+  (`crates/fluree-db-api/tests/it_query_analytical.rs`,
   `it_query_grouping.rs`) — or, preferably, factor the scope/projection check
   into a shared checker the JSON-LD lowerer also calls. This is the parity
   "definition of done" per the team guideline.
@@ -517,7 +517,7 @@ The one capability-adding fix is **P1 collections**:
   triples the engine already supports — **no new IR capability**. JSON-LD can
   already express the equivalent RDF list via `@list` / explicit
   `rdf:first`-`rdf:rest`; add a JSON-LD regression test
-  (`fluree-db-api/tests/it_query.rs`) asserting a `@list`/first-rest pattern
+  (`crates/fluree-db-api/tests/it_query.rs`) asserting a `@list`/first-rest pattern
   matches the same data a SPARQL `( … )` pattern matches, to guard the shared
   engine path.
 
@@ -530,7 +530,7 @@ SPARQL-surface-only.
 
 ## 5. Blast radius, PR composition, risks, open questions
 
-### Files touched (all in `fluree-db-sparql/`, plus register + parity tests)
+### Files touched (all in `crates/fluree-db-sparql/`, plus register + parity tests)
 
 | Fix | Files | LOC (ballpark) |
 |---|---|---|

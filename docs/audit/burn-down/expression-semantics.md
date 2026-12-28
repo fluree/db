@@ -191,7 +191,7 @@ all verified:
   `sameTerm`-equal.
 
 This is a **storage/ingest** property, not a query-layer bug: the flake stores
-the canonical value and the datatype `Sid` separately (`fluree-db-core/src/value.rs`),
+the canonical value and the datatype `Sid` separately (`crates/fluree-db-core/src/value.rs`),
 so the lexical form is gone before the query engine ever sees it. Spec: RDF 1.1
 §3.3 (literal term equality is *lexical form × datatype × lang*); SPARQL simple
 entailment matching is term-based. This is the one defect in the cluster that is
@@ -278,7 +278,7 @@ erroring). Spec §17.4.3.x (`CONCAT`).
 all use `xsd:integer`. Verified: `SELECT ?v { VALUES ?v { 3 } }` serializes a
 datatype ≠ `xsd:integer`. **However** the scan/join path survives it — a stored
 `xsd:integer 3` *does* match a VALUES `xsd:long 3` because
-`fluree-db-core/src/datatypes.rs:16` `dt_compatible()` treats the integer family
+`crates/fluree-db-core/src/datatypes.rs:16` `dt_compatible()` treats the integer family
 as compatible in the scan post-filter (probe verified: the VALUES-join returns
 the row). So #1319's real blast radius is **(a)** the datatype tag on
 VALUES/inline integers in results and **(b)** term-identity contexts
@@ -414,7 +414,7 @@ the same capability in the same effort.
 Per `sparql-compliance.md` "Query Surface Parity", each fix is done only when the
 register entry is removed **and** a JSON-LD regression test exists for the
 JSON-LD-expressible behaviour. JSON-LD tests to author (in
-`fluree-db-api/tests/it_query*.rs`, run via `grp_query`/`grp_query_sparql`):
+`crates/fluree-db-api/tests/it_query*.rs`, run via `grp_query`/`grp_query_sparql`):
 
 - **D2 / D2b** → `it_query.rs`: `filter` on `datatype(<arithmetic>)` and on a
   cast result; `datatype`/`lang` of an `@id`/IRI value must error, not return a

@@ -8,16 +8,16 @@
 //!
 //! | span | site | numeric fields |
 //! |---|---|---|
-//! | `r2rml.scan_table`   | `fluree-db-api/src/graph_source/r2rml.rs` (scan setup: loadTable + planning) | `projection_len` |
-//! | `r2rml.count_manifest` | `fluree-db-api/src/graph_source/r2rml.rs` (COUNT(*) manifest-only read; `fired` = answered vs declined-to-scan) | — |
-//! | `r2rml.load_table`   | `fluree-db-api/src/graph_source/r2rml.rs` (cold REST/OAuth catalog load) | — |
-//! | `r2rml.read_metadata` | `fluree-db-api/src/graph_source/r2rml.rs` (PR-8 cold: metadata-JSON S3 GET + parse, keyed by content-addressed `metadata_location`) | — |
-//! | `r2rml.count_manifest_read` | `fluree-db-api/src/graph_source/r2rml.rs` (PR-8 cold: the COUNT(*) path's manifest-list + manifest read, nested in `r2rml.count_manifest`) | — |
-//! | `r2rml.prefetch` | `fluree-db-api/src/graph_source/r2rml.rs` (PR-8 slice-1: concurrent catalog-resolution warm; `requested`/`warmed` prove engagement + fan-out width) | — |
-//! | `iceberg.scan_plan`  | `fluree-db-iceberg/src/scan/send_planner.rs` (file selection on every Iceberg scan, plus the manifest read on a scan-files cache miss); also `fluree-db-api/src/graph_source/r2rml.rs` (the top-k read stage) | `files_selected`, `files_pruned`, `estimated_row_count` |
-//! | `iceberg.parquet_read` | `fluree-db-api/src/graph_source/r2rml.rs` (per-file decode, in spawned tasks) | `file_size` |
-//! | `iceberg.oauth_token`  | `fluree-db-iceberg/src/auth/oauth2.rs` (OAuth token mint) | — |
-//! | `iceberg.read_footer` / `iceberg.plan_columns` / `iceberg.fetch_bytes` / `iceberg.decode` | `fluree-db-iceberg/src/io/send_parquet.rs` (per-file cost decomposition inside `iceberg.parquet_read`) | — |
+//! | `r2rml.scan_table`   | `crates/fluree-db-api/src/graph_source/r2rml.rs` (scan setup: loadTable + planning) | `projection_len` |
+//! | `r2rml.count_manifest` | `crates/fluree-db-api/src/graph_source/r2rml.rs` (COUNT(*) manifest-only read; `fired` = answered vs declined-to-scan) | — |
+//! | `r2rml.load_table`   | `crates/fluree-db-api/src/graph_source/r2rml.rs` (cold REST/OAuth catalog load) | — |
+//! | `r2rml.read_metadata` | `crates/fluree-db-api/src/graph_source/r2rml.rs` (PR-8 cold: metadata-JSON S3 GET + parse, keyed by content-addressed `metadata_location`) | — |
+//! | `r2rml.count_manifest_read` | `crates/fluree-db-api/src/graph_source/r2rml.rs` (PR-8 cold: the COUNT(*) path's manifest-list + manifest read, nested in `r2rml.count_manifest`) | — |
+//! | `r2rml.prefetch` | `crates/fluree-db-api/src/graph_source/r2rml.rs` (PR-8 slice-1: concurrent catalog-resolution warm; `requested`/`warmed` prove engagement + fan-out width) | — |
+//! | `iceberg.scan_plan`  | `crates/fluree-db-iceberg/src/scan/send_planner.rs` (file selection on every Iceberg scan, plus the manifest read on a scan-files cache miss); also `crates/fluree-db-api/src/graph_source/r2rml.rs` (the top-k read stage) | `files_selected`, `files_pruned`, `estimated_row_count` |
+//! | `iceberg.parquet_read` | `crates/fluree-db-api/src/graph_source/r2rml.rs` (per-file decode, in spawned tasks) | `file_size` |
+//! | `iceberg.oauth_token`  | `crates/fluree-db-iceberg/src/auth/oauth2.rs` (OAuth token mint) | — |
+//! | `iceberg.read_footer` / `iceberg.plan_columns` / `iceberg.fetch_bytes` / `iceberg.decode` | `crates/fluree-db-iceberg/src/io/send_parquet.rs` (per-file cost decomposition inside `iceberg.parquet_read`) | — |
 //!
 //! Engine-stage spans in `fluree-db-query` (`operator_open`, `reasoning_prep`)
 //! were considered but left out: they are generic to every query (native and

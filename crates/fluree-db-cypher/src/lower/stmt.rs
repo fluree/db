@@ -171,7 +171,7 @@ fn lower_union_query<E: IriEncoder>(
 ///
 /// Surfacing the extra vars to the outer scope is safe because the
 /// `?#`-prefix convention causes the wildcard formatter to filter
-/// them out of `RETURN *` output (see `fluree-db-api/src/format/mod.rs`).
+/// them out of `RETURN *` output (see `crates/fluree-db-api/src/format/mod.rs`).
 fn augment_select_with_sort_vars(mut select: Vec<VarId>, ordering: &[SortSpec]) -> Vec<VarId> {
     for spec in ordering {
         if !select.contains(&spec.var) {
@@ -677,11 +677,11 @@ impl ProjectionState {
     /// clause already assigned.
     ///
     /// An alias interns through the statement-wide `VarRegistry`, which is a
-    /// name↔id *bijection* (`fluree-db-query/src/var_registry.rs`). So
+    /// name↔id *bijection* (`crates/fluree-db-query/src/var_registry.rs`). So
     /// `RETURN expr AS v` where `v` is already bound does not mint a new
     /// column — it emits a `Pattern::Bind` onto the *bound* variable, and
     /// `BindOperator`'s deliberate clobber prevention
-    /// (`fluree-db-query/src/bind.rs`) then either drops the row (the computed
+    /// (`crates/fluree-db-query/src/bind.rs`) then either drops the row (the computed
     /// value differs from the existing binding) or keeps the old value (the
     /// computed value is unbound). Either way the projection is silently
     /// `WHERE v = expr`, projecting `v`. This is the same failure the

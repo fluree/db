@@ -4,7 +4,7 @@
 //!
 //! Note: Cross-session hash stability (identical transactions producing identical
 //! commit IDs) is not currently testable because commit timestamps are generated
-//! internally via `Utc::now()`. See TODO in `fluree-db-transact/src/commit.rs`.
+//! internally via `Utc::now()`. See TODO in `crates/fluree-db-transact/src/commit.rs`.
 
 use crate::support;
 use fluree_db_api::FlureeBuilder;

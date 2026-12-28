@@ -9,7 +9,7 @@
 //! cluster during a rolling upgrade the scenario that breaks.
 //!
 //! The reference implementation below is a frozen verbatim copy of
-//! `fluree-db-consensus/src/raft/ownership.rs` as of the extraction. It
+//! `crates/fluree-db-consensus/src/raft/ownership.rs` as of the extraction. It
 //! is *supposed* to be duplicated and never refactored: its whole job is
 //! to fail if the live implementation moves.
 

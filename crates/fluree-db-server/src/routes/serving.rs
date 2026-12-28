@@ -68,4 +68,4 @@ pub(crate) async fn effective_serving_from_state(
 
 // Resolving serving posture by ledger alias goes through
 // `AppState::effective_serving_cached`, which memoizes the posture per
-// `(ledger, t)` — see fluree-db-server/src/state.rs.
+// `(ledger, t)` — see crates/fluree-db-server/src/state.rs.

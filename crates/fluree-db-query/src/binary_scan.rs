@@ -6778,7 +6778,7 @@ mod tests {
     /// `op` to `true`.
     ///
     /// That pin is what makes the `FlakeMeta::max()` narrowing unreachable
-    /// (see its doc in `fluree-db-core/src/flake.rs`): `{lang: Some(_),
+    /// (see its doc in `crates/fluree-db-core/src/flake.rs`): `{lang: Some(_),
     /// i: Some(i32::MAX)}` sorts strictly above `FlakeMeta::max()`, so an
     /// inclusive upper bound would exclude it — except that all four index
     /// comparators compare `t` and `op` *before* the metadata tiebreak, and

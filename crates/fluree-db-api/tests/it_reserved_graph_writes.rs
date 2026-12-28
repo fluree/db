@@ -113,7 +113,7 @@ async fn sparql_data_writes_refuse_the_txn_meta_graph() {
 }
 
 /// TriG reaches `write_graphs` through a *different* parser — the named-graph
-/// blocks in `fluree-db-api/src/tx.rs` rather than `parse/jsonld.rs`. It gets
+/// blocks in `crates/fluree-db-api/src/tx.rs` rather than `parse/jsonld.rs`. It gets
 /// its own case rather than being assumed covered by the shared chokepoint.
 ///
 /// `upsert_turtle`, not `insert_turtle`: `insert` on TriG hits the documented

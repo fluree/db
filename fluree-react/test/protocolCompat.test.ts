@@ -8,7 +8,7 @@
  * describes is worse than none: peer mode would keep compiling and start
  * failing at runtime, in a browser, after the engine had already shipped.
  *
- * So this file imports the REAL types from `fluree-db-wasm/js/src` — the
+ * So this file imports the REAL types from `crates/fluree-db-wasm/js/src` — the
  * single source of truth, imported, never copied — and asserts assignability
  * in both directions where it matters. The assertions are types, so `tsc`
  * IS the check: a drift in the engine's cycle shape, subscribe signature, or

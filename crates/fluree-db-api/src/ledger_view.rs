@@ -323,7 +323,7 @@ pub use fluree_db_core::ledger_id::COMMIT_PREFIX_MIN_LEN;
 /// Both resolvers — this module's [`resolve_commit_prefix`] and
 /// `time_resolve::commit_to_t` — key on the *indexed commit subject*, which is
 /// minted by `fluree_db_core::commit_subject::commit_sid` in
-/// `fluree-db-novelty/src/commit_flakes.rs` and mirrored by the indexer. Hex is
+/// `crates/fluree-db-novelty/src/commit_flakes.rs` and mirrored by the indexer. Hex is
 /// therefore the only spelling a bounded prefix scan can bound, which is why it
 /// is also the spelling `fluree log` prints.
 ///
@@ -338,7 +338,7 @@ pub use fluree_db_core::ledger_id::COMMIT_PREFIX_MIN_LEN;
 /// base16 and resolve a different commit with no diagnostic.
 ///
 /// This base32-against-hex-keyed-lookup split is not new: `resolve_head` in
-/// `fluree-db-binary-index/examples/root_graph.rs` hit the same one against the
+/// `crates/fluree-db-binary-index/examples/root_graph.rs` hit the same one against the
 /// `.fir6` index nodes (9c4957323), where the documented input could never match
 /// and a healthy ledger was reported as 100% orphaned. That one resolves it by
 /// trying the hex key first, which works when you hold a whole key; a prefix has

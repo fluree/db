@@ -1,6 +1,6 @@
 //! `RangeSemiJoinOperator`: a probe whose object feeds a correlated range
 //! FILTER and is otherwise dead is answered as an index-walk semi-join
-//! (`fluree-db-query/src/range_semijoin.rs`). The shape is BSBM Explore Q5.
+//! (`crates/fluree-db-query/src/range_semijoin.rs`). The shape is BSBM Explore Q5.
 //!
 //! Expected rows are computed independently in Rust over the generated data,
 //! so the assertions do not depend on the engine agreeing with itself.

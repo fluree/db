@@ -161,9 +161,9 @@ const UNRESOLVED_CELL_PREFIX: &str = "(unresolved ";
 /// look alike and the cell is undiagnosable — which matters more, not less, for
 /// an arm this cold: the day it fires is the day the ID is wanted. This mirrors
 /// what the rest of the tree does with the same failure: the API formatters
-/// hard-error with the ID in the message (`fluree-db-api/src/format/materialize.rs:63`)
+/// hard-error with the ID in the message (`crates/fluree-db-api/src/format/materialize.rs:63`)
 /// and the materializer fabricates `_:unknown_p_{p_id}` alongside a
-/// `tracing::warn!` (`fluree-db-query/src/materializer.rs:669-673`).
+/// `tracing::warn!` (`crates/fluree-db-query/src/materializer.rs:669-673`).
 ///
 /// The parenthesised shape is deliberate. A bare `<unresolved>` in RDF-facing
 /// output reads like a relative IRI — a user can reasonably parse that cell as a
@@ -215,7 +215,7 @@ fn sparql_table_cell(
         // The store-level predicate resolver is correct here, and deliberate.
         //
         // There *is* an ephemeral predicate layer (`EphemeralPredicateMap`,
-        // `fluree-db-query/src/binary_scan.rs:2577`, routed by
+        // `crates/fluree-db-query/src/binary_scan.rs:2577`, routed by
         // `DictOverlay::resolve_predicate_iri` at `dict_overlay.rs:291`), so
         // "predicates have no novelty layer" would be the wrong reason. The
         // right one is reachability: the engine has exactly one construction
@@ -230,8 +230,8 @@ fn sparql_table_cell(
         // root's inline predicate dict is complete for every p_id that can.
         //
         // Every other formatter resolves predicates the same way:
-        // `fluree-db-api/src/format/sparql_xml.rs:302`,
-        // `fluree-db-api/src/lib.rs:4580`, `fluree-db-query/src/sort.rs:93`.
+        // `crates/fluree-db-api/src/format/sparql_xml.rs:302`,
+        // `crates/fluree-db-api/src/lib.rs:4580`, `crates/fluree-db-query/src/sort.rs:93`.
         Binding::EncodedPid { p_id } => {
             let Some(gv) = gv else {
                 return unresolved_cell(NO_GRAPH_VIEW, &format!("p_id={p_id}"));

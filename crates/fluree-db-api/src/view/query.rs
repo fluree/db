@@ -1640,7 +1640,7 @@ impl Fluree {
     ///
     /// The two "blocked" rows are enforced elsewhere, deliberately, and must
     /// stay that way: `ExecutionContext::single_db_user_graph_id` and
-    /// `single_db_user_graph_iris` (`fluree-db-query/src/context.rs`) filter
+    /// `single_db_user_graph_iris` (`crates/fluree-db-query/src/context.rs`) filter
     /// `>= FIRST_USER_GRAPH_ID`, so a wildcard never sweeps governance into
     /// results (`cf1c74291`, PR #1292). Graph management is refused by
     /// `TransactError::ReservedGraphTarget` (`1cb3e8cb2`, `6df4381b3`).

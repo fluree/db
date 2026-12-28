@@ -19,7 +19,7 @@ use fluree_db_server::config::{AdminAuthMode, DataAuthMode, EventsAuthMode};
 use fluree_db_server::routes::build_router;
 use fluree_db_server::{AppState, ServerConfig, TelemetryConfig};
 
-/// JWKS JSON matching the test RSA key in fluree-db-credential/tests/fixtures/.
+/// JWKS JSON matching the test RSA key in crates/fluree-db-credential/tests/fixtures/.
 /// n and e extracted from test_rsa_public.pem.
 fn test_jwks_json(kid: &str) -> JsonValue {
     json!({

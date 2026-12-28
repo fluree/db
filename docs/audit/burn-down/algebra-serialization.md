@@ -387,7 +387,7 @@ surface. Family F is handled by PR-X2's D5 JSON-LD tests.
 | C — nested-OPTIONAL independence | Yes (nested `optional` inside `optional`; sibling `optional`s sharing a var) | `it_query.rs`: nested-optional rebinding an outer var drops the outer optional's binding; sibling optionals preserve the first's binding |
 | E — CONSTRUCT bnode instantiation | **No** (JSON-LD query has no CONSTRUCT form) | SPARQL-only: `it_query_sparql.rs` bnode-template emits fresh bnodes per solution (24 triples; same bnode within a solution). Record the surface-only classification in the PR description per compliance §Query Surface Parity. If a JSON-LD "construct"/graph-projection capability is later added it must reuse this path. |
 
-Files: SPARQL → `fluree-db-api/tests/it_query_sparql.rs`; JSON-LD →
+Files: SPARQL → `crates/fluree-db-api/tests/it_query_sparql.rs`; JSON-LD →
 `it_query.rs`. Run via `grp_query` / `grp_query_sparql`.
 
 ---

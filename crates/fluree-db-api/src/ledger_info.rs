@@ -1942,7 +1942,7 @@ pub fn build_virtual_ledger_info(
             // are that parent map's class(es). Resolved from the compiled mapping
             // alone (metadata only) — the same `parentTriplesMap` → parent-map
             // resolution the emitter's round-trip verifier does
-            // (`fluree-db-r2rml/src/emit/mod.rs`), keyed here to the parent's
+            // (`crates/fluree-db-r2rml/src/emit/mod.rs`), keyed here to the parent's
             // `classes()` rather than its `table_name()`. The ref predicate's
             // `@id` datatype already flows through `poms` above; this adds the
             // per-target-class counts the native `/info` carries.

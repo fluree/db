@@ -2,10 +2,12 @@
 
 Fluree is organized into multiple Rust crates, each with a specific purpose. This document provides an overview of the crate architecture and dependencies.
 
+Each crate is in `crates/`, in a folder of its own name. The one exception is `fluree-db-redaction`, at the repository root: the erasure prover's guest compiles it at that path.
+
 ## Crate Organization
 
 ```text
-fluree-db/
+crates/
 ├── Core
 │   ├── fluree-vocab/              # RDF vocabulary constants and namespace codes
 │   ├── fluree-db-core/            # Runtime-agnostic core types and queries
@@ -739,8 +741,8 @@ And under `testing`:
   membership bookkeeping, one response per entry). Deliberately not
   specific to this crate's adapter: any openraft `RaftStateMachine` can
   be held to the same contract. Both consumers run it — the toy counter
-  in `fluree-raft-core/tests/state_machine_seam.rs` and the nameservice
-  in `fluree-db-consensus/tests/it_adapter_conformance.rs`.
+  in `crates/fluree-raft-core/tests/state_machine_seam.rs` and the nameservice
+  in `crates/fluree-db-consensus/tests/it_adapter_conformance.rs`.
 
 **Depends on**: nothing in the workspace. Without the `raft` feature
 there is no `openraft` dependency either: storage payloads are opaque

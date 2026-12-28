@@ -198,7 +198,7 @@ For full protocol details including frame encoding, see:
 
 - [Storage-agnostic commits and sync](../design/storage-agnostic-commits-and-sync.md) -- design rationale and protocol overview
 - [ContentId and ContentStore](../design/content-id-and-contentstore.md) -- CID encoding and verification
-- `fluree-db-core/src/pack.rs` -- wire format constants and encode/decode functions
+- `crates/fluree-db-core/src/pack.rs` -- wire format constants and encode/decode functions
 
 ## Architecture
 

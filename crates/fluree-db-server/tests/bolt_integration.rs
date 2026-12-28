@@ -3,7 +3,7 @@
 //! for reads and writes, params, reactive PULL batching, error surfaces,
 //! and RESET recovery. Mirrors `cypher_http_integration.rs` on the Bolt
 //! transport. Official-driver compatibility is covered separately by the
-//! Python smoke script (`fluree-db-server/tests/bolt_driver_smoke.py`).
+//! Python smoke script (`crates/fluree-db-server/tests/bolt_driver_smoke.py`).
 #![cfg(feature = "bolt")]
 
 use axum::body::Body;

@@ -1,5 +1,5 @@
 //! Delta graph sources end to end, against the committed fixtures under
-//! `fluree-db-delta/tests/fixtures` (see that crate's `tests/reader.rs` for
+//! `crates/fluree-db-delta/tests/fixtures` (see that crate's `tests/reader.rs` for
 //! their provenance). Expected values are restated from the generators' inputs.
 //!
 //! Run with:

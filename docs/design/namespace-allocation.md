@@ -29,8 +29,8 @@ looked up (or allocated) **exactly**; there is no longest-match against other re
 An IRI whose prefix has no code, and none can be allocated, is `Sid(OVERFLOW, iri)` once the table
 is full.
 
-Implementation: `fluree-db-core/src/ns_encoding.rs` (`canonical_split`, `encode_registered`);
-`fluree-db-transact/src/namespace.rs`:
+Implementation: `crates/fluree-db-core/src/ns_encoding.rs` (`canonical_split`, `encode_registered`);
+`crates/fluree-db-transact/src/namespace.rs`:
 
 - `NamespaceRegistry::sid_for_iri` (transactions, serial paths)
 - `SharedNamespaceAllocator::sid_for_iri` (parallel bulk import)
@@ -79,9 +79,9 @@ reads the escape as `HostPlusN(254)` and refuses the id after it as a trailing b
 the ledger instead of encoding new IRIs differently from it. An extended id the decoder does not
 know is refused too. 4.x refuses a v5 root already, so the root needs no escape.
 
-Implementation: `fluree-db-core/src/ns_encoding.rs` (`NsSplitMode`, `canonical_split`).
+Implementation: `crates/fluree-db-core/src/ns_encoding.rs` (`NsSplitMode`, `canonical_split`).
 The registry reads it via `LedgerSnapshot::ns_split_mode()` and applies it in
-`fluree-db-transact/src/namespace.rs`.
+`crates/fluree-db-transact/src/namespace.rs`.
 
 ## Why new ledgers split under `NamedLocal`
 
@@ -114,9 +114,9 @@ an extra I/O pass:
 
 Implementation:
 
-- Preflight detector: `fluree-graph-turtle/src/splitter.rs`
-- Policy application: `fluree-db-api/src/import.rs`
-- Shared allocator: `SharedNamespaceAllocator::set_split_mode` in `fluree-db-transact/src/namespace.rs`
+- Preflight detector: `crates/fluree-graph-turtle/src/splitter.rs`
+- Policy application: `crates/fluree-db-api/src/import.rs`
+- Shared allocator: `SharedNamespaceAllocator::set_split_mode` in `crates/fluree-db-transact/src/namespace.rs`
 
 > Note: `NamespaceSuggestion::CoarseHeuristic` is an *import-side signal*, not a split mode. It is
 > the preflight's recommendation; the mode it selects is `HostPlusN(1)`.
@@ -146,7 +146,7 @@ allocates (if needed) at:
 `http://some-unseen-host/`
 
 Implementation: `NamespaceRegistry::from_db` and `NamespaceRegistry::sid_for_iri` in
-`fluree-db-transact/src/namespace.rs`; `set_ns_split_mode` in `fluree-db-core/src/db.rs`
+`crates/fluree-db-transact/src/namespace.rs`; `set_ns_split_mode` in `crates/fluree-db-core/src/db.rs`
 
 ## Notes and trade-offs
 
@@ -165,7 +165,7 @@ Implementation: `NamespaceRegistry::from_db` and `NamespaceRegistry::sid_for_iri
   The remedy is to move the high-cardinality part into the *suffix*
   (`urn:example:record:<id>-rev-<hash>`), so the whole family shares one prefix. There is no
   user-facing knob for the split mode — a new ledger takes `NamedLocal`, `HostPlusN(n)` is selected
-  only by the bulk-import preflight above (`fluree-db-api/src/import.rs`), and the mode is immutable
+  only by the bulk-import preflight above (`crates/fluree-db-api/src/import.rs`), and the mode is immutable
   once the ledger's genesis commit is written, so it cannot be changed on an existing ledger.
   `NamedLocal` does not help this shape: its last segment is not empty.
 

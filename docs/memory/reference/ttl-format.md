@@ -24,7 +24,7 @@ mem:decision-01JDABC a mem:Decision ;
     mem:tag "encoding" ;
     mem:tag "indexer" ;
     mem:scope mem:repo ;
-    mem:artifactRef "fluree-db-indexer/" ;
+    mem:artifactRef "crates/fluree-db-indexer/" ;
     mem:createdAt "2026-02-22T14:05:00Z"^^xsd:dateTime ;
     mem:updatedAt "2026-07-30T09:12:00Z"^^xsd:dateTime ;
     mem:rationale "no_std compatible, smaller output than bincode" ;

@@ -53,7 +53,7 @@ impl WritePolicy {
 ///
 /// Unix-only: Windows exposes no equivalent, so the call is skipped and the
 /// weaker guarantee accepted rather than failing the write. Mirrors
-/// `fluree-db-consensus/src/raft/storage/fs.rs`.
+/// `crates/fluree-db-consensus/src/raft/storage/fs.rs`.
 fn fsync_parent_dir(path: &Path, policy: &WritePolicy) -> std::io::Result<()> {
     #[cfg(unix)]
     {

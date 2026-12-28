@@ -59,7 +59,7 @@ These use only the `<<>>` reifier form, the `~` reifier operator, and the
 `{| |}` annotation block — the exact constructs Fluree already committed to.
 They fail because the parser accepts these constructs in a *narrower* set of
 positions than SPARQL 1.2 requires. Sub-gaps, with the parser site that
-rejects each (`fluree-db-sparql/src/parse/query/term.rs` unless noted):
+rejects each (`crates/fluree-db-sparql/src/parse/query/term.rs` unless noted):
 
 | Sub-gap | Example test(s) | Why it fails today | Count |
 |---|---|---|---|
@@ -90,12 +90,12 @@ is an eval-time concern; it does not affect greening the syntax suite.
 `-05` (`isTriple`/`SUBJECT`/`PREDICATE`/`OBJECT`). Confirmed **absent from all
 four function registries**:
 
-1. lexer keyword table — `fluree-db-sparql/src/lex/token.rs` (`TokenKind` +
+1. lexer keyword table — `crates/fluree-db-sparql/src/lex/token.rs` (`TokenKind` +
    `keyword_from_str` ~733 + `keyword_str` ~550)
-2. AST `FunctionName` — `fluree-db-sparql/src/ast/expr.rs:266` + `parse` ~348
-3. token→`FunctionName` dispatch — `fluree-db-sparql/src/parse/expr.rs:501`
+2. AST `FunctionName` — `crates/fluree-db-sparql/src/ast/expr.rs:266` + `parse` ~348
+3. token→`FunctionName` dispatch — `crates/fluree-db-sparql/src/parse/expr.rs:501`
    (`check_builtin_function_keyword`)
-4. IR `Function` — `fluree-db-query/src/ir/expression.rs:715`
+4. IR `Function` — `crates/fluree-db-query/src/ir/expression.rs:715`
 
 Unqualified builtin names must be recognized or the parser tries to read
 `TRIPLE` as a bad prefixed name and errors. **For this syntax cluster, only
@@ -230,10 +230,10 @@ Add a triple term as a real RDF term/value everywhere.
   that greens those.
 - **Cost:** a new object **kind** ripples through eight closed enums and their
   `Ord`/`Hash`/`Display`/encode/decode arms — `fluree-graph-ir::Term`
-  (`term.rs:227`), `FlakeValue` (`fluree-db-core/src/value.rs:117` + discriminant
+  (`term.rs:227`), `FlakeValue` (`crates/fluree-db-core/src/value.rs:117` + discriminant
   202 + Ord 805 + Hash/canonical-hash), `ir::triple::Term`
-  (`fluree-db-query/src/ir/triple.rs:117`), `Binding`
-  (`fluree-db-query/src/binding.rs:45`), `OType` (`o_type.rs:30` + `decode_kind_*`
+  (`crates/fluree-db-query/src/ir/triple.rs:117`), `Binding`
+  (`crates/fluree-db-query/src/binding.rs:45`), `OType` (`o_type.rs:30` + `decode_kind_*`
   + `DecodeKind`/`from_u8`), `ObjKind` + `ObjKey` + `ValueTypeTag`
   (`value_id.rs:41/184/561`), flake size (`flake.rs:376,421`) — **plus a new
   content-addressed arena** (see §5: `ObjKey` is a fixed 64-bit inline payload,
@@ -350,7 +350,7 @@ schedule the eval epic. Verified against the core:
   the row width and cache footprint of the scan/join path don't grow. Guard with
   `query_hot_bsbm` / `query_hot_bsbm_bi`.
 - **`Opst` (object-leading index) holds every object type**, segmented by
-  `o_type` (`fluree-db-core/src/comparator.rs`, module doc). `IndexType::for_query`
+  `o_type` (`crates/fluree-db-core/src/comparator.rs`, module doc). `IndexType::for_query`
   gates OPST on `o_is_ref` as a conservative default only; `BinaryScanOperator`
   already takes OPST for any constant object. A triple-term object therefore
   needs its own `o_type` partition and index-selection work, not a refs-only
@@ -374,7 +374,7 @@ multi-crate epic — correctly kept out of wave 2.
 | Negative `syntax-update-anonreifier-02` | `fluree-db-sparql` validation pass (annotations in `*_DATA`) | **Yes** — validate-time |
 | Bucket C triple-term *values* end-to-end (Option 1) | `fluree-graph-ir`, `fluree-db-core` (value/o_type/value_id/flake/comparator), `fluree-db-binary-index` (run_record + new arena), `fluree-db-query` (ir/binding/eval/index-select), formatters, JSON-LD surface | **No** — separate epic, gated on eval cluster |
 | Bucket B function *eval* semantics | IR `Function` + lowering + evaluator (+ JSON-LD parity) | **No** — tied to Option 1 decision |
-| Legacy-`<<>>` vs RDF-1.2-reifier reconciliation | `fluree-db-sparql/src/lower/rdf_star.rs` | **No** — eval-time only |
+| Legacy-`<<>>` vs RDF-1.2-reifier reconciliation | `crates/fluree-db-sparql/src/lower/rdf_star.rs` | **No** — eval-time only |
 
 ---
 

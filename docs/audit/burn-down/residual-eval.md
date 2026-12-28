@@ -21,7 +21,7 @@ is a **reframing of the property-path work**: the audit (§6 item 3) frames
 `pp16/pp34/pp35/pp36` as "path multiplicity semantics" needing a "plan-time
 bag-vs-set selection." That is not what these tests need. Sequence-path
 multiplicity is **already correct and already regression-guarded**
-(`fluree-db-api/tests/it_query_seq_path_count_repro.rs`); no plan-time
+(`crates/fluree-db-api/tests/it_query_seq_path_count_repro.rs`); no plan-time
 bag/set switch is required, and the `*`/`+` distinct fast path is **untouched**
 by any fix here. The real property-path defects are (a) an incomplete
 zero-length node set (`pp16`) and (b) an empty-schema batch that drops the unit
@@ -54,21 +54,21 @@ result here.
 
 A sequence path `?s a/b+ ?o` lowers to a **BGP chain joined by fresh
 path-internal variables** — not to a single distinct-pair path operator.
-`fluree-db-sparql/src/lower/path.rs:362-426` (`lower_sequence_chain`) emits
+`crates/fluree-db-sparql/src/lower/path.rs:362-426` (`lower_sequence_chain`) emits
 `Triple(?s, a, ?__pp0)` + `PropertyPath(?__pp0, b+, ?o)`, i.e. the intermediate
 `?__pp0` is a real join variable. Per SPARQL 1.1 §18.2.2.4 the join over that
 variable **preserves multiplicity**: an `?o` reachable through two intermediates
 is counted twice. This is exactly the spec-correct "bind-`?mid`" cardinality.
 
 This is not theoretical — it is pinned by a dedicated regression test:
-`fluree-db-api/tests/it_query_seq_path_count_repro.rs` asserts `COUNT(*)` equals
+`crates/fluree-db-api/tests/it_query_seq_path_count_repro.rs` asserts `COUNT(*)` equals
 the bind-`?mid` join cardinality (e.g. `ex:s ex:p1/ex:p2+ ?o` = 4, not the
 distinct-pair 3) on **both** the in-memory generic operator and the indexed
 fast path (the file documents "Defect 1"/"Defect 2" that were already fixed).
 
 **Consequence:** there is no bag-vs-set decision to make at plan time. The
 `*`/`+` transitive operator correctly emits **distinct nodes** per source
-(`fluree-db-query/src/property_path.rs`, BFS with a `visited` set), and sequence
+(`crates/fluree-db-query/src/property_path.rs`, BFS with a `visited` set), and sequence
 multiplicity comes from the surrounding BGP join, already in place. None of the
 fixes below alters this operator's traversal or its distinct semantics, so there
 is **zero perf change for `*`/`+`** and no new plan-time branch.
@@ -93,13 +93,13 @@ property-path change — a claim to **verify** post-fix, not assume.
 ### 3.1 Family A — named-graph resolution / GRAPH-var semantics
 
 All five share one or more of three engine defects in
-`fluree-db-query/src/graph.rs` (confirmed by code read). These are the **graph
+`crates/fluree-db-query/src/graph.rs` (confirmed by code read). These are the **graph
 cluster's** fixes; listed here because these tests can't pass without them and
 because the audit filed them under my categories.
 
 **Defect A1 — constant graph IRI never matches the loaded graph.**
 Lowering base-expands `GRAPH <ng-01.ttl>` by naive string concat
-(`fluree-db-sparql/src/lower/term.rs:416-420`, via `lower/pattern.rs:232`) into
+(`crates/fluree-db-sparql/src/lower/term.rs:416-420`, via `lower/pattern.rs:232`) into
 `IrGraphName::Iri("{base}ng-01.ttl")`. Runtime does an **exact** `HashMap`
 key match (`graph.rs:587`/`633` → `dataset.rs:218-219`
 `named_graphs.contains_key`, no IRI normalization). The loader registers the
@@ -158,7 +158,7 @@ expected 15, got 13. Missing exactly the two reflexive pairs `(h,h)` and
 set **only from edges of the path predicate** and **only from ref objects**:
 
 ```
-// fluree-db-query/src/property_path.rs:616-623 (compute_closure)
+// crates/fluree-db-query/src/property_path.rs:616-623 (compute_closure)
 let mut ingest = |flake| {
     if let FlakeValue::Ref(o) = flake.o {      // literal objects skipped
         nodes.insert(flake.s); nodes.insert(o);
@@ -190,7 +190,7 @@ let batch = Batch::new(self.in_schema.clone(), columns)?; // empty schema => len
 ```
 
 `Batch::new`'s len-loss on empty schema is a pinned invariant
-(`fluree-db-query/src/binding.rs`, test `test_batch_new_loses_len_for_empty_schema`).
+(`crates/fluree-db-query/src/binding.rs`, test `test_batch_new_loses_len_for_empty_schema`).
 The correct idiom already exists and is used by sibling correlated operators:
 `GraphOperator::drain_buffer` (`graph.rs:482-489`) and
 `SubqueryOperator::drain_buffer` (`subquery.rs:488-495`) guard `num_cols == 0`
@@ -211,7 +211,7 @@ Actual (reproduced): `?dt = @id`. Source: `eval_datatype`'s deliberate Fluree
 extension for IRI/ref arguments:
 
 ```
-// fluree-db-query/src/eval/rdf.rs:89-92
+// crates/fluree-db-query/src/eval/rdf.rs:89-92
 // Fluree extension: DATATYPE of an IRI/ref reports the `@id` ref type.
 Binding::Sid { .. } | Binding::IriMatch { .. } | Binding::Iri(_)
     => Ok(Some(ComparableValue::Sid(WELL_KNOWN_DATATYPES.id_type.clone()))),
@@ -231,7 +231,7 @@ above it. **Reproduced** via CLI: `datatype(<iri>)` → `{"@id":"@id"}`;
 
 **agg02 — grouped `COUNT(?var)` is typed `xsd:long`, must be `xsd:integer`.**
 Query `SELECT ?P (COUNT(?O) AS ?C) … GROUP BY ?P`. The SPARQL-JSON formatter is
-datatype-driven (`fluree-db-api/src/format/sparql.rs:333-335` decodes
+datatype-driven (`crates/fluree-db-api/src/format/sparql.rs:333-335` decodes
 `dtc.datatype()`), so the binding's `dtc` really is `xsd:long`. **Isolated by
 reproduction** (CLI, in-memory ledger):
 
@@ -253,7 +253,7 @@ which this query cannot reach (it needs `LIMIT` + `ORDER BY DESC`,
 `GroupAggregateOperator` variable-count path (`input_col = Some`) —**
 `COUNT(*)` (input_col `None`) is correct through the same operator, and the
 non-streaming operator is correct for `COUNT(?var)`. Fix target:
-`fluree-db-query/src/group_aggregate.rs` streaming Count-of-variable
+`crates/fluree-db-query/src/group_aggregate.rs` streaming Count-of-variable
 finalization must emit `xsd:integer` to match the other three paths. (The
 finalize at `:340` reads `xsd_integer`; because the reproduction contradicts a
 purely static read, the implementer should confirm the exact re-typing site with
@@ -275,7 +275,7 @@ expression makes the aggregate an error → the variable is unbound. The streami
 path mirrors the same skip (`group_aggregate.rs:267-273`).
 
 **agg-count-rows-distinct — `COUNT(DISTINCT *)` lowering not implemented.**
-Explicit bail: `fluree-db-sparql/src/lower/aggregate.rs:232`
+Explicit bail: `crates/fluree-db-sparql/src/lower/aggregate.rs:232`
 (`return Err(LowerError::not_implemented("COUNT(DISTINCT *)", …))`) in the
 `(Count, None)` arm — `input_var` is `None` iff the argument was `*`. Plain
 `COUNT(*)` and `COUNT(DISTINCT ?v)` both work (`aggregate.rs:228-249`).
@@ -300,7 +300,7 @@ instantiation).
 **constructlist — RDF collection `( … )` syntax unsupported.** Query
 `CONSTRUCT { (?s ?o) :prop ?p } WHERE { ?s ?p ?o }`. The `(?s ?o)` collection in
 subject position is rejected at parse time:
-`fluree-db-sparql/src/parse/query/term.rs:87-94` (subject) and `:220-227`
+`crates/fluree-db-sparql/src/parse/query/term.rs:87-94` (subject) and `:220-227`
 (object) emit "RDF collection (list) syntax is not yet supported" and
 `skip_collection` (`term.rs:483-500`). The tokens (`LParen`/`Nil`) are
 recognized but there is no expansion to `rdf:first`/`rdf:rest`/`rdf:nil`. Affects
@@ -370,7 +370,7 @@ we add no custom syntax, so parity coverage below is SPARQL + JSON-LD only.
 | constructlist | SPARQL-only (RDF collection syntax) | SPARQL only |
 | constructwhere04 (dataset) | SPARQL-only (`FROM`) | Dataset PR owns it |
 
-Files: SPARQL → `fluree-db-api/tests/it_query_sparql.rs`; JSON-LD →
+Files: SPARQL → `crates/fluree-db-api/tests/it_query_sparql.rs`; JSON-LD →
 `it_query.rs` / `it_query_grouping.rs` / `it_query_analytical.rs`.
 
 ---
@@ -393,13 +393,13 @@ no-reasoning answer."
 RIF/OWL-DL families. Each requires triples that are not asserted.
 
 **Candidate wins — YES, but gated.** Fluree ships an **OWL2-RL forward-chaining
-materializer** (`fluree-db-reasoner/`) that already implements the rules these
+materializer** (`crates/fluree-db-reasoner/`) that already implements the rules these
 tests need: **cax-sco** (subClassOf, `execute/class_rules.rs:21`, transitive via
 fixpoint), **prp-spo1** (subPropertyOf), **prp-dom** (domain), **prp-rng**
 (range), plus cls-\* restriction rules and eq-\* sameAs (`compile.rs:184-339`).
 Reasoning is opt-in and can be enabled on the **same** `Fluree::query(&db,
 sparql)` path the harness uses — via a `# PRAGMA reasoning: owl2rl` comment in
-the query text (`fluree-db-sparql/src/parse/query/mod.rs:86-116`), a
+the query text (`crates/fluree-db-sparql/src/parse/query/mod.rs:86-116`), a
 `.with_reasoning` view wrapper, or a ledger-config default. `owl2rl` mode does
 query-time **materialization** (a derived-facts overlay,
 `reasoning_prep.rs:232-296`), so a generic SELECT sees the inferred triples.

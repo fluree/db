@@ -49,7 +49,7 @@ use crate::error::ApiError;
 use crate::Result;
 
 /// The Neo4j version this server impersonates for compatibility probes.
-// SYNC: keep in step with `server_agent()` in fluree-db-server/src/bolt.rs —
+// SYNC: keep in step with `server_agent()` in crates/fluree-db-server/src/bolt.rs —
 // drivers and Browser feature-gate on the version from both surfaces.
 const COMPAT_NEO4J_VERSION: &str = "5.4.0";
 

@@ -3,7 +3,7 @@
 //! the correct count.
 //!
 //! Tracked in fluree/db#1208. The bug lives in `count_bound_object_v6` in
-//! `fluree-db-query/src/fast_group_count_firsts.rs` — a POST-leaflet
+//! `crates/fluree-db-query/src/fast_group_count_firsts.rs` — a POST-leaflet
 //! directory-skip optimization that incorrectly skipped any leaflet whose
 //! first key sorted below the target value, even when the leaflet contained
 //! target rows mixed with other distinct objects. A second, related issue

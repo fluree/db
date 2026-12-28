@@ -2,7 +2,7 @@
 // storage-proxy bearer token a browser peer needs.
 //
 // The token is a JWS with an embedded Ed25519 JWK, exactly the shape
-// `fluree-db-server/tests/proxy_integration.rs::create_storage_proxy_token`
+// `crates/fluree-db-server/tests/proxy_integration.rs::create_storage_proxy_token`
 // builds: `iss` is the did:key derived from the signing key, and the server
 // is started with that did as a TRUSTED ISSUER — the production verification
 // path (`extract/storage_proxy.rs::verify_token`), not the hidden

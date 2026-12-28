@@ -3483,7 +3483,7 @@ async fn dataset_membership_shape_set_merges_identical_graphs() {
 // clause (`ledger_scoped_sparql_dataset_spec` in fluree-db-server) and feeds it
 // to `build_dataset_view`, so its semantics are pinned here — in the crate that
 // owns the builder — as well as through the route itself in
-// fluree-db-server/tests/sparql_dataset_semantics.rs.
+// crates/fluree-db-server/tests/sparql_dataset_semantics.rs.
 //
 // The spec that endpoint builds for a within-ledger clause sets
 // `identifier` = the ledger id (a loading detail) and `source_alias` = the

@@ -5,14 +5,14 @@
 //! pre-2026-05 benches — verbatim `init_tracing_for_bench()` blocks, atomic
 //! ledger-alias counters, hand-rolled type aliases, header comment styles —
 //! can live in one place. New benches start from a template
-//! (`fluree-bench-support/templates/BENCH_TEMPLATE.rs`) that uses these
+//! (`crates/fluree-bench-support/templates/BENCH_TEMPLATE.rs`) that uses these
 //! helpers, so contributors don't have to rediscover the patterns.
 //!
 //! See:
 //! - `BENCHMARKING.md` (workspace root) — orientation: what benches exist,
 //!   how to run them, env vars.
 //! - `docs/contributing/benches.md` — the deep guide for adding a new bench.
-//! - `fluree-bench-support/README.md` — API reference for this crate.
+//! - `crates/fluree-bench-support/README.md` — API reference for this crate.
 //! - `.claude/proposed-work/docs/plan-benchmark-infrastructure.md` §4.5 —
 //!   the design rationale for why the chassis exists.
 //!

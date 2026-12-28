@@ -119,7 +119,7 @@ async fn file_storage_jsonld_insert_then_query_roundtrip() {
 /// File storage uses binary v2 format which preserves `FlakeValue::Json` via
 /// `OTag::Json`. This test validates the happy path. The actual serde bug
 /// (FlakeValue::Json → FlakeValue::String after JSON deserialization) is
-/// covered by unit tests in `fluree-db-core/src/serde/json.rs` and
+/// covered by unit tests in `crates/fluree-db-core/src/serde/json.rs` and
 /// the formatter defense-in-depth tests in `format/jsonld.rs`.
 #[tokio::test]
 async fn file_storage_json_datatype_survives_commit_roundtrip() {

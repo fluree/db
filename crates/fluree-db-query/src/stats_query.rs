@@ -9,7 +9,7 @@
 //!
 //! A previous version of this operator returned `StatsView` property counts
 //! directly. The differential harness
-//! (`fluree-db-api/tests/it_differential_fastpath.rs`, FD-3) showed those
+//! (`crates/fluree-db-api/tests/it_differential_fastpath.rs`, FD-3) showed those
 //! numbers are planner *estimates*, not current-state fact counts: they
 //! count duplicate re-asserts that set-semantics novelty application dedups,
 //! track `rdf:type` asymmetrically between indexer-built and
