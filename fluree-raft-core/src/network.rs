@@ -92,8 +92,10 @@ const POSTCARD_MIME: &str = "application/octet-stream";
 /// typically embeds this one.
 #[derive(Clone, Debug)]
 pub struct RaftTransportConfig {
-    /// Per-request timeout for append-entries + vote. openraft's
-    /// replication loop drives retry / backoff on top of this.
+    /// How long a peer has to answer a vote. openraft gives append-entries
+    /// its `heartbeat_interval` instead, which
+    /// [`default_raft_config`](crate::runtime::default_raft_config) makes half
+    /// of this, along with the election timeouts it derives from it.
     pub rpc_timeout: Duration,
     /// Per-request timeout for install-snapshot. Snapshots can be
     /// large; size this larger than `rpc_timeout`.

@@ -800,6 +800,16 @@ impl RaftBootstrapConfig {
         }
     }
 
+    /// Give a member `timeout` to answer another, and derive every other
+    /// timing between them from it: see [`runtime::default_raft_config`].
+    /// Replaces `raft_config`, so tune that afterwards.
+    pub fn with_rpc_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.network_config.transport.rpc_timeout = timeout;
+        self.network_config.http_client.connect_timeout = timeout / 2;
+        self.raft_config = runtime::default_raft_config(&self.network_config.transport);
+        self
+    }
+
     /// Configure file-registry adoption (see the field docs): `root`
     /// is the store directory whose `ns@v2` subtree holds the
     /// predecessor registry.
@@ -1101,6 +1111,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn every_timing_between_members_follows_from_the_rpc_timeout() {
+        let config = RaftBootstrapConfig::new(1, "unused").with_rpc_timeout(Duration::from_secs(1));
+        assert_eq!(
+            config.network_config.http_client.connect_timeout,
+            Duration::from_millis(500)
+        );
+        assert_eq!(config.raft_config.heartbeat_interval, 500);
+        assert_eq!(config.raft_config.election_timeout_min, 2000);
+        config.raft_config.validate().expect("openraft takes it");
+    }
 
     #[tokio::test]
     async fn bootstrap_assembles_integration_on_fresh_storage() {

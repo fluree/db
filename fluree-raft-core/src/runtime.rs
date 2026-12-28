@@ -83,8 +83,8 @@ impl RaftGroupConfig {
     }
 }
 
-/// Election timeouts derived from the transport's RPC timeout, rather
-/// than openraft's stock 150–300 ms.
+/// Raft timings derived from the transport's RPC timeout, rather than
+/// openraft's stock 50 ms heartbeat and 150–300 ms elections.
 ///
 /// openraft's defaults assume sub-millisecond, always-reachable peers.
 /// Ours don't hold: `rpc_timeout` defaults to 500 ms, and a *dead but
@@ -100,12 +100,21 @@ impl RaftGroupConfig {
 /// the term. Deriving the window from `rpc_timeout` keeps the invariant
 /// intact if transport defaults are ever retuned. 2× `rpc_timeout` with
 /// a 750 ms floor for `min`, and a 2× spread to `max` so timers
-/// desynchronize. Cost is a slightly slower failover (~1–2 s at the
-/// defaults).
+/// desynchronize. A follower first waits out the leader's lease, which is
+/// `max`, so at the defaults the others elect a new leader 3–4 s after the
+/// last one was heard.
+///
+/// `heartbeat_interval` is also how long openraft gives a follower to take,
+/// flush and acknowledge entries. At the stock 50 ms, a cluster whose
+/// members are that far apart commits nothing. Half the RPC timeout leaves
+/// room for a distant member or a slow disk, and a follower still misses
+/// several heartbeats before it gives up on the leader. Commits do not wait
+/// for one: entries, and word that they committed, are sent at once.
 pub fn default_raft_config(transport: &RaftTransportConfig) -> RaftConfig {
     let rpc_ms = transport.rpc_timeout.as_millis() as u64;
     let election_timeout_min = rpc_ms.saturating_mul(2).max(750);
     RaftConfig {
+        heartbeat_interval: (rpc_ms / 2).max(50),
         election_timeout_min,
         election_timeout_max: election_timeout_min.saturating_mul(2),
         ..RaftConfig::default()
@@ -539,6 +548,7 @@ mod tests {
             "shipped defaults must satisfy election_timeout_min > rpc_timeout",
         );
         assert!(cfg.election_timeout_max > cfg.election_timeout_min);
+        assert_eq!(cfg.heartbeat_interval, 250);
     }
 
     /// The invariant has to survive someone retuning the transport, not
@@ -552,6 +562,7 @@ mod tests {
         let cfg = default_raft_config(&transport);
         assert!(check_election_timeout(&cfg, &transport));
         assert_eq!(cfg.election_timeout_min, 6000);
+        assert_eq!(cfg.heartbeat_interval, 1500);
     }
 
     #[test]

@@ -579,6 +579,7 @@ async fn surviving_voters_elect_after_leader_loss() {
 async fn fail_over_leader(cluster: u64) -> Option<String> {
     fn short_timeouts(config: &mut RaftGroupConfig) {
         config.transport.rpc_timeout = Duration::from_millis(100);
+        config.raft.heartbeat_interval = 50;
         config.raft.election_timeout_min = 250;
         config.raft.election_timeout_max = 500;
     }
