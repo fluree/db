@@ -478,6 +478,34 @@ impl GraphOperator {
             .is_some_and(|store| store.is_pooled(g_id) && !hits.contains(&g_id))
     }
 
+    /// Whether an inner solution whose graph variable is `inner` joins the
+    /// `{?g → graph}` binding of the graph it was read in: `name` as the outer
+    /// scope binds it, `graph_iri` as the dataset spells it. An unbound `?g`
+    /// joins any.
+    ///
+    /// Two deliberate edges (PR-1454 review): (1) an inner `?g` whose binding
+    /// fails extraction (`extract → None`: a non-string literal, or an encoded
+    /// form with no graph view) compares unequal and the row drops —
+    /// lossy-but-safe over erroring mid-merge; (2) extraction honors the
+    /// documented string-literal back-compat, so a plain-string graph name
+    /// joins the IRI-valued enumeration by VALUE across term kinds where strict
+    /// SPARQL term-equality would drop it (kept for pre-IRI-migration data).
+    fn joins_graph(
+        graph_ctx: &ExecutionContext<'_>,
+        inner: Option<&Binding>,
+        name: &Binding,
+        graph_iri: &str,
+    ) -> Result<bool> {
+        Ok(match inner {
+            Some(Binding::Unbound | Binding::Poisoned) | None => true,
+            Some(b) => {
+                b == name
+                    || Self::extract_graph_iri_from_binding(graph_ctx, b)?.as_deref()
+                        == Some(graph_iri)
+            }
+        })
+    }
+
     /// Extract a graph IRI from a bound `?g`. Handles the IRI-typed forms a
     /// normal query produces — `<iri>` lowered to a `Sid` (decoded against the
     /// active snapshot), a raw `Iri`, or a cross-ledger `IriMatch` — plus the
@@ -1008,15 +1036,8 @@ impl GraphOperator {
                 (_, Some((gvar, name))) if batch.schema().contains(gvar) => {
                     let mut keep = Vec::with_capacity(batch.len());
                     for row in 0..batch.len() {
-                        keep.push(match batch.get(row, *gvar) {
-                            Some(Binding::Unbound | Binding::Poisoned) | None => true,
-                            Some(b) => {
-                                b == name
-                                    || Self::extract_graph_iri_from_binding(&graph_ctx, b)?
-                                        .as_deref()
-                                        == Some(st.graph_iri.as_ref())
-                            }
-                        });
+                        let inner = batch.get(row, *gvar);
+                        keep.push(Self::joins_graph(&graph_ctx, inner, name, &st.graph_iri)?);
                     }
                     match batch.filter_rows(&keep) {
                         Some(batch) => batch,
@@ -1133,6 +1154,7 @@ impl GraphOperator {
                                 }
                             })
                         })
+                            None => true,
                         .collect::<Result<Vec<Vec<Binding>>>>()?;
                     Batch::from_parts(self.schema.clone(), columns, n)?
                 }
@@ -1145,30 +1167,13 @@ impl GraphOperator {
                     // graph-variable-join). Runs only when the enumeration binds a
                     // graph var the inner body actually carries; when the value
                     // was seeded (`seed_graph_var`) it short-circuits on the
-                    // seeded binding itself.
-                    //
-                    // Two deliberate edges (PR-1454 review): (1) an inner `?g`
-                    // whose binding fails extraction (`extract → None`: a
-                    // non-string literal, or an encoded form with no graph view)
-                    // compares unequal and the row drops — lossy-but-safe over
-                    // erroring mid-merge; (2) extraction honors the documented
-                    // string-literal back-compat, so a plain-string graph name
-                    // joins the IRI-valued enumeration by VALUE across term
-                    // kinds where strict SPARQL term-equality would drop it
-                    // (kept for pre-IRI-migration data).
+                    // seeded binding itself (`joins_graph`).
                     let mut kept: Vec<usize> = Vec::with_capacity(batch.len());
                     for row in 0..batch.len() {
-                        let inner_name = st
-                            .bind_graph
-                            .as_ref()
-                            .and_then(|(gvar, name)| Some((batch.get(row, *gvar)?, name)));
-                        let keep = match inner_name {
-                            Some((Binding::Unbound | Binding::Poisoned, _)) | None => true,
-                            Some((b, name)) => {
-                                b == name
-                                    || Self::extract_graph_iri_from_binding(&graph_ctx, b)?
-                                        .as_deref()
-                                        == Some(st.graph_iri.as_ref())
+                        let keep = match &st.bind_graph {
+                            Some((gvar, name)) => {
+                                let inner = batch.get(row, *gvar);
+                                Self::joins_graph(&graph_ctx, inner, name, &st.graph_iri)?
                             }
                         };
                         if keep {
