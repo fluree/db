@@ -65,7 +65,10 @@ shared store under a log of its own and takes no lock on it;
 two and starts the per-node tasks. The routers carry no path prefix, so the
 host nests them wherever it likes — `/raft/nameservice` beside other groups
 on one listener, say — and registers that prefix as the node's raft address
-in membership. Writes must go through `EmbeddedRaftNode::committer`, not the
+in membership. Serve that listener with `RaftIntegration::serve_private`, which
+runs it on Raft's own threads: served from the host's, a node whose
+transactions hold every thread answers no heartbeat, and the others elect a new
+leader. Writes must go through `EmbeddedRaftNode::committer`, not the
 engine handle. `fluree-db-consensus/tests/it_embedded_node.rs` is a complete
 worked example with no server dependency.
 
@@ -142,7 +145,7 @@ Raft mode is built behind a `raft` Cargo feature. A build without the feature ha
 
 Unlike single-node deployments, which run the server through `fluree server run`, Raft nodes run the standalone `fluree-server` binary built with the feature (`cargo build --release -p fluree-db-server --features raft`). The Raft bootstrap lives in that binary's startup path; `fluree server run` does not start Raft.
 
-When the feature is enabled, four CLI/env switches govern Raft mode:
+When the feature is enabled, these CLI/env switches govern Raft mode:
 
 | CLI flag                | Env var                        | Required when raft is on |
 | ----------------------- | ------------------------------ | ------------------------ |
@@ -150,6 +153,7 @@ When the feature is enabled, four CLI/env switches govern Raft mode:
 | `--raft-node-id`        | `FLUREE_RAFT_NODE_ID`          | yes (stable `u64`)       |
 | `--raft-storage-path`   | `FLUREE_RAFT_STORAGE_PATH`     | yes                      |
 | `--raft-listen-addr`    | `FLUREE_RAFT_LISTEN_ADDR`      | yes                      |
+| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS`   | no (default `500`; see [Distance between nodes](#distance-between-nodes)) |
 
 `--raft-storage-path` must point at a directory on **durable** local storage (not tmpfs). Losing this directory loses committed transactions for *this* node — though as long as a quorum still has its log, openraft can re-deliver the lost state when the node is re-added with the same id.
 
@@ -252,7 +256,9 @@ Same recipe as steps 3–4 of the bootstrap: start the new node, `fluree cluster
 
 ### Restarting a node
 
-Restart in place. openraft re-reads its log and snapshots from `--raft-storage-path` and rejoins automatically once it can reach the leader. The node's HTTP listener is up immediately, but its `RaftNameService` returns stale data until the log catches up — clients targeting that node will see slightly older reads during the gap.
+Restart in place. A node stopped with `SIGTERM` or `SIGINT` first hands the branches it owns to the others, so their writes barely pause, and takes its share back about five seconds after it returns. Stopping the leader still costs an election: see [How long a failure lasts](#how-long-a-failure-lasts).
+
+openraft re-reads its log and snapshots from `--raft-storage-path` and rejoins automatically once it can reach the leader. The node's HTTP listener is up immediately, but its `RaftNameService` returns stale data until the log catches up — clients targeting that node will see slightly older reads during the gap.
 
 ### Recovering a failed node
 
@@ -518,13 +524,39 @@ A forwarded request carries an `x-fluree-raft-forward-hops` header. The forwarde
 
 If no leader is currently elected (mid-election), follower nodes return `503 Service Unavailable` with body `"no leader currently elected; retry shortly"`. Standard client retry/backoff handles this.
 
+## How long a failure lasts
+
+A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings:
+
+| What happens | Writes that wait | For about |
+| --- | --- | --- |
+| A follower dies, or its network does | those to branches it owned | 2–4 s |
+| The leader dies, or its network does | all | 4–8 s, most of it the election |
+| A follower is stopped cleanly | those to branches it owned | under 2 s |
+| The leader is stopped cleanly | all | 4–8 s |
+| A node still accepts connections but has stopped acknowledging log entries | those to branches it owned | 15 s |
+
+Reads go on at every surviving node. A write that waits for a branch's new owner is only slower. A write that was parked on a leader that died, or that arrives during the election, is answered `502` or `503`: retry it with the same `Idempotency-Key` until it succeeds. Nothing acknowledged is lost, and nothing runs twice.
+
+**A long transaction is not a failure.** Raft runs on threads of its own, so a node goes on answering the others however long its transactions take and however many of them there are. The others take a node over only when it cannot be reached, or when it stops acknowledging entries.
+
+### Distance between nodes
+
+The leader sends each follower a heartbeat about three times a second, a small HTTP request over a connection it keeps open. The same request carries log entries, which a follower must receive, flush to disk and acknowledge within 250 ms. Every commit waits for a majority of the voters, so the round trip to the nearest majority is added to each one several times over.
+
+- **Zones of one region** are 1–2 ms apart. The defaults suit them.
+- **Regions** up to about 100 ms apart work at the defaults, with slower commits. Prefer one region.
+- **Beyond that**, raise `--raft-rpc-timeout-ms` (`rpc_timeout_ms` under `[server.raft]`) to at least five times the round trip, on every node alike. All the timings between nodes follow from it: the heartbeat interval and the time to acknowledge entries are half of it, and an election starts after six to eight times it without a leader, 6–8 s at `1000`.
+
+Set too low for the distance, entries are never acknowledged in time and the cluster commits nothing, while `fluree cluster status` still shows a leader. The log repeats `error replication to target=… error=timeout after …ms`.
+
 ## Failure modes
 
 ### No leader elected (election in progress)
 
 **Symptom:** Writes to any node return `503` with body `"no leader currently elected; retry shortly"`. Reads succeed against each node's last-applied state.
 
-**When it happens:** Brief leadership transitions (heartbeat miss + election round). Normally bounded to a few hundred milliseconds on a healthy LAN. Persistent `503` means a real partition or majority loss.
+**When it happens:** Brief leadership transitions (heartbeat miss + election round). Normally 3–5 seconds: a follower waits out the last leader's lease before it stands for election. Persistent `503` means a real partition or majority loss.
 
 **Operator action:** Standard client retry/backoff. Persistent failure → check `fluree cluster status` from every node to identify which side of the partition you're on.
 
