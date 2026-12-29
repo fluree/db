@@ -6,7 +6,10 @@
 
 use crate::support::span_capture;
 
-use fluree_db_api::{Fluree, FlureeBuilder, GraphDb, LedgerHandle, QueryInput, ReindexOptions};
+use fluree_db_api::{
+    Fluree, FlureeBuilder, GraphDb, LedgerHandle, QueryInput, ReindexOptions, Transaction,
+    TransactionOptions, TxnOperation,
+};
 use serde_json::{json, Value};
 
 const LEDGER: &str = "overlay-ops-per-segment:main";
@@ -150,5 +153,75 @@ async fn a_commit_translates_only_its_own_segment() {
     assert_eq!(
         ranks(&fluree, &handle).await,
         expected(&[(2, 201), (3, 300)])
+    );
+}
+
+/// Stages `ex:item{item}` in `txn`, and returns the assemblies of a read of
+/// the join through the transaction's view.
+async fn stage_and_read(
+    fluree: &Fluree,
+    store: &span_capture::SpanStore,
+    txn: &mut Transaction,
+    item: usize,
+) -> Vec<(usize, usize, usize)> {
+    txn.stage(TxnOperation::Insert(json!({
+        "@context": ctx(),
+        "@id": format!("ex:item{item}"),
+        "ex:tag": "shared",
+        "ex:rank": item
+    })))
+    .await
+    .expect("stage");
+    let view = txn.db().await.expect("db");
+    let mark = store.find_events(ASSEMBLED).len();
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?s", "?r"],
+        "where": {"@id": "?s", "ex:tag": "shared", "ex:rank": "?r"}
+    });
+    let out = fluree
+        .query(&view, QueryInput::JsonLd(&q))
+        .await
+        .expect("query");
+    let rows = out.to_jsonld(&view.snapshot).expect("jsonld");
+    assert!(rows.as_array().expect("rows").len() > 25);
+    assemblies(store, mark)
+}
+
+/// A read through a transaction's view uses what is kept for the committed
+/// segments, and translates the segments the transaction staged on its own
+/// dictionary each time, never keeping them: a layer's ids are its view's.
+#[tokio::test(flavor = "current_thread")]
+async fn a_transaction_translates_only_what_it_staged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .expect("build");
+    let ledger = fluree.create_ledger(LEDGER).await.expect("create");
+    fluree.insert(ledger, &seed()).await.expect("seed");
+    fluree
+        .reindex(LEDGER, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let handle = fluree.ledger_cached(LEDGER).await.expect("handle");
+
+    let (store, _tracing) = span_capture::init_test_tracing();
+    set_rank(&fluree, &handle, 2, 200).await;
+    assert_eq!(ranks(&fluree, &handle).await, expected(&[(2, 200)]));
+
+    let mut txn = fluree
+        .begin_transaction(LEDGER, TransactionOptions::default())
+        .await
+        .expect("begin");
+    let first = stage_and_read(&fluree, &store, &mut txn, 30).await;
+    assert!(
+        first.contains(&(2, 1, 3)),
+        "only the staged segment is translated: {first:?}"
+    );
+    let second = stage_and_read(&fluree, &store, &mut txn, 31).await;
+    assert!(
+        second.contains(&(3, 2, 4)),
+        "both staged segments are translated, and only they: {second:?}"
     );
 }

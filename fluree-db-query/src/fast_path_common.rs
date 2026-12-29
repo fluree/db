@@ -2539,6 +2539,12 @@ fn walk_predicate_overlay_ops(
 /// returns the kept ops as they are when the commit wrote none of the
 /// predicate. Compaction replaces segments, and the read after one assembles
 /// from every segment again.
+///
+/// A view over a layered dictionary (a transaction's staged requests, a
+/// staged preview) reads the committed segments as any read does, from what
+/// is kept for the committed dictionary under its layers. The segments it
+/// staged may name the layers' view-local ids, so it translates them on its
+/// own dictionary at every read, merges them in last, and keeps none of them.
 fn predicate_ops_by_segment(
     ctx: &ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
@@ -2561,11 +2567,14 @@ fn predicate_ops_by_segment(
     }
     let cache = store.leaflet_cache()?;
     store.sid_to_p_id(pred_sid)?;
-    // A layered dictionary's own ids are its view's.
-    if dict_novelty.parent().is_some() {
-        return None;
+    // A layered dictionary's own ids are its view's, so what is kept is
+    // translated on, and read for, the committed dictionary under the layers.
+    let mut committed = dict_novelty;
+    while let Some(parent) = committed.parent() {
+        committed = parent;
     }
-    let dictionary = dict_novelty.frontier();
+    let layered = dict_novelty.parent().is_some();
+    let dictionary = committed.frontier();
     let overlay = ctx.overlay();
     let segments = overlay.overlay_segments(g_id);
     if segments.len() == 1 && segments[0].seg_id == u64::MAX {
@@ -2627,6 +2636,11 @@ fn predicate_ops_by_segment(
     };
 
     let mut runs: Vec<Arc<CachedOverlaySegment>> = Vec::new();
+    // The view's own segments, merged in once the committed ones are.
+    let mut own_runs: Vec<Arc<CachedOverlaySegment>> = Vec::new();
+    // The segments the kept assembly covers, which leave out a layered
+    // view's own.
+    let mut committed_ids: Vec<u64> = ids[..covered].to_vec();
     let mut translated = 0usize;
     for (seg_idx, segment) in segments.iter().enumerate().skip(covered) {
         if segment.min_t > ctx.to_t {
@@ -2638,10 +2652,19 @@ fn predicate_ops_by_segment(
             index,
             pred_sid,
         );
-        let kept = match cache
-            .get_segment_ops(key)
-            .or_else(|| reordered_twin(segment.seg_id, key))
-        {
+        // A segment the view staged, which may name the layers' ids.
+        let own = layered && !committed.covers(segment.max_t);
+        if !own {
+            committed_ids.push(segment.seg_id);
+        }
+        let kept = if own {
+            None
+        } else {
+            cache
+                .get_segment_ops(key)
+                .or_else(|| reordered_twin(segment.seg_id, key))
+        };
+        let kept = match kept {
             // Translated on a later dictionary than this read's.
             Some(kept) if kept.dictionary.iter().zip(dictionary).any(|(&k, d)| k > d) => {
                 return None;
@@ -2666,7 +2689,7 @@ fn predicate_ops_by_segment(
                         match crate::binary_scan::translate_one_flake_v3_pub(
                             flake,
                             store,
-                            Some(dict_novelty),
+                            Some(if own { dict_novelty } else { committed }),
                             ctx.runtime_small_dicts,
                             &mut ephemeral_preds,
                             &mut next_ephemeral,
@@ -2705,7 +2728,9 @@ fn predicate_ops_by_segment(
                         }
                     }
                 });
-                cache.insert_segment_ops(key, Arc::clone(&kept));
+                if !own {
+                    cache.insert_segment_ops(key, Arc::clone(&kept));
+                }
                 kept
             }
         };
@@ -2713,38 +2738,38 @@ fn predicate_ops_by_segment(
             return None;
         }
         if !kept.ops.is_empty() {
-            runs.push(kept);
+            if own {
+                own_runs.push(kept);
+            } else {
+                runs.push(kept);
+            }
         }
     }
+    let fresh_of = |runs: &[Arc<CachedOverlaySegment>], added: usize| {
+        let mut fresh = Vec::with_capacity(added);
+        for run in runs {
+            // A segment past `to_t` in part is read up to it.
+            fresh.extend(run.ops.iter().filter(|op| op.t <= ctx.to_t).copied());
+        }
+        // Each segment's ops are a sorted run.
+        sort_overlay_ops_stable(&mut fresh, order);
+        resolve_overlay_ops(&mut fresh);
+        fresh
+    };
     let added: usize = runs.iter().map(|kept| kept.ops.len()).sum();
-    let ops: SharedOverlayOps = match &base {
+    let mut ops: SharedOverlayOps = match &base {
         // The segments since wrote none of the predicate.
         Some(base) if added == 0 => Arc::clone(&base.ops),
         _ => {
-            let mut fresh = Vec::with_capacity(added);
-            for run in &runs {
-                // A segment past `to_t` in part is read up to it.
-                fresh.extend(run.ops.iter().filter(|op| op.t <= ctx.to_t).copied());
-            }
-            // Each segment's ops are a sorted run.
-            sort_overlay_ops_stable(&mut fresh, order);
-            resolve_overlay_ops(&mut fresh);
+            let fresh = fresh_of(&runs, added);
             match &base {
                 Some(base) => merge_resolved_overlay_ops(&base.ops, &fresh, order).into(),
                 None => fresh.into(),
             }
         }
     };
-    tracing::debug!(
-        ?order,
-        segments = segments.len(),
-        reused = covered,
-        translated,
-        reordered = reordered.get(),
-        merged = added,
-        ops = ops.len(),
-        "overlay ops: assembled from segments"
-    );
+    // Keep what the committed segments assemble to, for a layered view too:
+    // its own segments are merged in below, and never kept.
     if whole {
         cache.insert_segment_ops(
             assembled_key,
@@ -2753,10 +2778,24 @@ fn predicate_ops_by_segment(
                 untranslated: Arc::from([]),
                 ephemeral_preds: Default::default(),
                 dictionary,
-                segments: ids.into(),
+                segments: committed_ids.into(),
             }),
         );
     }
+    let own_added: usize = own_runs.iter().map(|kept| kept.ops.len()).sum();
+    if own_added > 0 {
+        ops = merge_resolved_overlay_ops(&ops, &fresh_of(&own_runs, own_added), order).into();
+    }
+    tracing::debug!(
+        ?order,
+        segments = segments.len(),
+        reused = covered,
+        translated,
+        reordered = reordered.get(),
+        merged = added + own_added,
+        ops = ops.len(),
+        "overlay ops: assembled from segments"
+    );
     Some(ops)
 }
 
