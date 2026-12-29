@@ -42,6 +42,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use openraft::Raft;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -398,13 +399,10 @@ pub async fn forward_to_leader<L: LeaderView>(
                 hops + 1,
                 forwarder.max_body_bytes,
             );
-            tokio::select! {
-                answer = answer => answer,
-                () = leader_gone(forwarder.raft.as_ref(), leader, &leader_url) => {
-                    Err(ForwardError::LeaderGone)
-                }
-            }
-            .unwrap_or_else(IntoResponse::into_response)
+            unless_gone(forwarder.raft.as_ref(), leader, &leader_url, answer)
+                .await
+                .unwrap_or(Err(ForwardError::LeaderGone))
+                .unwrap_or_else(IntoResponse::into_response)
         }
         ForwardDecision::UnknownLeader(id) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -422,16 +420,27 @@ pub async fn forward_to_leader<L: LeaderView>(
     }
 }
 
-/// Resolves once the leader a request was relayed to has been replaced and
-/// cannot be reached. A host that goes down, or whose network does, closes no
-/// connection, so without this the request waits out
-/// [`FORWARD_REQUEST_TIMEOUT`] for an answer that cannot come. A leader that
+/// `answer`, which comes from `leader` at `leader_url`, or `None` once that
+/// leader has been replaced and cannot be reached. A host that goes down, or
+/// whose network does, closes no connection, so without this a request to it
+/// waits out its whole timeout for an answer that cannot come. A leader that
 /// was only replaced still answers what it has in hand, a long transaction
 /// say, and is waited for.
-async fn leader_gone(cluster: &impl LeaderView, leader: NodeId, leader_url: &str) {
-    cluster.another_leads(leader).await;
-    while reaches(leader_url).await {
-        tokio::time::sleep(LEADER_RECHECK).await;
+pub async fn unless_gone<T>(
+    cluster: &impl LeaderView,
+    leader: NodeId,
+    leader_url: &str,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    let gone = async {
+        cluster.another_leads(leader).await;
+        while reaches(leader_url).await {
+            tokio::time::sleep(LEADER_RECHECK).await;
+        }
+    };
+    tokio::select! {
+        answer = answer => Some(answer),
+        () = gone => None,
     }
 }
 

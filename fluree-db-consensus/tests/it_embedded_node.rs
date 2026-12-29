@@ -1400,6 +1400,139 @@ async fn adopted(next_is_prover: bool) {
     }
 }
 
+/// Relays connections to `port` until `cut` is notified. New ones are then
+/// refused, and those it holds stay open and silent, as when a host loses
+/// its network.
+async fn relay(port: u16, cut: Arc<tokio::sync::Notify>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relayed = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = tokio::task::JoinSet::new();
+        loop {
+            let mut near = tokio::select! {
+                () = cut.notified() => break,
+                accepted = listener.accept() => accepted.unwrap().0,
+            };
+            let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let cut = Arc::clone(&cut);
+            held.spawn(async move {
+                tokio::select! {
+                    () = cut.notified() => {}
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+        drop(listener);
+        std::future::pending::<()>().await;
+    });
+    relayed
+}
+
+/// The owner of a branch holds its ledger while the leader publishes a
+/// commit it staged. When that leader's host vanishes, the commit lands
+/// through the next one, without first waiting out the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_commit_does_not_wait_out_a_vanished_leader() {
+    use fluree_db_consensus::raft::ownership::owner;
+    use fluree_db_consensus::raft::state_machine::RefKey;
+    use fluree_db_consensus::raft::ClusterNode;
+
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let ids = [91u64, 92, 93];
+    let publishing = Arc::new(tokio::sync::Notify::new());
+    let mut nodes = Vec::new();
+    for id in ids {
+        let publishing = Arc::clone(&publishing);
+        let hold = move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let publishing = Arc::clone(&publishing);
+                    async move {
+                        // The leader takes the commit, and is never heard of again.
+                        if id == 91 && request.uri().path().ends_with("/apply_staged_commit") {
+                            publishing.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+        };
+        nodes.push(start_node_with(id, data_dir.path(), |b| b, |config| config, hold).await);
+    }
+    let cut = Arc::new(tokio::sync::Notify::new());
+    let port = nodes[0].4.raft_addr.split(':').nth(2).unwrap();
+    let port = port.split('/').next().unwrap().parse().unwrap();
+    let relayed = relay(port, Arc::clone(&cut)).await;
+    nodes[0].4 = ClusterNode::new(
+        format!("http://127.0.0.1:{relayed}/raft/nameservice"),
+        format!("http://127.0.0.1:{relayed}"),
+    );
+    let leader = &nodes[0].0;
+    let seed_voter = BTreeMap::from([(91, nodes[0].4.clone())]);
+    leader
+        .raft
+        .initialize(seed_voter)
+        .await
+        .expect("initialize");
+    eventually("self-election", async || {
+        leader.raft.current_leader().await == Some(91)
+    })
+    .await;
+    for i in [1, 2] {
+        let address = nodes[i].4.clone();
+        let added = leader.raft.add_learner(ids[i], address, true).await;
+        added.expect("learner added");
+    }
+    let voters = std::collections::BTreeSet::from([92, 93]);
+    let voters = openraft::ChangeMembers::AddVoterIds(voters);
+    let changed = leader.raft.change_membership(voters, false).await;
+    changed.expect("voters");
+
+    let name = (0..)
+        .map(|n| format!("vanished-{n}/db"))
+        .find(|name| owner(&RefKey::new(name, "main"), &ids) == Some(92))
+        .expect("a name");
+    let id = format!("{name}:main");
+    nodes[0].1.create_ledger(&name).await.expect("create");
+    let committer = Arc::clone(&nodes[0].2.committer);
+    let request = bulk_request(&id, 1);
+    tokio::spawn(async move { committer.transact(request).await });
+    let published = tokio::time::timeout(Duration::from_secs(30), publishing.notified()).await;
+    published.expect("the owner publishes through the leader");
+
+    leader.raft.runtime_config().elect(false);
+    leader.raft.runtime_config().heartbeat(false);
+    cut.notify_waiters();
+    let owning = &nodes[1].0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !matches!(owning.raft.current_leader().await, Some(92 | 93)) {
+        assert!(std::time::Instant::now() < deadline, "a new leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The request's own limit is 10 s, and an election takes about 4.
+    let led = std::time::Instant::now();
+    loop {
+        let record = owning.nameservice().lookup(&id).await.expect("lookup");
+        if record.is_some_and(|record| record.commit_t == 1) {
+            break;
+        }
+        let waited = led.elapsed();
+        assert!(
+            waited < Duration::from_secs(4),
+            "still waiting on the old leader"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (_, _, node, _, _) in nodes.drain(1..) {
+        node.shutdown().await;
+    }
+}
+
 /// A leader that loses its leadership while its purge pass has planned
 /// stops the pass there, deleting nothing, and the next leader purges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

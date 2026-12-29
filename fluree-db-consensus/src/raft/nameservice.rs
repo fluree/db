@@ -2388,44 +2388,53 @@ impl RaftNameService {
         body: Vec<u8>,
         forwarding: &ForwardingConfig,
     ) -> Result<std::result::Result<ApplyStagedCommitResponse, ApplyStagedCommitError>> {
-        let leader_url = self.lookup_leader_raft_url().await.ok_or_else(|| {
+        let (leader, leader_url) = self.lookup_leader().await.ok_or_else(|| {
             NameServiceError::storage(format!(
                 "no leader currently elected; cross-node {path} deferred"
             ))
         })?;
-        let target = format!("{}{}", leader_url.trim_end_matches('/'), path);
+        let answer = async {
+            let resp = forwarding
+                .http_client
+                .post(format!("{}{path}", leader_url.trim_end_matches('/')))
+                .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
+                .body(body)
+                .timeout(forwarding.request_timeout)
+                .send()
+                .await
+                .map_err(|e| {
+                    // The request may have reached the leader before the
+                    // failure (timeout covers send + response read), so
+                    // the propose may have committed.
+                    NameServiceError::propose_unresolved(format!("{path} POST to leader: {e}"))
+                })?;
 
-        let resp = forwarding
-            .http_client
-            .post(&target)
-            .header(reqwest::header::CONTENT_TYPE, POSTCARD_MIME)
-            .body(body)
-            .timeout(forwarding.request_timeout)
-            .send()
-            .await
-            .map_err(|e| {
-                // The request may have reached the leader before the
-                // failure (timeout covers send + response read), so
-                // the propose may have committed.
-                NameServiceError::propose_unresolved(format!("{path} POST to leader: {e}"))
-            })?;
+            if !resp.status().is_success() {
+                // A non-2xx can arise before the propose (request decode
+                // rejected, or a leader without the route) or after it
+                // (post-propose handler failure); the status alone can't
+                // distinguish them.
+                return Err(NameServiceError::propose_unresolved(format!(
+                    "{path} returned HTTP {}",
+                    resp.status()
+                )));
+            }
 
-        if !resp.status().is_success() {
-            // A non-2xx can arise before the propose (request decode
-            // rejected, or a leader without the route) or after it
-            // (post-propose handler failure); the status alone can't
-            // distinguish them.
-            return Err(NameServiceError::propose_unresolved(format!(
-                "{path} returned HTTP {}",
-                resp.status()
-            )));
-        }
-
-        let body_bytes = resp.bytes().await.map_err(|e| {
-            // 2xx headers arrived, so the leader computed an outcome;
-            // it was lost with the body.
-            NameServiceError::propose_unresolved(format!("read {path} body: {e}"))
-        })?;
+            resp.bytes().await.map_err(|e| {
+                // 2xx headers arrived, so the leader computed an outcome;
+                // it was lost with the body.
+                NameServiceError::propose_unresolved(format!("read {path} body: {e}"))
+            })
+        };
+        // The ledger is held until this returns, and its readers wait.
+        let body_bytes =
+            crate::raft::forward::unless_gone(self.raft.as_ref(), leader, &leader_url, answer)
+                .await
+                .ok_or_else(|| {
+                    NameServiceError::propose_unresolved(format!(
+                        "{path} POST to leader: it is gone and another has been elected"
+                    ))
+                })??;
         postcard::from_bytes(&body_bytes).map_err(|e| {
             // Outcome delivered but unreadable — includes a newer
             // leader sending a response variant this node doesn't
@@ -2494,6 +2503,11 @@ impl RaftNameService {
     /// permitted when this node's own `raft_addr` is also on
     /// loopback (single-host test/dev cluster).
     async fn lookup_leader_raft_url(&self) -> Option<String> {
+        self.lookup_leader().await.map(|(_, url)| url)
+    }
+
+    /// [`Self::lookup_leader_raft_url`], with the leader's id.
+    async fn lookup_leader(&self) -> Option<(NodeId, String)> {
         let leader_id = self.raft.current_leader().await?;
         let forwarding = self.forwarding.as_ref()?;
         let nodes: Vec<(NodeId, ClusterNode)> = self
@@ -2513,7 +2527,7 @@ impl RaftNameService {
             .find(|(id, _)| *id == leader_id)
             .map(|(_, node)| node.raft_addr)?;
         crate::raft::forward::is_valid_leader_url(&leader_addr, allow_loopback)
-            .then_some(leader_addr)
+            .then_some((leader_id, leader_addr))
     }
 
     /// Forward [`SmCommand::PoisonQueueEntry`] to the current leader's
