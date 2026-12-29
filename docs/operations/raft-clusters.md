@@ -91,7 +91,7 @@ A transaction that changes nothing completes its entry without a commit. On a br
 
 A transaction, revert or merge that finds novelty full (see `--reindex-max-bytes` in [Configuration](configuration.md)) waits at the front of its branch's queue until the indexer of the member that owns the branch drains novelty, then commits. The client's request stays parked meanwhile, for up to 10 minutes before it is answered `504` with its outcome unknown (the entry still commits once novelty drains), and new submissions are refused with `503` once the branch's queue is full. A transaction whose own novelty reaches the threshold cannot fit however far novelty drains, and is refused with `413` + `err:db/NoveltyDeltaTooLarge`, as outside a cluster.
 
-A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
+A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` or `503` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
 A transaction forwarded to a node that has just stopped leading, or whose wait is cut off when a new leader's snapshot replaces this node's state, is answered `503` + `err:db/LeaderChanged` with `Retry-After`. Retry it with the same `Idempotency-Key`: a write cut off by a snapshot may have committed. While the leader is unreachable, the owning worker stages its entry again on each retry, and keeps every commit file it wrote in case one of them committed. It removes them once one of its attempts commits.
 
 Two things are load-bearing here. **Only the leader can propose log entries**, but the heavy work of staging (parsing, policy evaluation, writing the blob) must happen *before* the head moves — so proposal and staging are decoupled, which keeps the openraft commit path free of blocking work, makes idempotent retries cheap (the second `EnqueueCommand` with the same idempotency key hits the cache and skips staging), and lets a leader change abandon in-flight stages without losing the queue. And **the blob never passes through consensus**: the log carries a CID, and the node that staged the commit is the one that wrote the bytes. Distributing staging across nodes is what lets that scale — were staging leader-only, the leader would be the write bottleneck for the whole cluster and the narrow log would buy nothing.
@@ -186,7 +186,8 @@ Raft mode is orthogonal to the content-addressed storage choice. In production w
     },
     "@graph": [
       { "@id": "s3", "@type": "Storage", "s3Bucket": "fluree-prod", "s3Prefix": "cluster" },
-      { "@id": "nameservice", "@type": "Publisher", "storage": { "@id": "s3" } },
+      { "@id": "nsStore", "@type": "Storage", "s3Bucket": "fluree-prod", "s3Prefix": "nameservice" },
+      { "@id": "nameservice", "@type": "Publisher", "storage": { "@id": "nsStore" } },
       {
         "@id": "connection",
         "@type": "Connection",
@@ -198,7 +199,7 @@ Raft mode is orthogonal to the content-addressed storage choice. In production w
   }
   ```
 
-  Keep the `primaryPublisher`. The Raft state machine is the authoritative nameservice and never uses the one named here, but the connection opens it all the same, and without a `primaryPublisher` it opens a DynamoDB table named `fluree-nameservice`: a node that has no access to one does not start. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
+  Keep the `primaryPublisher`. The Raft state machine is the authoritative nameservice and never uses the one named here, but the connection opens it all the same, and without a `primaryPublisher` it opens a DynamoDB table named `fluree-nameservice`: a node that has no access to one does not start. Give it a prefix outside the cluster's: opening it writes two small files, and [a restore](#restoring-into-a-new-cluster) refuses a store that is not empty. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
 - **On-prem** — point all nodes at the same NFS / object-store mount via `--storage-path /shared/fluree`.
 
 The `RaftNameService` on each node sees committed log state; the CAS backend just has to be reachable from every node.
@@ -549,17 +550,22 @@ If no leader is currently elected (mid-election), follower nodes return `503 Ser
 
 ## How long a failure lasts
 
-A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings:
+A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings, measured with three nodes in three zones of an AWS region:
 
 | What happens | Writes that wait | For about |
 | --- | --- | --- |
-| A follower dies, or its network does | those to branches it owned | 2–4 s |
-| The leader dies, or its network does | all | 4–8 s, most of it the election |
-| A follower is stopped cleanly | those to branches it owned | under 2 s |
-| The leader is stopped cleanly | all | 4–8 s |
+| A follower dies, or its network does | those to branches it owned | 2–3 s |
+| The leader dies, or its network does | all | 4–5 s, most of it the election |
+| A follower is stopped cleanly | those to branches it owned | under 0.5 s |
+| The leader is stopped cleanly | all | 4 s |
+| A node whose network failed comes back | all, about half of the time | 4 s: it calls an election |
 | A node still accepts connections but has stopped acknowledging log entries | those to branches it owned | 15 s |
 
-Reads go on at every surviving node. A write that waits for a branch's new owner is only slower. A write that was parked on a leader that died, or that arrives during the election, is answered `502` or `503`: retry it with the same `Idempotency-Key` until it succeeds. Nothing acknowledged is lost, and nothing runs twice.
+An election is sometimes held more than once, when the survivors' logs differ or their votes split. One in 44 was, and took 12 s. Taking over a branch also takes longer the further its index is behind: on S3 the new owner reads each unindexed commit first, at about 25 ms each.
+
+Reads go on at every surviving node, except that those of a ledger with a commit on its way to a leader that vanished may wait for the election. A write that waits for a branch's new owner is only slower. A write that was parked on a leader that died, or that arrives during the election, is answered `502` or `503`: retry it with the same `Idempotency-Key` until it succeeds. Nothing acknowledged is lost, and nothing runs twice.
+
+**A node that loses power answers nothing.** Requests sent to it wait for as long as the client allows, whatever the cluster does meanwhile. Give requests a timeout, send the retry to another node, and have the load balancer check `/health` every few seconds so that it stops choosing the dead one.
 
 **A long transaction is not a failure.** Raft runs on threads of its own, so a node goes on answering the others however long its transactions take and however many of them there are. The others take a node over only when it cannot be reached, or when it stops acknowledging entries.
 
@@ -677,11 +683,11 @@ Raft requires an odd voter count for liveness. Recommended:
 | Voters | Tolerates failed voters | Notes                                    |
 | ------ | ----------------------- | ---------------------------------------- |
 | 1      | 0                       | No fault tolerance. Prefer non-Raft mode. |
-| 3      | 1                       | Smallest production-grade cluster.       |
-| 5      | 2                       | Recommended for multi-AZ deployments.    |
+| 3      | 1                       | Smallest production-grade cluster. One in each of three zones survives the loss of a zone. |
+| 5      | 2                       | Keeps a spare while one is out for an upgrade or a repair. Spread 2 + 2 + 1 over three zones. |
 | 7      | 3                       | Diminishing returns; commit latency rises with replication fan-out. |
 
-Even-numbered voter counts are inadvisable: the failure budget is the same as the next-smaller odd cluster, but commit latency is worse and an exact split is possible.
+Two zones are not enough, however many voters there are: losing the zone with the majority stops the cluster. Even-numbered voter counts are inadvisable: the failure budget is the same as the next-smaller odd cluster, but commit latency is worse and an exact split is possible.
 
 Learners do not count toward quorum and can be added freely.
 
@@ -749,7 +755,7 @@ Only the timings that follow from [`--raft-rpc-timeout-ms`](#distance-between-no
 | Queue entries (`EnqueueCommand`) | Yes       | Replicated. The new leader's `CommitWorker` picks up where the old one left off.            |
 | Idempotency cache                | Yes       | Replicated.                                                                                 |
 | In-flight staged receipts        | **No**    | `StagedReceiptMap` is per-process. Receipts from in-flight stages on the old leader are lost on transition; the apply path falls back to `AppliedReceipt::Minimal` (head identity only). |
-| Per-attempt waiters              | **No**    | `WaiterMap` is per-process. Clients waiting on a forwarded request see the forwarding hop time out (`504`) and must retry. Idempotent submissions retry safely; anonymous ones do not. |
+| Per-attempt waiters              | **No**    | `WaiterMap` is per-process. Clients waiting on a forwarded request get `502` or `503` once the old leader is gone, and must retry. Idempotent submissions retry safely; anonymous ones do not. |
 
 ## Security notes
 
