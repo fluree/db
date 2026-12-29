@@ -15,8 +15,8 @@ How Fluree's deployment layers fit together:
 
 ### [Planning Backup and Recovery](backup-and-recovery.md)
 
-How to size a deployment for the losses it must survive, with measured times:
-- What a cluster protects from, and what needs a backup
+How to plan a deployment that can survive failures, with measured times:
+- Which failures a cluster handles, and which need a backup
 - How often to back up, and how long backups and restores take
 - A cluster across three zones, and what clients notice when a node is lost
 - What to provision

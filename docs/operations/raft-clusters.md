@@ -199,7 +199,7 @@ Raft mode is orthogonal to the content-addressed storage choice. In production w
   }
   ```
 
-  Keep the `primaryPublisher`. The Raft state machine is the authoritative nameservice and never uses the one named here, but the connection opens it all the same, and without a `primaryPublisher` it opens a DynamoDB table named `fluree-nameservice`: a node that has no access to one does not start. Give it a prefix outside the cluster's: opening it writes two small files, and [a restore](#restoring-into-a-new-cluster) refuses a store that is not empty. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
+  Keep the `primaryPublisher` entry, even though a Raft cluster does not use the nameservice it names. The connection opens that nameservice at startup anyway. Without the entry, it tries to open a DynamoDB table named `fluree-nameservice`, and the node does not start if it has no access to one. Give the nameservice a prefix outside the cluster's own prefix, as above. Opening it writes two small files, and [a restore](#restoring-into-a-new-cluster) works only if the cluster's store is empty. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
 - **On-prem** — point all nodes at the same NFS / object-store mount via `--storage-path /shared/fluree`.
 
 The `RaftNameService` on each node sees committed log state; the CAS backend just has to be reachable from every node.
@@ -280,7 +280,7 @@ Same recipe as steps 3–4 of the bootstrap: start the new node, `fluree cluster
 
 ### Restarting a node
 
-Restart in place. A node stopped with `SIGTERM` or `SIGINT` first hands the branches it owns to the others, so their writes barely pause, and takes its share back about five seconds after it returns. Stopping the leader still costs an election: see [How long a failure lasts](#how-long-a-failure-lasts).
+Restart the node on the same machine. When a node is stopped with `SIGTERM` or `SIGINT`, it first hands its branches over to the other nodes, so writes to those branches pause for less than half a second. About five seconds after the node is back, it takes over its share of the branches again. If the node is the leader, stopping it still causes an election, which pauses all writes for about 4 seconds. See [How long a failure lasts](#how-long-a-failure-lasts).
 
 openraft re-reads its log and snapshots from `--raft-storage-path` and rejoins automatically once it can reach the leader. The node's HTTP listener is up immediately, but its `RaftNameService` returns stale data until the log catches up — clients targeting that node will see slightly older reads during the gap.
 
@@ -550,7 +550,7 @@ If no leader is currently elected (mid-election), follower nodes return `503 Ser
 
 ## How long a failure lasts
 
-A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings, measured with three nodes in three zones of an AWS region:
+A cluster of `2f+1` voters can lose `f` of them and still commit. Clients notice a pause while the remaining nodes take over. These times were measured at the default settings, with three nodes in three zones of an AWS region:
 
 | What happens | Which writes pause | How long they pause |
 | --- | --- | --- |
@@ -561,23 +561,35 @@ A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients 
 | A node that had lost its network reconnects | In about half of the cases, all writes, because the node forces an election. Otherwise none | About 4 s |
 | A node still accepts connections but has stopped acknowledging log entries | Writes to the branches it was committing | About 15 s |
 
-An election is sometimes held more than once, when the survivors' logs differ or their votes split. One in 44 was, and took 12 s. Taking over a branch also takes longer the further its index is behind: on S3 the new owner reads each unindexed commit first, at about 25 ms each.
+Two things can make the pause longer:
 
-Reads go on at every surviving node, except that those of a ledger with a commit on its way to a leader that vanished may wait for the election. A write that waits for a branch's new owner is only slower. A write that was parked on a leader that died, or that arrives during the election, is answered `502` or `503`: retry it with the same `Idempotency-Key` until it succeeds. Nothing acknowledged is lost, and nothing runs twice.
+- **A repeated election.** The remaining nodes sometimes need more than one election to choose a leader, because their logs differ or their votes are split. This happened in one of 44 elections, which took 12 s.
+- **An index that is far behind.** Before a node can commit to a branch it has taken over, it reads each commit that is not indexed yet. With the store in S3, that takes about 25 ms for each commit.
 
-**A node that loses power answers nothing.** Requests sent to it wait for as long as the client allows, whatever the cluster does meanwhile. Give requests a timeout, send the retry to another node, and have the load balancer check `/health` every few seconds so that it stops choosing the dead one.
+The remaining nodes keep serving reads. The one exception is a ledger that had a commit on its way to the failed leader: reads of that ledger may wait until the election is over.
 
-**A long transaction is not a failure.** Raft runs on threads of its own, so a node goes on answering the others however long its transactions take and however many of them there are. The others take a node over only when it cannot be reached, or when it stops acknowledging entries.
+What happens to a write depends on which node failed:
+
+- **A follower failed.** Writes to its branches wait until another node takes them over, and then succeed.
+- **The leader failed.** Writes that were waiting on it, and writes that arrive during the election, get `502` or `503`. Retry them with the same `Idempotency-Key` until they succeed.
+
+A client that sent its request to the failed node itself has to send it again to another node, also with the same key. No confirmed write is lost, and a write that is retried with its key is not applied twice.
+
+**A machine that has lost power does not respond at all.** A client that sent it a request keeps waiting until its own timeout, even after the other nodes have taken over. Set a request timeout, send the retry to a different node, and have the load balancer check `/health` every few seconds so that it stops sending requests to the failed node.
+
+**A long transaction is not treated as a failure.** Raft runs on its own threads, so a node keeps responding to the other nodes while it works on transactions, however long they take. The other nodes take over a node's branches only when they cannot reach it, or when it stops acknowledging log entries.
 
 ### Distance between nodes
 
-The leader sends each follower a heartbeat about three times a second, a small HTTP request over a connection it keeps open. The same request carries log entries, which a follower must receive, flush to disk and acknowledge within 250 ms. Every commit waits for a majority of the voters, so the round trip to the nearest majority is added to each one several times over.
+The leader sends each follower a heartbeat about three times a second. A heartbeat is a small HTTP request over a connection that stays open. New log entries are sent in the same way, and a follower must receive them, write them to disk and acknowledge them within 250 ms. Every commit waits several times for a majority of the voters to respond, so a longer round trip between the nodes makes every commit slower.
 
-- **Zones of one region** are 1–2 ms apart. The defaults suit them.
-- **Regions** up to about 100 ms apart work at the defaults, with slower commits. Prefer one region.
-- **Beyond that**, raise `--raft-rpc-timeout-ms` (`rpc_timeout_ms` under `[server.raft]`) to at least five times the round trip, on every node alike. All the timings between nodes follow from it: the heartbeat interval and the time to acknowledge entries are half of it, and an election starts after six to eight times it without a leader, 6–8 s at `1000`.
+- **Zones in one region** are 1–2 ms apart. Use the default settings.
+- **Regions up to about 100 ms apart** also work with the default settings, but commits are slower. We recommend keeping a cluster in one region.
+- **Regions further apart** need a higher `--raft-rpc-timeout-ms` (`rpc_timeout_ms` under `[server.raft]`). Set it to at least five times the round-trip time, with the same value on every node.
 
-Set too low for the distance, entries are never acknowledged in time and the cluster commits nothing, while `fluree cluster status` still shows a leader. The log repeats `error replication to target=… error=timeout after …ms`.
+The other timings between nodes are calculated from `--raft-rpc-timeout-ms`. The heartbeat interval and the time allowed to acknowledge log entries are each half of it. An election starts when there has been no leader for six to eight times its value, which is 6–8 s if you set it to `1000`.
+
+If the value is too low for the distance, followers cannot acknowledge log entries in time and the cluster cannot commit anything, although `fluree cluster status` still shows a leader. The server log then repeats `error replication to target=… error=timeout after …ms`.
 
 ## Failure modes
 
@@ -683,8 +695,8 @@ Raft requires an odd voter count for liveness. Recommended:
 | Voters | Tolerates failed voters | Notes                                    |
 | ------ | ----------------------- | ---------------------------------------- |
 | 1      | 0                       | No fault tolerance. Prefer non-Raft mode. |
-| 3      | 1                       | Smallest production-grade cluster. One in each of three zones survives the loss of a zone. |
-| 5      | 2                       | Keeps a spare while one is out for an upgrade or a repair. Spread 2 + 2 + 1 over three zones. |
+| 3      | 1                       | Smallest production-grade cluster. With one voter in each of three zones, it survives the loss of a zone. |
+| 5      | 2                       | Survives a failure even while one voter is down for an upgrade or a repair. Spread the voters 2 + 2 + 1 over three zones. |
 | 7      | 3                       | Diminishing returns; commit latency rises with replication fan-out. |
 
 Two zones are not enough, however many voters there are: losing the zone with the majority stops the cluster. Even-numbered voter counts are inadvisable: the failure budget is the same as the next-smaller odd cluster, but commit latency is worse and an exact split is possible.
@@ -745,7 +757,7 @@ nameservice's `NetworkConfig` embeds both.
 | Per-attempt waiter timeout    | 8 s            | `QueuedTransactor` default                           |
 | Idempotency cache TTL         | 1 h            | `EvictionScheduler` default                          |
 
-Only the timings that follow from [`--raft-rpc-timeout-ms`](#distance-between-nodes) can be set. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
+The only one of these you can change is [`--raft-rpc-timeout-ms`](#distance-between-nodes), together with the timeouts calculated from it. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
 
 ### What survives a leader change
 

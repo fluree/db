@@ -1,6 +1,6 @@
 # Planning backup and recovery
 
-Use this page to decide how to run Fluree in production: how many machines, in how many zones, how often to back up, and how long you would be down after losing something. The times were measured on AWS, on the machines and data [described below](#how-these-were-measured). For the procedures, see [Raft clusters](raft-clusters.md#backup-and-restore) and [`fluree backup`](../cli/backup.md).
+Use this page to decide how to run Fluree in production: how many nodes to run, how many availability zones to spread them over, how often to back up, and how long an outage could last. The times were measured on AWS, with the machines and data [described below](#how-these-were-measured). For step-by-step instructions, see [Raft clusters](raft-clusters.md#backup-and-restore) and [`fluree backup`](../cli/backup.md).
 
 ## What protects you from what
 
@@ -13,24 +13,26 @@ Use this page to decide how to run Fluree in production: how many machines, in h
 | Every node and its disk is lost, or the bucket is | Restore the last backup into a new cluster | Writes stop until the new cluster is up and [the restore is done](#how-long-a-backup-and-a-restore-take) | What was written after the last backup |
 | The whole region is lost | Restore the last backup into a new cluster in the region that holds the repository, which must be a different one | Writes stop until the new cluster is up and [the restore is done](#how-long-a-backup-and-a-restore-take) | What was written after the last backup |
 
-A cluster and a backup do not replace each other. A cluster keeps working when a machine fails, but it carries out a wrong delete on every node like any other write, and its nodes share one store. A backup is a second copy of that store, together with the record of which commit each ledger is at.
+You need both a cluster and backups. A cluster keeps working when a machine fails, but a wrong delete takes effect on every node, and all the nodes share one store. A backup is a separate copy of that store, together with a record of the latest commit of each ledger.
 
 ## How often to back up
 
-A run copies only what the repository does not have yet, and it does not pause the cluster. So the first backup is the long one, and you can afford to run the later ones often:
+The first backup copies the whole store. Each later backup copies only what has changed since the one before it, so it is quick enough to run often. The cluster keeps serving reads and writes while a backup runs.
 
-| Run | Time, at every size measured |
+| Changes since the last backup | Backup time |
 | --- | --- |
-| Nothing changed since the last one | 1 s |
-| 1,000 commits since the last one | 4 s |
+| None | 1 s |
+| 1,000 commits | 4 s |
 
-**What you can lose is what was written since the last finished run.** Every 15 minutes is a sound default, and every 5 minutes is cheap for most deployments. Only one run works on a repository at a time, so leave more time between runs than a run takes.
+These times were the same at every data size we measured.
+
+**If you have to restore, you lose whatever was written after the last completed backup.** Backing up every 15 minutes is a good default, and every 5 minutes is inexpensive for most deployments. Only one backup can run on a repository at a time, so leave more time between backups than one backup takes.
 
 ## How long a backup and a restore take
 
-Both stores are in S3, in one region:
+For these measurements, the cluster's store and the backup repository were both in S3, in the same region:
 
-| Data | Triples | Store | Files | First backup | Restore |
+| Data | Triples | Store size | Files | First backup | Restore |
 | --- | --: | --: | --: | --: | --: |
 | Orders and customers | 10 million | 0.2 GB | 200 | 5 s | 7 s |
 | Orders and customers | 100 million | 2.3 GB | 1,800 | 25 s | 28 s |
@@ -39,45 +41,52 @@ Both stores are in S3, in one region:
 | DBLP bibliography | 100 million | 4.3 GB | 68,000 | 3 min 32 s | 3 min 30 s |
 | DBLP bibliography | 574 million | 24.7 GB | 78,000 | 5 min 25 s | 6 min 9 s |
 
-**To estimate yours, allow one minute for every 5 GB or every 20,000 files in the store, whichever comes to more.** Plan with twice that. The store holds a few more than a backup copies. Count both with:
+**To estimate the time for your own data, allow one minute for every 5 GB or one minute for every 20,000 files, whichever gives the longer time. Then double it to be safe.** This command shows the size of your store and the number of files in it:
 
 ```bash
 aws s3 ls --recursive --summarize s3://fluree-prod/cluster/ | tail -2
 ```
 
-The files matter because each is a request of its own. DBLP has so many because its identifiers begin in tens of thousands of different ways, and Fluree keeps files for each beginning (a [namespace](../concepts/iri-and-context.md)). The orders data uses six. A store that takes many small transactions has many files too, as a backup copies one for each commit.
+It counts slightly more than a backup copies, because some files in the store do not need to be backed up.
 
-An [encrypted](../cli/backup.md#encryption) repository took 5–15% longer. Its files pass through the machine that runs the command instead of going from bucket to bucket, so give that machine a good network.
+The number of files matters because each file is copied by a request of its own. A store can have many files for two reasons:
 
-If a run or a restore stops partway, run the same command again. It carries on from what it had copied. A long restore can stop on a single slow upload: one of the four at 500 million triples did, on a commit file of 270 MB that was not through after 35 s. On a slow network, raise [`s3WriteTimeoutMs`](../reference/connection-config-jsonld.md) in the connection config.
+- **Many namespaces.** Fluree keeps separate files for each [namespace](../concepts/iri-and-context.md), which is the first part of an IRI. The DBLP data has tens of thousands of namespaces, and the orders data has six.
+- **Many small transactions.** Each commit is a separate file.
+
+Backups and restores took 5–15% longer when the repository was [encrypted](../cli/backup.md#encryption). Without encryption, S3 copies the index files directly from one bucket to the other. With encryption, they pass through the machine that runs the command, so give that machine a fast network connection.
+
+If a backup or a restore stops before it finishes, run the same command again. It continues from where it stopped. One cause is a single large file that takes too long to upload. This stopped one of our four restores of 500 million triples, when a 270 MB commit file took longer than the limit of 35 seconds. On a slow network, raise the limit with [`s3WriteTimeoutMs`](../reference/connection-config-jsonld.md) in the connection config.
 
 ### After a restore
 
-Ledgers and branches appear all at once when the restore finishes, and take writes and queries at once. The first query of a ledger loads its index and reads the commits the index does not cover yet. That took 0.1 s for the orders data, 4–5 s when there were 1,000 such commits, and up to 14 s for DBLP. BM25 and vector indexes are rebuilt from their ledgers, and add their own time. See [Restoring into a new cluster](raft-clusters.md#restoring-into-a-new-cluster) for the steps.
+All ledgers and branches become available together when the restore finishes, and you can query and update them immediately. The first query on each ledger is slower than usual, because it loads the index and reads any commits that are not indexed yet. That first query took 0.1 s for the orders data, 4–5 s when 1,000 commits were not indexed yet, and up to 14 s for DBLP.
 
-### A whole cluster lost and brought back
+Backups do not include BM25 and vector indexes. Rebuild them from their ledgers after the restore, and allow extra time for that. See [Restoring into a new cluster](raft-clusters.md#restoring-into-a-new-cluster) for the steps.
 
-Three nodes in three zones served 48 ledgers with 84,000 commits. Clients went on writing 24 commits a second while the backups ran. Then all three nodes were killed, and three new ones took their place over an empty store:
+### Example: losing a whole cluster
+
+We ran three nodes in three zones, with 48 ledgers and 84,000 commits, and backed the cluster up while clients wrote 24 commits a second. Then we killed all three nodes and started three new ones with an empty store:
 
 | Step | Time |
 | --- | --: |
-| First backup, with clients writing | 2 min 19 s |
-| The next one, a minute later | 14 s |
-| The last one before the loss | 5 s |
-| *All three nodes are lost* | |
+| First backup, while clients were writing | 2 min 19 s |
+| Second backup, one minute later | 14 s |
+| Last backup before the failure | 5 s |
+| *All three nodes are killed* | |
 | Start three new nodes and initialize the first | 1 s |
-| Restore | 2 min 23 s |
-| Add the other two nodes | under 1 s |
-| Open 24 of the ledgers for the first time | 6 s |
-| **From the first new node to serving everything** | **2 min 30 s** |
+| Restore the last backup | 2 min 23 s |
+| Add the other two nodes to the cluster | under 1 s |
+| Load 24 of the ledgers for the first time | 6 s |
+| **Total time to recover, from starting the new nodes** | **2 min 30 s** |
 
-The clients did not notice the backups: commits took as long during the first one as before it. After the restore, each of the 63,720 writes that clients had been told succeeded was there, once.
+The backups did not slow the clients down: commits took no longer during the first backup than before it. After the restore, all 63,720 writes that the cluster had confirmed to clients were there, and each had been applied exactly once.
 
-Time to notice, to decide and to start machines comes on top, and is usually most of it. **Practise a restore** into a separate cluster and a separate bucket before you need one, and again when your data has grown a few times over.
+In a real outage, you also need time to notice the problem, decide to restore, and start new machines. That usually takes longer than the restore itself. **Practise a restore before you need one**, with a separate cluster and a separate bucket, and practise again as your data grows.
 
 ## A cluster across three zones
 
-Run three nodes, one in each of three zones of a region, over one shared bucket. A majority must be up to commit, so:
+Run three nodes, each in a different availability zone of the same region, and have them all use the same S3 bucket. A commit needs a majority of the nodes, so the number of nodes and zones decides which failures the cluster can survive:
 
 | Nodes | Zones | What it can lose and still accept writes |
 | --- | --- | --- |
@@ -85,38 +94,43 @@ Run three nodes, one in each of three zones of a region, over one shared bucket.
 | 3 | 2 (2 + 1) | Any one node. Losing the zone with two nodes stops writes |
 | 5 | 3 (2 + 2 + 1) | Any two nodes, or any one zone |
 
-Two zones are not enough however many nodes you run: the zone with the majority takes the cluster down with it. Five nodes are for keeping a spare while one is out for an upgrade or a repair.
+Two zones are not enough, however many nodes you run, because writes stop if you lose the zone that has the majority of the nodes. With five nodes, the cluster can survive a failure even while one node is down for an upgrade or a repair.
 
-**Distance between zones costs little.** Zones of a region are about a millisecond apart. With one small transaction at a time per ledger and 24 ledgers, a commit on S3 took 107 ms at the median and 170 ms at the 99th percentile.
+**Spreading the nodes over three zones adds little delay.** Zones in the same region are about a millisecond apart. In a test with 24 ledgers and one small transaction at a time on each, a commit took 107 ms at the median and 170 ms at the 99th percentile, with the store in S3.
 
 ### What clients see when a node is lost
 
-Writes pause while the other nodes take over: 2–3 seconds for the branches a lost follower was committing, and 4–5 seconds for all of them when the leader is lost. Reads go on at the other nodes. A leader that was cut off and does not know it has been replaced cannot commit anything, because every commit needs a majority of the nodes to accept it. In 80 induced failures no acknowledged write was lost and none ran twice. [How long a failure lasts](raft-clusters.md#how-long-a-failure-lasts) has each case, the rare longer election included.
+Writes pause while the other nodes take over. If a follower fails, writes pause for 2–3 seconds, and only on the branches which that node was committing. If the leader fails, all writes pause for 4–5 seconds. The remaining nodes keep serving reads.
 
-"Zero downtime" therefore means that a write may be slow or need a retry for a few seconds, not that no client ever notices. Three things on the client's side decide whether anyone does:
+We caused 80 failures on purpose. No confirmed write was lost, and none was applied twice. A leader that is cut off from the other nodes, and does not know that it has been replaced, cannot commit anything, because every commit needs a majority of the nodes to accept it. [How long a failure lasts](raft-clusters.md#how-long-a-failure-lasts) covers each kind of failure, including the rare case in which choosing a new leader took longer.
 
-- **Retry `502`, `503` and `504`, with the same `Idempotency-Key`.** Then a write that did go through is not made twice.
-- **Set a timeout, and try another node when it passes.** A machine that loses power answers nothing, so a request sent to it waits for as long as the client allows. A client that allowed 3 s had its write in 3–10 s, depending on how often it went back to the dead node. One that allowed 15 s waited 15 s or more. Allow long transactions more.
-- **Put a load balancer in front, checking `/health` every few seconds.** It stops sending requests to a dead node. `/health` says that a node's process answers, not that the node is up to date: one cut off from the others still answers, and serves reads that fall behind.
+"Zero downtime" therefore means that some writes are slow or need a retry for a few seconds. It does not mean that clients never notice a failure. How much they notice depends on three things that you control:
 
-### When the indexes fall behind
+- **Retry requests that return `502`, `503` or `504`, with the same `Idempotency-Key`.** The key prevents a write that did succeed from being applied a second time.
+- **Set a request timeout, and send the retry to a different node.** A machine that has lost power does not respond at all, so without a timeout the client keeps waiting. Clients with a timeout of 3 s completed their writes in 3–10 s, depending on how often they tried the failed node again. Clients with a timeout of 15 s needed at least 15 s. Allow more time for long transactions.
+- **Put a load balancer in front of the nodes, and have it check `/health` every few seconds.** It then stops sending requests to a failed node. `/health` shows only that a node is running, not that its data is current. A node that is cut off from the others still responds, and its query results become out of date.
 
-Each node builds the indexes of the branches it commits. On S3 a node kept up with about 40 small commits a second. Above that rate the indexes fall behind, and two things slow down until they catch up: queries, which read the unindexed commits from memory, and taking over a dead node's branches, because the new owner first reads each unindexed commit from S3, at about 25 ms each. With 340 of them it took 8 s instead of 2.
+### When indexing falls behind
 
-Watch the gap between a ledger's `commit_t` and `index_t` ([`fluree info`](../cli/info.md) shows both). If it keeps growing, combine small transactions into larger ones, spread the load over more ledgers and nodes, or raise `--reindex-min-bytes` so that each build covers more commits.
+Each node builds the indexes for the branches it commits. With the store in S3, one node could index about 40 small commits a second. If commits arrive faster than that, indexing falls behind, and two things become slower until it catches up:
+
+- **Queries**, which have to read the commits that are not indexed yet from memory.
+- **Recovery from a failed node**, because the node that takes over a branch first reads each commit that is not indexed yet from S3, at about 25 ms each. With 340 such commits, this took 8 s instead of 2 s.
+
+To check for this, compare a ledger's `commit_t` and `index_t` in the output of [`fluree info`](../cli/info.md). If the difference keeps growing, combine small transactions into larger ones, spread the writes over more ledgers and nodes, or raise `--reindex-min-bytes` so that each index build covers more commits.
 
 ## What to provision
 
-- **Nodes:** each must hold the working set of the whole cluster in memory, not a third of it, since any node serves any read, and two must carry the load of three when one is out. See [Hardware sizing](hardware-benchmarks.md) for processors and disks.
-- **Local disk:** very little for Raft itself: 11 MB after 43,000 commits. It must be durable, and each node needs its own.
-- **The bucket:** one, in the cluster's region. S3 keeps its own copies in three zones, so the bucket needs no attention when a zone is lost.
-- **The machine that backs up:** 2 CPUs and 8 GB of memory. Held to 2 CPUs, the backup of 500 million triples took as long as with 16. A run used up to 4 GB. It can be a small instance started by a schedule, and need not be one of the nodes.
-- **The repository:** as large as the store, plus what later checkpoints add. Keep it in another account so that whoever can delete the cluster cannot delete its backups, and in another region if you must survive losing one.
+- **Nodes:** Any node can serve any query, so give each node enough memory for all the data that is in active use across the cluster, not a third of it. Give each node enough processing power that two of them can handle the full load while the third is down. See [Hardware sizing](hardware-benchmarks.md).
+- **Local disk:** Raft needs very little space. It used 11 MB after 43,000 commits. Each node needs its own disk, and the disk must keep its contents when the machine restarts.
+- **S3 bucket:** Use one bucket, in the same region as the cluster. S3 keeps copies of the data in at least three zones, so you do not need to do anything if a zone is lost.
+- **Machine that runs the backups:** 2 CPUs and 8 GB of memory are enough. Backing up 500 million triples took as long with 2 CPUs as with 16, and used up to 4 GB of memory. You can use a small instance that starts on a schedule. It does not have to be one of the cluster's nodes.
+- **Backup repository:** Allow as much space as the store uses, plus room for what later backups add. Keep the repository in a different AWS account, so that someone who can delete the cluster cannot also delete its backups. If you need to survive the loss of a region, keep it in a different region too.
 
 ## How these were measured
 
-December 2026, in AWS `us-east-1`, with the server and command of that month's main branch. The command ran on an `m7a.4xlarge` (16 vCPU, 64 GB). The cluster was three `m7a.2xlarge` (8 vCPU, 32 GB) in three zones, over one S3 bucket.
+We ran these tests in December 2026 in the AWS region `us-east-1`, with the server and the `fluree` command built from that month's main branch. The backup and restore commands ran on an `m7a.4xlarge` (16 vCPU, 64 GB). The cluster was three `m7a.2xlarge` machines (8 vCPU, 32 GB) in three zones, with one S3 bucket.
 
-- **Orders and customers** is generated: customers, products, orders and order lines, about 22 triples an order. Its times are medians of four runs, or three for the largest restore, whose fourth stopped as described above. Each was within 25% of its median.
-- **DBLP** is the public bibliography used in [Hardware sizing](hardware-benchmarks.md), and its first 10 and 100 million triples. Each was measured once.
-- **Node losses** were made under a steady 24 commits a second, over 24 ledgers. Each kind was repeated 7 to 15 times. A node was stopped (`systemctl stop`), killed (`SIGKILL`), crashed (an immediate reboot) or cut off (all its traffic dropped).
+- **Orders and customers** is generated data: customers, products, orders and order lines, with about 22 triples for each order. The times are medians of four runs, except the restore of 500 million triples. That is the median of three, because the fourth stopped as described above. Every run was within 25% of its median.
+- **DBLP** is the public bibliography that [Hardware sizing](hardware-benchmarks.md) also uses. The two smaller sizes are its first 10 million and 100 million triples. Each size was measured once.
+- **Node failures** were caused while clients wrote a steady 24 commits a second to 24 ledgers. We repeated each kind of failure 7 to 15 times. A node was stopped (`systemctl stop`), killed (`SIGKILL`), crashed (an immediate reboot), or cut off from the network (all its traffic dropped).
