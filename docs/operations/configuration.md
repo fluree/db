@@ -653,10 +653,10 @@ Run this server as a node of a [Raft cluster](raft-clusters.md), in a build with
 | Flag | Env Var | Default |
 | --- | --- | --- |
 | `--raft-enabled` | `FLUREE_RAFT_ENABLED` | `false` |
-| `--raft-node-id` | `FLUREE_RAFT_NODE_ID` | none; required. A number no other node has, which never changes |
-| `--raft-storage-path` | `FLUREE_RAFT_STORAGE_PATH` | none; required. A durable local directory for the node's log, apart from `--storage-path` |
-| `--raft-listen-addr` | `FLUREE_RAFT_LISTEN_ADDR` | none; required. A private address: the nodes reach each other on it, without authentication |
-| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS` | `500`; `100` to `5000`. How long a node has to answer another. The heartbeat and election timings follow from it, so set the same value on every node, and raise it only for [nodes far apart](raft-clusters.md#distance-between-nodes) |
+| `--raft-node-id` | `FLUREE_RAFT_NODE_ID` | none; required. A number that is unique to this node and never changes |
+| `--raft-storage-path` | `FLUREE_RAFT_STORAGE_PATH` | none; required. A durable local directory for this node's Raft log. Do not put it inside `--storage-path` |
+| `--raft-listen-addr` | `FLUREE_RAFT_LISTEN_ADDR` | none; required. The address the nodes use to reach each other. It has no authentication, so keep it on a private network |
+| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS` | `500`; `100` to `5000`. How long one node waits for another to respond. The heartbeat and election timings are calculated from it, so set the same value on every node. Raise it only if the [nodes are far apart](raft-clusters.md#distance-between-nodes) |
 
 ```toml
 [server.raft]
@@ -667,7 +667,7 @@ listen_addr = "0.0.0.0:9090"
 # rpc_timeout_ms = 500
 ```
 
-[Per-node configuration](raft-clusters.md#per-node-configuration) covers what else a node needs. Starting the nodes does not join them: [create the cluster](raft-clusters.md#bootstrapping-a-3-node-cluster) once they run.
+[Per-node configuration](raft-clusters.md#per-node-configuration) covers the other settings a node needs. Nodes do not form a cluster by themselves: once they are running, [create the cluster](raft-clusters.md#bootstrapping-a-3-node-cluster).
 
 ## Authentication Configuration
 

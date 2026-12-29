@@ -101,8 +101,9 @@ consensus log narrow while preserving ordered writes.
 
 Recommended voter counts are:
 
-- three voters to tolerate one failed voter, or
-- five voters to tolerate two failed voters and span availability zones.
+- three voters, one in each of three availability zones, to tolerate the loss of
+  one voter or one zone, or
+- five voters over three zones to tolerate the loss of two voters or one zone.
 
 Quorum loss stops writes rather than electing a leader from a minority, avoiding
 split brain. Surviving nodes can continue serving their last-applied read state,
@@ -136,8 +137,9 @@ A practical multi-cloud topology is:
    block reads, or replicated local storage.
 4. Replicate immutable commits to a secondary cloud or region. Copy indexes for
    faster recovery, or rebuild them from commits after failover.
-5. Back up the authoritative nameservice or Raft state separately and use a
-   tested, controlled promotion procedure.
+5. Back the cluster up into another region or account with
+   [`fluree backup`](../cli/backup.md), which copies the Raft state together with
+   the objects it names, and practise the restore.
 
 This model offers geographic read distribution, storage portability, and
 cross-cloud recoverability without requiring a wide-area consensus round trip
@@ -179,6 +181,7 @@ Plan and monitor these layers independently:
 - [Query peers and replication](query-peers.md)
 - [Serverless storage choices](serverless-storage.md)
 - [Raft clusters (replicated transaction servers)](raft-clusters.md)
+- [Planning backup and recovery](backup-and-recovery.md)
 - [Storage modes](storage.md)
 - [Pack format: archive and restore](pack-archive-restore.md)
 - [Sharing data with downstream consumers](../guides/sharing-data.md)

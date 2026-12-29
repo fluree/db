@@ -13,6 +13,14 @@ How Fluree's deployment layers fit together:
 - Raft write availability within a region
 - Multi-cloud read distribution and disaster recovery
 
+### [Planning Backup and Recovery](backup-and-recovery.md)
+
+How to plan a deployment that can survive failures, with measured times:
+- Which failures a cluster handles, and which need a backup
+- How often to back up, and how long backups and restores take
+- A cluster across three zones, and what clients notice when a node is lost
+- What to provision
+
 ### [Configuration](configuration.md)
 
 Server configuration options:
