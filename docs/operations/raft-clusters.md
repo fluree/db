@@ -27,7 +27,7 @@ For the deeper architecture (log entry types, snapshot model, queue/worker desig
 Use it when:
 
 - you need high availability for writes (single-node loss must not stop transactions),
-- you can put all nodes behind one shared, content-addressed storage backend (typically S3 with a shared DynamoDB nameservice in the cloud profile, or a shared file mount in a homogeneous cluster),
+- you can put all nodes behind one shared, content-addressed storage backend (typically S3, or a shared file mount in a homogeneous cluster),
 - you can give each node a stable identity (node id) and a stable VPC-internal address for inter-node RPC.
 
 Do **not** use Raft mode for:
@@ -176,7 +176,29 @@ CLI / env override file values; file values override defaults.
 
 Raft mode is orthogonal to the content-addressed storage choice. In production we recommend shared cloud storage so the **commit blobs any node writes are immediately visible to every other node's reads** through the same backend. Plan the store as multi-writer: commit staging is distributed across nodes by branch ownership, not confined to the leader. Concretely:
 
-- **AWS** — point all nodes at the same S3 bucket(s) via `--connection-config /etc/fluree/s3.jsonld`. Use a shared DynamoDB nameservice for non-Raft profiles; in Raft mode the **DynamoDB nameservice's writes are unused** (the Raft state machine is the authoritative nameservice), but the storage half stays shared.
+- **AWS** — point all nodes at the same S3 bucket(s) via `--connection-config /etc/fluree/s3.jsonld`:
+
+  ```json
+  {
+    "@context": {
+      "@base": "https://example.org/config/",
+      "@vocab": "https://ns.flur.ee/system#"
+    },
+    "@graph": [
+      { "@id": "s3", "@type": "Storage", "s3Bucket": "fluree-prod", "s3Prefix": "cluster" },
+      { "@id": "nameservice", "@type": "Publisher", "storage": { "@id": "s3" } },
+      {
+        "@id": "connection",
+        "@type": "Connection",
+        "commitStorage": { "@id": "s3" },
+        "indexStorage": { "@id": "s3" },
+        "primaryPublisher": { "@id": "nameservice" }
+      }
+    ]
+  }
+  ```
+
+  Keep the `primaryPublisher`. The Raft state machine is the authoritative nameservice and never uses the one named here, but the connection opens it all the same, and without a `primaryPublisher` it opens a DynamoDB table named `fluree-nameservice`: a node that has no access to one does not start. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
 - **On-prem** — point all nodes at the same NFS / object-store mount via `--storage-path /shared/fluree`.
 
 The `RaftNameService` on each node sees committed log state; the CAS backend just has to be reachable from every node.
