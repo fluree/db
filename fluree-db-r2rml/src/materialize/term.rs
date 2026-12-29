@@ -369,7 +369,7 @@ impl TemplateReverser {
 pub fn materialize_subject(
     subject_map: &SubjectMap,
     values: &HashMap<String, Option<String>>,
-    row_id: Option<&str>,
+    _row_id: Option<&str>,
 ) -> R2rmlResult<Option<RdfTerm>> {
     // Check for constant subject
     if let Some(ref constant) = subject_map.constant {
@@ -408,12 +408,6 @@ pub fn materialize_subject(
             }
             Err(_) => return Ok(None), // Null column in template produces no subject
         }
-    }
-
-    // No subject specification - generate blank node if possible
-    if subject_map.term_type == TermType::BlankNode {
-        let id = row_id.unwrap_or("row");
-        return Ok(Some(RdfTerm::blank_node(format!("_:gen_{id}"))));
     }
 
     Err(R2rmlError::MissingProperty(
@@ -901,11 +895,6 @@ pub fn materialize_subject_from_batch(
             }
             Err(_) => return Ok(None),
         }
-    }
-
-    // No subject specification - generate blank node if possible
-    if subject_map.term_type == TermType::BlankNode {
-        return Ok(Some(RdfTerm::blank_node(format!("_:gen_row_{row_idx}"))));
     }
 
     Err(R2rmlError::MissingProperty(
