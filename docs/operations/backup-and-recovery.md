@@ -108,7 +108,7 @@ Watch the gap between a ledger's `commit_t` and `index_t` ([`fluree info`](../cl
 ## What to provision
 
 - **Nodes:** each must hold the working set of the whole cluster in memory, not a third of it, since any node serves any read, and two must carry the load of three when one is out. See [Hardware sizing](hardware-benchmarks.md) for processors and disks.
-- **Local disk:** very little for Raft itself: 11 MB after 48,000 commits. It must be durable, and each node needs its own.
+- **Local disk:** very little for Raft itself: 11 MB after 43,000 commits. It must be durable, and each node needs its own.
 - **The bucket:** one, in the cluster's region. S3 keeps its own copies in three zones, so the bucket needs no attention when a zone is lost.
 - **The machine that backs up:** 2 CPUs and 8 GB of memory. Held to 2 CPUs, the backup of 500 million triples took as long as with 16. A run used up to 4 GB. It can be a small instance started by a schedule, and need not be one of the nodes.
 - **The repository:** as large as the store, plus what later checkpoints add. Keep it in another account so that whoever can delete the cluster cannot delete its backups, and in another region if you must survive losing one.
