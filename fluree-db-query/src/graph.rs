@@ -1009,7 +1009,7 @@ impl GraphOperator {
                 .iter()
                 .copied()
                 .zip(columns)
-                .filter(|(var, _)| !self.reconcile_vars.contains(var))
+                .filter(|(var, _)| *var != ParentRows::VAR && !self.reconcile_vars.contains(var))
                 .unzip();
             seed_batch = Batch::from_parts(Arc::from(schema), columns, len)?;
             if !parent_batch.schema().is_empty() {
