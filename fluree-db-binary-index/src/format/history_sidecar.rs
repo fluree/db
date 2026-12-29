@@ -195,12 +195,39 @@ pub fn decode_sidecar_entries(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>>
 /// Decode one segment's bytes (count prefix, then entries), taking the entry
 /// width from the segment's own length.
 pub fn decode_segment_bytes(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>> {
+    let (count, width) = segment_layout(bytes)?;
+    (0..count)
+        .map(|i| HistEntryV2::read_le_width(&bytes[4 + i * width..], width))
+        .collect()
+}
+
+/// The entries of one segment's bytes that `keep` accepts, in segment order.
+/// Each entry is tested as it is decoded, so a reader that wants a few
+/// entries of a long segment allocates and copies only those.
+pub fn decode_segment_bytes_matching(
+    bytes: &[u8],
+    keep: impl Fn(&HistEntryV2) -> bool,
+) -> std::io::Result<Vec<HistEntryV2>> {
+    let (count, width) = segment_layout(bytes)?;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let entry = HistEntryV2::read_le_width(&bytes[4 + i * width..], width)?;
+        if keep(&entry) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// A segment's entry count and entry width, the width following from the
+/// segment's length.
+fn segment_layout(bytes: &[u8]) -> std::io::Result<(usize, usize)> {
     let Some(count) = bytes.get(0..4) else {
-        return Ok(Vec::new());
+        return Ok((0, HIST_ENTRY_V2_SIZE));
     };
     let count = u32::from_le_bytes(count.try_into().unwrap()) as usize;
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok((0, HIST_ENTRY_V2_SIZE));
     }
     let body = bytes.len() - 4;
     let width = [
@@ -216,9 +243,7 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>> {
             format!("history segment of {body} bytes does not hold {count} entries"),
         )
     })?;
-    (0..count)
-        .map(|i| HistEntryV2::read_le_width(&bytes[4 + i * width..], width))
-        .collect()
+    Ok((count, width))
 }
 
 /// Per-leaflet history segment info (offset and length into the sidecar blob).
@@ -359,6 +384,14 @@ pub fn decode_history_segment(
     data: &[u8],
     seg: &HistorySegmentRef,
 ) -> std::io::Result<Vec<HistEntryV2>> {
+    decode_segment_bytes(history_segment_bytes(data, seg)?)
+}
+
+/// The bytes of the history segment `seg` within a whole sidecar blob.
+pub fn history_segment_bytes<'a>(
+    data: &'a [u8],
+    seg: &HistorySegmentRef,
+) -> std::io::Result<&'a [u8]> {
     let offset = seg.offset as usize;
     if offset + 4 > data.len() {
         return Err(std::io::Error::new(
@@ -381,7 +414,7 @@ pub fn decode_history_segment(
             ),
         ));
     }
-    decode_segment_bytes(&data[offset..required])
+    Ok(&data[offset..required])
 }
 
 #[cfg(test)]
@@ -593,6 +626,76 @@ mod tests {
         assert_eq!(bytes, build(HistSidecarBuilder::new()).0);
         assert_eq!(bytes[4], SIDECAR_VERSION);
         assert_eq!(refs[0].len as usize, 4 + HIST_ENTRY_V2_SIZE);
+    }
+
+    #[test]
+    fn a_matching_decode_keeps_what_a_full_decode_keeps_after_filtering() {
+        use crate::format::run_record::RunSortOrder;
+        let entries: Vec<HistEntryV2> = (0..60u32)
+            .map(|i| HistEntryV2 {
+                s_id: SubjectId(u64::from(i % 5)),
+                p_id: i % 3,
+                o_type: OType::XSD_INTEGER.as_u16(),
+                o_key: u64::from(i % 7),
+                o_i: if i % 4 == 0 {
+                    u64::from(i)
+                } else {
+                    LIST_INDEX_NONE
+                },
+                t: 60 - i,
+                op: (i % 2) as u8,
+                g_id: i % 2,
+            })
+            .collect();
+        let keeps: [&dyn Fn(&HistEntryV2) -> bool; 4] = [
+            &|e| e.s_id == SubjectId(3),
+            &|e| e.s_id == SubjectId(3) && e.p_id == 1,
+            &|e| e.o_i != LIST_INDEX_NONE,
+            &|_| false,
+        ];
+        // The two widths a sidecar is written in, then a v4 index's narrow one.
+        let mut segments = Vec::new();
+        for order in [RunSortOrder::Spot, RunSortOrder::Gspo] {
+            let mut builder = HistSidecarBuilder::for_order(order);
+            builder.start_leaflet();
+            for e in &entries {
+                builder.push_entry(*e);
+            }
+            let (bytes, refs) = builder.build();
+            segments.push(history_segment_bytes(&bytes, &refs[0]).unwrap().to_vec());
+        }
+        let mut narrow = (entries.len() as u32).to_le_bytes().to_vec();
+        for e in &entries {
+            let mut buf = [0u8; HIST_ENTRY_V2_NARROW_SIZE];
+            buf[0..8].copy_from_slice(&e.s_id.as_u64().to_le_bytes());
+            buf[8..12].copy_from_slice(&e.p_id.to_le_bytes());
+            buf[12..14].copy_from_slice(&e.o_type.to_le_bytes());
+            buf[14..22].copy_from_slice(&e.o_key.to_le_bytes());
+            let o_i = u32::try_from(e.o_i).unwrap_or(u32::MAX);
+            buf[22..26].copy_from_slice(&o_i.to_le_bytes());
+            buf[26..30].copy_from_slice(&e.t.to_le_bytes());
+            buf[30] = e.op;
+            narrow.extend_from_slice(&buf);
+        }
+        segments.push(narrow);
+
+        for bytes in &segments {
+            let all = decode_segment_bytes(bytes).unwrap();
+            assert_eq!(all.len(), entries.len());
+            for keep in keeps {
+                let expected: Vec<_> = all.iter().copied().filter(|e| keep(e)).collect();
+                assert_eq!(
+                    decode_segment_bytes_matching(bytes, keep).unwrap(),
+                    expected
+                );
+            }
+        }
+        assert!(decode_segment_bytes_matching(&[], |_| true)
+            .unwrap()
+            .is_empty());
+        let mut short = 2u32.to_le_bytes().to_vec();
+        short.resize(4 + 2 * HIST_ENTRY_V2_SIZE + 1, 0);
+        assert!(decode_segment_bytes_matching(&short, |_| true).is_err());
     }
 
     #[test]

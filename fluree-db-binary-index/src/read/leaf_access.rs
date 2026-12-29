@@ -22,7 +22,10 @@ use std::sync::{Arc, OnceLock};
 use fluree_db_core::{ContentBytes, ContentId};
 
 use crate::format::column_block::{ColumnBlockRef, ColumnId, COLUMN_BLOCK_REF_SIZE};
-use crate::format::history_sidecar::{decode_history_segment, HistEntryV2, HistorySegmentRef};
+use crate::format::history_sidecar::{
+    decode_segment_bytes, decode_segment_bytes_matching, history_segment_bytes, HistEntryV2,
+    HistorySegmentRef,
+};
 use crate::format::leaf::{
     decode_leaf_dir_v3_with_base, decode_leaf_header_v3, leaf_header_size, leaflet_dir_fixed_size,
     leaflet_dir_trailer_size, DecodedLeafDirV3, LeafletDirEntryV3,
@@ -31,7 +34,7 @@ use crate::format::run_record::RunSortOrder;
 use crate::format::run_record::{widen_list_index, LIST_INDEX_NONE};
 
 use super::column_loader::load_leaflet_columns;
-use super::column_types::{ColumnBatch, ColumnProjection};
+use super::column_types::{BinaryFilter, ColumnBatch, ColumnProjection};
 
 // ============================================================================
 // LeafHandle trait
@@ -61,7 +64,19 @@ pub trait LeafHandle: Send + Sync {
     ///
     /// Uses the directory entry's `history_offset` and `history_len` to read
     /// only the relevant segment. Returns an empty vec if no history exists.
-    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>>;
+    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
+        self.load_sidecar_segment_filtered(leaflet_idx, &BinaryFilter::default())
+    }
+
+    /// The entries of a leaflet's history segment that `filter` accepts (all
+    /// of them for an empty filter), in segment order. A cursor bound to a
+    /// few keys keeps a few entries of a segment that can hold thousands;
+    /// testing each entry as it is decoded spares it copying the rest.
+    fn load_sidecar_segment_filtered(
+        &self,
+        leaflet_idx: usize,
+        filter: &BinaryFilter,
+    ) -> io::Result<Vec<HistEntryV2>>;
 
     /// Access raw sidecar bytes (full blob, for handles that pre-fetched it).
     /// Returns `None` if no sidecar is available.
@@ -69,6 +84,15 @@ pub trait LeafHandle: Send + Sync {
 
     /// The leaf identity hash (xxh3_128 of leaf CID bytes) for cache keying.
     fn leaf_id(&self) -> u128;
+}
+
+/// The entries of one segment's bytes that `filter` accepts.
+fn decode_kept(bytes: &[u8], filter: &BinaryFilter) -> io::Result<Vec<HistEntryV2>> {
+    if filter.is_empty() {
+        decode_segment_bytes(bytes)
+    } else {
+        decode_segment_bytes_matching(bytes, |e| filter.matches_event(e))
+    }
 }
 
 // ============================================================================
@@ -136,7 +160,11 @@ impl LeafHandle for FullBlobLeafHandle {
         load_leaflet_columns(&self.bytes, entry, self.dir.payload_base, projection, order)
     }
 
-    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
+    fn load_sidecar_segment_filtered(
+        &self,
+        leaflet_idx: usize,
+        filter: &BinaryFilter,
+    ) -> io::Result<Vec<HistEntryV2>> {
         let entry = &self.dir.entries[leaflet_idx];
         if entry.history_len == 0 {
             return Ok(Vec::new());
@@ -153,7 +181,7 @@ impl LeafHandle for FullBlobLeafHandle {
             min_t: entry.history_min_t,
             max_t: entry.history_max_t,
         };
-        decode_history_segment(sc_bytes, &seg)
+        decode_kept(history_segment_bytes(sc_bytes, &seg)?, filter)
     }
 
     fn sidecar_bytes(&self) -> Option<&[u8]> {
@@ -643,7 +671,11 @@ impl LeafHandle for RangeReadLeafHandle {
         })
     }
 
-    fn load_sidecar_segment(&self, leaflet_idx: usize) -> io::Result<Vec<HistEntryV2>> {
+    fn load_sidecar_segment_filtered(
+        &self,
+        leaflet_idx: usize,
+        filter: &BinaryFilter,
+    ) -> io::Result<Vec<HistEntryV2>> {
         let entry = &self.dir.entries[leaflet_idx];
         if entry.history_len == 0 {
             return Ok(Vec::new());
@@ -661,7 +693,7 @@ impl LeafHandle for RangeReadLeafHandle {
         let end = offset + entry.history_len as u64;
         let bytes = self.fetcher.fetch_range(sidecar_cid, offset..end)?;
 
-        crate::format::history_sidecar::decode_segment_bytes(&bytes)
+        decode_kept(&bytes, filter)
     }
 
     fn sidecar_bytes(&self) -> Option<&[u8]> {
@@ -1061,6 +1093,22 @@ mod tests {
             Some(sidecar_cid),
         );
         let range_entries = range_handle.load_sidecar_segment(0).unwrap();
+
+        // A filtered load keeps the same entries through either handle.
+        for (s_id, kept) in [(2, 1), (3, 0)] {
+            let filter = BinaryFilter {
+                s_id: Some(s_id),
+                ..BinaryFilter::default()
+            };
+            let full = full_handle
+                .load_sidecar_segment_filtered(0, &filter)
+                .unwrap();
+            let range = range_handle
+                .load_sidecar_segment_filtered(0, &filter)
+                .unwrap();
+            assert_eq!(full.len(), kept);
+            assert_eq!(full, range);
+        }
 
         // Both paths should produce identical entries.
         assert_eq!(full_entries.len(), range_entries.len());

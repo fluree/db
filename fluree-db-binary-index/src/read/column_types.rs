@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::format::column_block::ColumnId;
+use crate::format::history_sidecar::HistEntryV2;
 use crate::format::run_record::RunSortOrder;
 use crate::format::run_record_v2::{read_ordered_key_v2, RunRecordV2, ORDERED_KEY_V2_SIZE};
 
@@ -401,6 +402,13 @@ impl BinaryFilter {
             }
         }
         true
+    }
+
+    /// Whether a history event's fact passes this filter, as a row's does.
+    #[inline]
+    pub fn matches_event(&self, e: &HistEntryV2) -> bool {
+        self.matches(e.s_id.as_u64(), e.p_id, e.o_type, e.o_key, e.o_i)
+            && self.matches_graph(e.g_id)
     }
 
     /// Check whether a leaflet can be entirely skipped based on directory
