@@ -16,12 +16,12 @@ use fluree_db_transact::{CommitOpts, TxnOpts};
 use serde_json::json;
 use std::sync::Arc;
 
-fn sid_to_iri(sid: &Sid, codes: &std::collections::HashMap<u16, String>) -> String {
+fn sid_to_iri(sid: &Sid, codes: &fluree_db_core::NamespaceTable) -> String {
     if sid.namespace_code == fluree_vocab::namespaces::OVERFLOW {
         return sid.name_str().to_string();
     }
     let prefix = codes
-        .get(&sid.namespace_code)
+        .prefix(sid.namespace_code)
         .unwrap_or_else(|| panic!("missing namespace code {}", sid.namespace_code));
     format!("{prefix}{}", sid.name_str())
 }
@@ -109,8 +109,8 @@ async fn repro_upsert_repeated_ids_create_duplicate_subject_ids() {
                 ledger_indexed
                     .snapshot
                     .namespaces()
-                    .values()
-                    .any(|p| p == "https://ns.flur.ee/messaging/"),
+                    .code("https://ns.flur.ee/messaging/")
+                    .is_some(),
                 "expected messaging/ namespace prefix in indexed snapshot"
             );
             let r2 = fluree

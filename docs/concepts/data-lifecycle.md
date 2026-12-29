@@ -71,7 +71,7 @@ Erasure is strongest on a ledger that was set up for it. If a ledger may ever ho
 - **Encrypt at rest.** A purge unlinks files; the disk may keep the blocks. With [storage encryption](../security/encryption.md) those blocks are unreadable, and so are backups.
 - **Use file storage.** Erasure runs on a single node with file storage, or a Raft cluster whose members share it. Memory and S3 storage cannot hold an erasure.
 - **Keep commits that hold erasable data under 50,000 operations.** A larger commit cannot be proved. Load data that may need erasing with ordinary transactions, not as one very large commit.
-- **Plan for the copies you control.** Backups, clones and exports made before an erasure still hold the value. Decide how those are rotated or re-made.
+- **Plan for the copies you control.** Clones, exports and copies of the data directory made before an erasure still hold the value. Decide how those are rotated or re-made. A [`fluree backup`](../cli/backup.md#permanent-erasures-and-removals) repository follows erasures by itself.
 
 ## Related documentation
 

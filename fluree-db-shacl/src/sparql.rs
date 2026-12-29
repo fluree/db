@@ -529,21 +529,17 @@ fn materialize_binding(
 /// `focus`) becomes one violation. `fallback_path` is the owning property
 /// shape's predicate path, reported when the solution does not bind `?path`.
 ///
-/// `iri_encoder`, when provided, overrides the lowering term resolver —
-/// staging passes the staged namespace registry (snapshot + this
-/// transaction's allocations) so a constraint over a namespace the in-flight
-/// transaction introduced matches its staged data. Either way, an IRI whose
-/// namespace the ledger has never seen lowers to a never-matching Sid: a
-/// constraint over vocabulary with no data is silently inert, never an error.
-/// The two per-request inputs a constraint query needs beyond the shape
-/// itself: how IRIs lower, and what bounds the query.
+/// The query lowers and runs against the data snapshot, which on the write
+/// path is the snapshot as the write sees it
+/// ([`fluree_db_core::LedgerSnapshot::with_uncommitted_namespaces`]), so a
+/// constraint over a namespace the in-flight transaction introduced matches
+/// its staged data and reads its IRIs. An IRI whose namespace the ledger has
+/// never seen lowers to a never-matching Sid: a constraint over vocabulary
+/// with no data is silently inert, never an error.
+/// The per-request inputs a constraint query needs beyond the shape itself:
+/// what bounds the query, and where a failure is recorded.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SparqlConstraintCtx<'a> {
-    /// Lowering-time IRI resolver override. Staging passes the staged
-    /// namespace registry so a constraint over a namespace the in-flight
-    /// transaction introduced matches its staged data; `None` falls back to
-    /// the data snapshot's registry.
-    pub iri_encoder: Option<&'a (dyn fluree_db_query::parse::IriEncoder + Sync)>,
     /// Request deadline and per-query memory ceiling. `None` leaves the
     /// constraint body unbounded — see [`crate::ShaclEngine::with_cancellation`].
     pub cancellation: Option<&'a fluree_db_core::QueryCancellation>,
@@ -588,6 +584,7 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::GraphDropped { .. }
         | QueryError::GraphSourceUnmapped { .. }
         | QueryError::GraphSourceUnsupported { .. }
+        | QueryError::GraphSourceCall(_)
         | QueryError::R2rml(_)
         | QueryError::Core(_)
         | QueryError::Batch(_)
@@ -606,9 +603,9 @@ fn raised_whatever_the_severity(e: &QueryError) -> bool {
         | QueryError::Arithmetic(_)
         | QueryError::Comparison(_) => false,
         // The caller names the variables first (`QueryError::name_variables`),
-        // which turns an `UngroupedRead` into the `InvalidQuery` above; an
-        // unnamed one gets the same answer.
-        QueryError::UngroupedRead(_) => false,
+        // which turns these into the `InvalidQuery` above; an unnamed one gets
+        // the same answer.
+        QueryError::UngroupedRead(_) | QueryError::LookupInput(_) => false,
         // Constructed nowhere today. Both would describe the constraint's own
         // query (no index serves its pattern; a mode it asks for), not the
         // request.
@@ -692,15 +689,11 @@ async fn run_sparql_constraint(
         .parsed
         .as_ref()
         .map_err(|e| constraint_failure(e.clone()))?;
-    // Lower against the staged registry when one is provided, else the data
-    // snapshot — a fresh `VarRegistry` per call keeps compiled shapes
-    // snapshot-independent (the shapes cache can outlive namespace
-    // allocations on the data ledger).
+    // Lower against the data snapshot — a fresh `VarRegistry` per call keeps
+    // compiled shapes snapshot-independent (the shapes cache can outlive
+    // namespace allocations on the data ledger).
     let mut vars = VarRegistry::new();
-    let lowered = match exec.iri_encoder {
-        Some(encoder) => fluree_db_sparql::lower_sparql(ast, &encoder, &mut vars),
-        None => fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars),
-    };
+    let lowered = fluree_db_sparql::lower_sparql(ast, db.snapshot, &mut vars);
     let mut query =
         lowered.map_err(|e| constraint_failure(format!("failed to lower sh:select query: {e}")))?;
 
@@ -990,6 +983,7 @@ mod tests {
                     cause: "c".into(),
                 },
             ];
+            QueryError::GraphSourceCall(_) => true, [QueryError::GraphSourceCall(s())];
             QueryError::R2rml(_) => true, [
                 QueryError::R2rml(fluree_db_r2rml::R2rmlError::Parse(s())),
             ];
@@ -1016,6 +1010,13 @@ mod tests {
                 QueryError::UngroupedRead(fluree_db_query::ir::UngroupedRead {
                     var: fluree_db_query::VarId(0),
                     stage: fluree_db_query::ir::ReadStage::UnboundAggregateInput,
+                }),
+            ];
+            QueryError::LookupInput(_) => false, [
+                QueryError::LookupInput(fluree_db_query::lookup::LookupRefusal {
+                    var: fluree_db_query::VarId(0),
+                    graph_source_id: s().into(),
+                    missing: fluree_db_query::lookup::Missing::Unbound,
                 }),
             ];
             QueryError::VariableNotFound(_) => false, [QueryError::VariableNotFound(s())];

@@ -134,6 +134,48 @@ async fn poll_until(app: &Router, what: &str, pred: impl Fn(&Value) -> bool) -> 
     }
 }
 
+/// A templated target that is not valid `rr:template` syntax is refused at
+/// `track`, before the job is registered or persisted, rather than accepted
+/// and failed on every poll.
+#[tokio::test]
+async fn an_invalid_target_template_is_not_tracked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = state_in(&tmp).await;
+    let app = build_router(state.clone());
+
+    let body = serde_json::json!({ "source": SOURCE, "target": "silver_{tenant_id:main" });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/fluree/iceberg/track")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("Invalid target template"), "{text}");
+
+    let jobs = tracking(&app).await;
+    assert_eq!(
+        jobs.get("jobs").and_then(Value::as_array).map(Vec::len),
+        Some(0),
+        "{jobs}"
+    );
+    assert!(state
+        .fluree
+        .tracked_materialize_jobs()
+        .await
+        .expect("load")
+        .is_empty());
+}
+
 /// The headline property: a job tracked before a restart is running after it,
 /// with its own poll interval intact, and nobody re-issued `track`.
 #[tokio::test]

@@ -203,6 +203,7 @@ JSON-LD queries put policy in `opts`:
 
 ```json
 {
+  "@context": {"schema": "http://schema.org/", "ex": "http://example.org/"},
   "from": "mydb:main",
   "select": ["?name", "?salary"],
   "where": [
@@ -210,20 +211,84 @@ JSON-LD queries put policy in `opts`:
     ["optional", {"@id": "?p", "ex:salary": "?salary"}]
   ],
   "opts": {
-    "identity": "ex:aliceIdentity",
-    "policy-class": ["ex:CorpPolicy"],
+    "identity": "http://example.org/aliceIdentity",
+    "policy-class": ["http://example.org/CorpPolicy"],
     "default-allow": false
   }
 }
 ```
 
-Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
+`identity` and `policy-class` are full IRIs: the request's `@context` does not apply to `opts`. A class whose namespace the ledger has no record of, such as an unexpanded `ex:CorpPolicy`, is refused with a 400 rather than selecting no policies. Inline policies, additional `policy-values`, and multiple `policy-class` entries all live under `opts`. The full vocabulary is in the [policy model reference](policy-model.md#request-time-options).
 
 ## Multi-graph queries
 
-Policies apply per-flake, regardless of which named graph the flake came from. A query that pulls from multiple `from-named` graphs sees a uniformly filtered result — there's no per-graph policy override.
+Each graph is read under the policy that governs it. With one policy configuration for the whole ledger, that is the same policy for every graph, unless a JSON-LD source carries a `policy` of its own (see [Several ledgers](#several-ledgers)).
 
-If different graphs need different policy regimes, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, use separate ledgers.
+A ledger's config can give a graph `f:policyDefaults` of its own ([Different policy per graph](../ledger-config/README.md#different-policy-per-graph)). That graph is then read under them however a query reaches it:
+
+- a view of the graph (`mydb:main#<graph>`), or `from` / `from-named` naming it
+- a `GRAPH` pattern, including one with a graph variable
+- the [union default graph](../concepts/datasets-and-named-graphs.md#union-default-graph)
+
+A request's own policy options are merged with each graph's config in turn. A graph whose config does not let the request override keeps its configured policy, and a request option that graph refuses fails the query.
+
+A policy the Rust API sets on a view directly (`GraphDb::with_policy`) is not merged with any graph's config: it governs every graph of the ledger alike, including a graph whose config gives it `f:policyDefaults` of its own.
+
+A query that can read a graph governed this way runs under a view policy as a whole, so query-time rules are refused. The explain features check the whole ledger instead of the graphs one query reads: where a policy that filters governs any graph, `EXPLAIN ANALYZE` and [derived-fact explanations](../query/datalog-rules.md#explaining-a-derived-fact) are refused, and a plain `EXPLAIN` plans without statistics, even for a query that reads only unfiltered graphs.
+
+Within one graph, use targeted policies (`f:onClass` for type-scoped restrictions, `f:onSubject` for explicit subject lists). For wholly separate access regimes, separate ledgers stay the simplest model.
+
+### Several ledgers
+
+A request's `policy-class` applies to every ledger the query names, as a default graph or a named one. If any of them has no record of the class's namespace at the time read, the whole query is refused with a 400, even when it never reads that ledger. A ledger that knows the namespace but has no policy of that class selects none, and `default-allow` decides there.
+
+To query ledgers that don't share policy classes, a JSON-LD query can give each ledger its own `policy` in `from`, instead of one selection in `opts`:
+
+```json
+{
+  "@context": {"ex": "http://example.org/"},
+  "from": [
+    {
+      "@id": "hr:main",
+      "policy": {
+        "policy-class": ["http://example.com/policies/CorpPolicy"],
+        "default-allow": false
+      }
+    },
+    {
+      "@id": "directory:main",
+      "policy": {"default-allow": true}
+    }
+  ],
+  "select": ["?name"],
+  "where": {"@id": "?person", "ex:name": "?name"}
+}
+```
+
+This reads `hr:main` under its stored policies, and `directory:main`, which has none, unrestricted. A source's `policy` replaces the `opts` selection for that source; see [Per-Source Policy Override](../query/datasets.md#per-source-policy-override). SPARQL has no per-ledger form. On an authenticated server request, the credential's policy selection covers every ledger, and a source `policy` that differs from it is refused with a 403.
+
+### Commit metadata (`#txn-meta`)
+
+Commit subjects in a ledger's [`#txn-meta` graph](../query/datasets.md#ledger-named-graph-txn-meta) have no `rdf:type`, so `f:onClass` grants never reach them. Under a policy set narrowed to class grants with `default-allow: false`, a `#txn-meta` read returns nothing. To let a reader follow the commit chain, grant its properties:
+
+```json
+{
+  "@id": "ex:commitChainReader",
+  "@type": ["f:AccessPolicy", "ex:CorpPolicy"],
+  "f:action": {"@id": "f:view"},
+  "f:onProperty": [
+    {"@id": "f:t"},
+    {"@id": "f:time"},
+    {"@id": "f:address"},
+    {"@id": "f:previous"}
+  ],
+  "f:allow": true
+}
+```
+
+This shows each commit's `t`, time, address and parent commit, and nothing else. Who committed (`f:identity`, `f:author`), the commit message, and any metadata a transaction attached stay hidden unless a policy grants those properties too. The grant covers these properties in every graph, which matters only if your own data uses them.
+
+Don't open `#txn-meta` with an untargeted allow (`f:action f:view`, `f:allow true`, and no `f:onClass`, `f:onProperty` or `f:onSubject`). An untargeted policy applies to every flake in every graph it governs, so it opens those graphs, not only the commit metadata: every subject the class grants leave out becomes visible. Only required policies still hold.
 
 ## Graph sources (Iceberg / SQL)
 
@@ -242,6 +307,7 @@ Policy evaluation honors the query's `t`. When you query `--at` a past `t`:
 
 - The policy set itself is resolved at that `t` (so retired policies still apply when you time-travel back to when they were live).
 - Identity attributes used in `f:query` are evaluated at that `t`.
+- A `policy-class` with no policies at that `t` selects none there, and `default-allow` decides. One whose namespace the ledger first saw after that `t` is refused with a 400, since no policy can have it there.
 
 This makes audit-style queries — *"What could Alice see on 2024-06-15?"* — directly expressible:
 
@@ -354,13 +420,19 @@ The `fluree` CLI supports policy-enforced queries so you can verify that the pol
 
 ### Flags
 
-Available on `fluree query` (and on `fluree insert`, `upsert`, `update` for write-time enforcement):
+Available on `fluree query` and `fluree multi-query` (and on `fluree insert`, `upsert`, `update` and `sync` for write-time enforcement):
 
 | Flag | Purpose |
 |------|---------|
 | `--as <IRI>` | Execute as this identity. Resolves `f:policyClass` on the identity subject to collect applicable policies, and binds `?$identity`. |
 | `--policy-class <IRI>` | Apply stored policies of the given class IRI. Repeatable. Narrows to the intersection with the identity's policies, or applies directly without `--as`. |
-| `--default-allow` | Allow when no matching policy exists for the operation. Defaults to `false` (deny-by-default). |
+| `--policy <JSON>` / `--policy-file <PATH>` | Inline JSON-LD policy document(s) for this request only, to try rules before storing them. |
+| `--policy-values <JSON>` / `--policy-values-file <PATH>` | Bindings for parameterized policies, as a JSON object whose keys begin with `?$`. |
+| `--default-allow` / `--no-default-allow` | Allow, or deny, when no matching policy exists for the operation. With neither, the ledger's `f:defaultAllow` governs. |
+
+The flags apply to every query the command can run: one that reads a single ledger, one whose `FROM` / `FROM NAMED` or JSON-LD `from` names other ledgers (or uses `--connection`), a history range, and a query of a graph source. A query or transaction can also select policy itself, in its JSON-LD `opts` or SPARQL `# PRAGMA` lines; a flag that names the same option with a different value is refused with an error naming both (a `null` for that option, or a null `opts`, counts as a different value), and agreeing or separate options combine. A malformed `--policy` / `--policy-values`, or a file that cannot be read, fails the command before it runs.
+
+A compact IRI in `--as` or `--policy-class` expands with the prefixes `fluree prefix` stores (`fluree prefix add ex http://example.org/` for the examples here), before the flags are compared with the request's own `opts` or pragmas.
 
 ### Workflow
 
@@ -385,7 +457,7 @@ fluree query --as ex:engineerIdentity --policy-class ex:CorpPolicy \
 The flags work in both modes:
 
 - **Local** (default, or with `--direct`): the CLI loads the ledger directly and applies policy via the in-process query engine.
-- **Remote** (with `--remote <name>`, or auto-routed through a running local server): the CLI sends the flags to the server as HTTP headers (`fluree-identity`, `fluree-policy-class`, `fluree-default-allow`) and, for JSON-LD bodies, also injects them into `opts`. Multi-value `--policy-class` rides through the body opts only; SPARQL transport is single-valued via the header.
+- **Remote** (with `--remote <name>`, or auto-routed through a running local server): the CLI sends the flags to the server as HTTP headers (`fluree-identity`, one `fluree-policy-class` per class, `fluree-policy`, `fluree-policy-values`, `fluree-default-allow`) and, for JSON-LD bodies, also injects them into `opts`. This holds on the ledger's route (`/query/{ledger}`) and on the connection route (`/query`) alike.
 
 ### Remote impersonation: how it's authorized
 

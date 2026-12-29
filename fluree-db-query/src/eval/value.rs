@@ -713,7 +713,7 @@ impl ComparableValue {
     /// namespace codes are unavailable.
     pub fn into_string_value_with_namespaces(
         self,
-        namespace_codes: Option<&std::collections::HashMap<u16, String>>,
+        namespace_codes: Option<&fluree_db_core::NamespaceTable>,
     ) -> Option<ComparableValue> {
         match &self {
             ComparableValue::Sid(sid)
@@ -722,7 +722,7 @@ impl ComparableValue {
                 Some(ComparableValue::String(Arc::clone(&sid.name)))
             }
             ComparableValue::Sid(sid) => {
-                if let Some(prefix) = namespace_codes.and_then(|ns| ns.get(&sid.namespace_code)) {
+                if let Some(prefix) = namespace_codes.and_then(|ns| ns.prefix(sid.namespace_code)) {
                     Some(ComparableValue::String(Arc::from(format!(
                         "{}{}",
                         prefix, sid.name
@@ -799,7 +799,7 @@ impl ComparableValue {
                 // but fall back to Binding::Iri for constructed IRIs
                 // (UUID, IRI() function) that don't exist in the database.
                 if let Some(ctx) = ctx {
-                    if let Some(sid) = ctx.active_snapshot.encode_iri_strict(&iri) {
+                    if let Some(sid) = ctx.encode_iri_strict(&iri) {
                         return stamp_minted(Binding::sid(sid), Some(ctx));
                     }
                 }
@@ -896,25 +896,26 @@ impl From<Arc<str>> for ComparableValue {
 // =============================================================================
 
 /// A reference minted by an expression (`BIND(<iri> AS ?x)`, `IRI(..)`,
-/// `DATATYPE(..)`) is encoded in the ACTIVE snapshot's space. Inside a
-/// cross-ledger SERVICE or multi-ledger GRAPH body every scan output is
-/// stamped to `IriMatch`, and `Sid` vs `IriMatch` never compares equal — so
-/// the minted term carries provenance too, or the fused-BIND clobber check
-/// and `?x = ?y` drop rows that should join. Stamped in the active snapshot's
-/// own ledger (the SERVICE path switches it to the target; the GRAPH path
-/// keeps the primary and lets the scans re-encode), so the alias always names
-/// the table the SID was encoded against. A pass-through everywhere else.
+/// `DATATYPE(..)`) is encoded in the ACTIVE snapshot's space. Where every scan
+/// output is stamped to `IriMatch` ([`ExecutionContext::stamps_written_iris`]),
+/// `Sid` vs `IriMatch` never compares equal — so the minted term carries
+/// provenance too, or the fused-BIND clobber check and `?x = ?y` drop rows
+/// that should join. Stamped
+/// in the active snapshot's own ledger (the SERVICE path switches it to the
+/// target; the GRAPH path keeps the primary and lets the scans re-encode), so
+/// the alias always names the table the SID was encoded against. A
+/// pass-through everywhere else.
 fn stamp_minted(
     binding: Binding,
     ctx: Option<&ExecutionContext<'_>>,
 ) -> crate::error::Result<Binding> {
-    let Some(ctx) = ctx.filter(|c| c.scan_provenance_ledger.is_some()) else {
+    let Some(ctx) = ctx.filter(|c| c.stamps_written_iris()) else {
         return Ok(binding);
     };
     let Binding::Sid { sid, .. } = binding else {
         return Ok(binding);
     };
-    let iri = ctx.active_snapshot.decode_sid(&sid).ok_or_else(|| {
+    let iri = ctx.decode_sid(&sid).ok_or_else(|| {
         QueryError::Internal(format!(
             "failed to decode minted SID (ns={}, name={:?}) in ledger {:?}",
             sid.namespace_code, sid.name, ctx.active_snapshot.ledger_id
@@ -1104,6 +1105,10 @@ pub(crate) fn legacy_import_infinity(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table(codes: &std::collections::HashMap<u16, String>) -> fluree_db_core::NamespaceTable {
+        fluree_db_core::NamespaceTable::from_code_map(codes, Default::default())
+    }
     use fluree_db_core::Sid;
 
     // === Temporal subtraction (XPath op:subtract-dateTimes/-dates/-times) ===
@@ -1710,7 +1715,7 @@ mod tests {
 
         let sid = Sid::new(21, "packageType");
         let cv = ComparableValue::Sid(sid);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         assert_eq!(
             sv,
             Some(ComparableValue::String(Arc::from(
@@ -1726,7 +1731,7 @@ mod tests {
 
         let sid = Sid::new(21, "packageType");
         let cv = ComparableValue::Sid(sid);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         // Falls back to internal form
         assert_eq!(
             sv,
@@ -1742,7 +1747,7 @@ mod tests {
         for ns in [None, Some(HashMap::new())] {
             for code in [EMPTY, OVERFLOW] {
                 let sv = ComparableValue::Sid(Sid::new(code, iri))
-                    .into_string_value_with_namespaces(ns.as_ref());
+                    .into_string_value_with_namespaces(ns.as_ref().map(table).as_ref());
                 assert_eq!(sv, Some(ComparableValue::String(Arc::from(iri))));
             }
         }
@@ -1767,7 +1772,7 @@ mod tests {
 
         // Non-SID types delegate to into_string_value
         let cv = ComparableValue::Long(42);
-        let sv = cv.into_string_value_with_namespaces(Some(&ns));
+        let sv = cv.into_string_value_with_namespaces(Some(&table(&ns)));
         assert_eq!(sv, Some(ComparableValue::String(Arc::from("42"))));
     }
 

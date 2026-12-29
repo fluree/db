@@ -9,10 +9,11 @@ use crate::error::BuilderErrors;
 use crate::format::{FormatterConfig, Render, Rendered};
 use crate::graph::Graph;
 use crate::query::builder::QueryCore;
+use crate::query::{TrackedAnswer, TrackedOutcome};
 use crate::view::GraphDb;
 use crate::{
     ApiError, Fluree, QueryExecutionOptions, QueryResult, Result, TrackedErrorResponse,
-    TrackedQueryResponse, TrackingOptions,
+    TrackedJson, TrackedQueryResponse, TrackingOptions,
 };
 
 #[cfg(feature = "iceberg")]
@@ -42,6 +43,8 @@ use std::sync::Arc;
 pub struct GraphQueryBuilder<'a, 'g> {
     graph: &'g Graph<'a>,
     core: QueryCore<'g>,
+    /// The request's policy, chosen in code ([`Self::policy_options`]).
+    policy_options: Option<crate::GovernanceOptions>,
     #[cfg(feature = "iceberg")]
     /// When true, use graph source fallback for resolution (set by `with_r2rml()`).
     graph_source_fallback: bool,
@@ -53,6 +56,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         Self {
             graph,
             core: QueryCore::new(),
+            policy_options: None,
             #[cfg(feature = "iceberg")]
             graph_source_fallback: false,
         }
@@ -108,6 +112,21 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         self
     }
 
+    /// Choose the request's policy in code: identity, policy classes, an inline
+    /// policy, policy values and `default-allow`.
+    ///
+    /// This replaces the selection the query would otherwise make for itself,
+    /// in a JSON-LD body's `opts` or a SPARQL request's `# PRAGMA` lines; a
+    /// caller that wants both reconciles them first. It is how a caller with
+    /// policy options of its own (a command line's flags) reaches a SPARQL
+    /// request, which has no `opts` to carry them. The verified identity still
+    /// comes from the execution options, as it does for a selection the query
+    /// makes.
+    pub fn policy_options(mut self, opts: crate::GovernanceOptions) -> Self {
+        self.policy_options = Some(opts);
+        self
+    }
+
     /// Enable R2RML/Iceberg support (feature-gated).
     ///
     /// Attaches actual R2RML provider objects so that GRAPH patterns
@@ -146,24 +165,26 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
     ///
     /// A SPARQL request selects policy with its `# PRAGMA identity` /
     /// `policy-class` / `policy-values` / `default-allow` directives, the
-    /// counterpart of JSON-LD's body `opts`.
+    /// counterpart of JSON-LD's body `opts`. Options set with
+    /// [`Self::policy_options`] replace either.
     ///
     /// The verified identity does not arrive in the body either: it rides the
     /// builder's execution options from the auth layer, and without it an
     /// `f:IdentityRestricted` override control refuses a request the config would
     /// permit.
     async fn wrap_request_policy(&self, view: GraphDb) -> Result<GraphDb> {
-        let mut opts = match self.core.input.as_ref() {
-            Some(crate::view::QueryInput::JsonLd(json)) => {
+        let mut opts = match (&self.policy_options, self.core.input.as_ref()) {
+            (Some(opts), _) => opts.clone(),
+            (None, Some(crate::view::QueryInput::JsonLd(json))) => {
                 // A malformed `opts` block is the caller's mistake, so a 400.
                 // `ApiError::query` would report it as an internal 500.
                 crate::GovernanceOptions::from_json(json)
                     .map_err(|e| ApiError::invalid_query(e.to_string()))?
             }
-            Some(crate::view::QueryInput::Sparql(sparql)) => {
+            (None, Some(crate::view::QueryInput::Sparql(sparql))) => {
                 crate::GovernanceOptions::from_sparql(sparql)
             }
-            None => crate::GovernanceOptions::default(),
+            (None, None) => crate::GovernanceOptions::default(),
         };
         opts.server_identity = self.core.server_identity().cloned();
         // `has_any_policy_inputs`, not the narrower `selects_policy_set`: the
@@ -375,8 +396,25 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
 
     /// Execute with tracking (fuel, time, policy stats).
     pub async fn execute_tracked(
-        mut self,
+        self,
     ) -> std::result::Result<TrackedQueryResponse, TrackedErrorResponse> {
+        self.tracked(Render::Tree)
+            .await
+            .and_then(TrackedAnswer::into_response)
+    }
+
+    /// [`Self::execute_tracked`], with the answer written as JSON text; see
+    /// [`crate::ViewQueryBuilder::execute_tracked_json`]. What the server
+    /// answers a tracked query on a graph source with.
+    pub async fn execute_tracked_json(self) -> Result<TrackedJson> {
+        let limit = self.core.byte_limit();
+        self.tracked(Render::Json)
+            .await
+            .map_err(TrackedErrorResponse::into_api_error)?
+            .into_json(limit)
+    }
+
+    async fn tracked(mut self, render: Render) -> TrackedOutcome {
         let errs = self.core.validate();
         if !errs.is_empty() {
             let msg = BuilderErrors(errs).to_string();
@@ -392,7 +430,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
         let r2rml = self.core.r2rml.take();
         let format_config = self.core.format.take();
         let tracking = self.core.tracking.take();
-        let execution = self.core.execution();
+        let execution = self.core.execution().rendering(render);
         let input = self.core.input.take().unwrap();
 
         // Intercept a virtual-dataset subgraph crawl BEFORE dispatch, exactly
@@ -423,7 +461,7 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
             .await
             {
                 Ok(Some(expanded)) => {
-                    return Ok(TrackedQueryResponse::success(expanded, tracker.tally()));
+                    return Ok(TrackedAnswer::tree(expanded, tracker.tally()));
                 }
                 Ok(None) => {}
                 Err(e) => return Err(TrackedErrorResponse::from_api(e, tracker.tally())),
@@ -454,7 +492,6 @@ impl<'a, 'g> GraphQueryBuilder<'a, 'g> {
                     .await
             }
         }
-        .and_then(crate::query::TrackedAnswer::into_response)
     }
 }
 

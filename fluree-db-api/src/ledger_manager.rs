@@ -1202,12 +1202,11 @@ impl LedgerHandle {
             let reseed_us = phase.elapsed().as_micros() as u64;
 
             // Build range_provider with the real dict_novelty (rebuilt by apply_loaded_db)
-            let ns_fallback = Some(state.snapshot.shared_namespaces());
             let provider = BinaryRangeProvider::new(
                 Arc::clone(&arc_store),
                 Arc::clone(&state.dict_novelty),
                 Arc::clone(&state.runtime_small_dicts),
-                ns_fallback,
+                state.snapshot.shared_namespaces(),
             );
             let snap = Arc::make_mut(&mut state.snapshot);
             snap.range_provider = Some(Arc::new(provider));
@@ -1776,7 +1775,7 @@ async fn attach_binary_store_only(
             tracing::debug!("loaded stats from FIR6 root");
         }
         if root.schema.is_some() && snap.schema.is_none() {
-            snap.schema = root.schema;
+            snap.schema = root.schema.map(Arc::new);
             tracing::debug!("loaded schema from FIR6 root");
         }
     }
@@ -1819,12 +1818,11 @@ async fn attach_binary_store_only(
     Arc::make_mut(&mut state.dict_novelty).mark_covered_through(novelty_t);
 
     crate::runtime_dicts::reseed_runtime_small_dicts(state, &arc_store);
-    let ns_fallback = Some(state.snapshot.shared_namespaces());
     let provider = BinaryRangeProvider::new(
         Arc::clone(&arc_store),
         Arc::clone(&state.dict_novelty),
         Arc::clone(&state.runtime_small_dicts),
-        ns_fallback,
+        state.snapshot.shared_namespaces(),
     );
     // Always rebuild the provider here so it is coherent with the freshly
     // loaded BinaryIndexStore, DictNovelty, and runtime dictionary state.
@@ -3851,13 +3849,13 @@ impl LedgerManager {
                         let dn = Arc::clone(&write_guard.state().dict_novelty);
                         let runtime_small_dicts =
                             Arc::clone(&write_guard.state().runtime_small_dicts);
-                        let ns_fallback = Some(write_guard.state().snapshot.shared_namespaces());
+                        let namespaces = write_guard.state().snapshot.shared_namespaces();
                         Arc::make_mut(&mut write_guard.state_mut().snapshot).range_provider =
                             Some(Arc::new(BinaryRangeProvider::new(
                                 store,
                                 dn,
                                 runtime_small_dicts,
-                                ns_fallback,
+                                namespaces,
                             )));
                     }
 
@@ -4019,6 +4017,30 @@ impl LedgerManager {
         self.get_loaded_handle(ledger_id)
             .await
             .map_or(Line::UNCACHED, |handle| handle.line())
+    }
+
+    /// Wait for a load of `ledger_id` in flight, if any, however it ends: it
+    /// may have read the nameservice before a commit that has since returned.
+    /// Never loads the ledger itself, and reports no error of the load's: the
+    /// caller decides what to do from what is cached once it returns.
+    pub(crate) async fn join_load(&self, ledger_id: &LedgerId) {
+        while matches!(
+            self.entries.read().await.get(ledger_id),
+            Some(LoadState::Loading { .. })
+        ) {
+            let load = match self.entries.write().await.get_mut(ledger_id) {
+                Some(LoadState::Loading { waiters, .. }) => {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.push(tx);
+                    rx
+                }
+                _ => return,
+            };
+            // No answer means its leader went away; another may lead the next.
+            if load.await.is_ok() {
+                return;
+            }
+        }
     }
 
     /// Returns the cached ledger's current `t`, or `None` if not cached.

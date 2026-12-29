@@ -930,6 +930,23 @@ fn matches_graph_target(target: &str, graph_iri: Option<&str>) -> bool {
     }
 }
 
+/// The per-graph override that sets the policy inputs of the graph `graph_iri`
+/// names (`None` for the default graph) apart from the ledger-wide ones, by
+/// its place in `config.graph_overrides`. A policy is built from a graph's
+/// `f:policyDefaults` and, for its class hierarchy, its
+/// `f:reasoningDefaults`, so two graphs with one answer here are governed by
+/// one policy.
+pub(crate) fn policy_override_of(config: &LedgerConfig, graph_iri: Option<&str>) -> Option<usize> {
+    config
+        .graph_overrides
+        .iter()
+        .position(|graph| matches_graph_target(&graph.target_graph, graph_iri))
+        .filter(|&at| {
+            let graph = &config.graph_overrides[at];
+            graph.policy.is_some() || graph.reasoning.is_some()
+        })
+}
+
 /// Collect the effective configured full-text properties from a resolved
 /// [`LedgerConfig`], in the shape the indexer expects.
 ///

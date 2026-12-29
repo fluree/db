@@ -29,7 +29,7 @@ fn offer_with_its_page() -> Value {
 }
 
 fn has_namespace(ledger: &LedgerState, prefix: &str) -> bool {
-    ledger.snapshot.namespaces().values().any(|p| p == prefix)
+    ledger.snapshot.namespaces().code(prefix).is_some()
 }
 
 /// The page is found as an object and as a subject, from SPARQL and JSON-LD.

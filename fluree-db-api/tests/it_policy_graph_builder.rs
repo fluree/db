@@ -943,3 +943,70 @@ async fn a_missing_ledger_is_still_a_404_on_the_tracked_terminal() {
         .expect_err("missing ledger must fail");
     assert_eq!(tracked.status, 404, "{}", tracked.error);
 }
+
+/// `policy_options` chooses the policy in code, for a caller whose selection
+/// has no `opts` to ride in (SPARQL). It replaces what the request selects for
+/// itself, as `connection_opts` does on the `from`-driven builder, on every
+/// terminal. Each assertion would change if the request's own selection were
+/// adopted instead.
+#[tokio::test]
+async fn policy_options_select_policy_in_code() {
+    const LEDGER: &str = "repro/gqb-policy-options:main";
+    let fluree = setup(LEDGER).await;
+    let sparql = |pragma: &str| format!("{pragma}\nSELECT ?s WHERE {{ ?s <{SSN}> ?v }}");
+    let alice = fluree_db_api::GovernanceOptions {
+        identity: Some(ALICE_ID.to_string()),
+        ..Default::default()
+    };
+
+    let control = fluree
+        .graph(LEDGER)
+        .query()
+        .sparql(&sparql(""))
+        .execute_formatted()
+        .await
+        .expect("control");
+    assert_eq!(sparql_rows(&control), 5, "control: {control}");
+
+    let q = sparql("# PRAGMA default-allow: true");
+    let as_alice = fluree
+        .graph(LEDGER)
+        .query()
+        .sparql(&q)
+        .policy_options(alice.clone())
+        .execute_formatted()
+        .await
+        .expect("policy_options query");
+    assert_eq!(
+        sparql_rows(&as_alice),
+        1,
+        "policy_options' identity must govern, not the pragma: {as_alice}"
+    );
+
+    let tracked = fluree
+        .graph(LEDGER)
+        .query()
+        .sparql(&q)
+        .policy_options(alice)
+        .execute_tracked()
+        .await
+        .expect("tracked policy_options query");
+    assert_eq!(sparql_rows(&tracked.result), 1, "{}", tracked.result);
+
+    // A deny default on its own engages enforcement, over a JSON-LD body whose
+    // `opts` would widen it.
+    let deny = fluree_db_api::GovernanceOptions {
+        default_allow: Some(false),
+        ..Default::default()
+    };
+    let q = with_opts(by_name(), json!({ "default-allow": true }));
+    let denied = fluree
+        .graph(LEDGER)
+        .query()
+        .jsonld(&q)
+        .policy_options(deny)
+        .execute_formatted()
+        .await
+        .expect("deny-default query");
+    assert_eq!(rows(&denied), 0, "{denied}");
+}

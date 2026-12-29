@@ -74,7 +74,7 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
             .and_then(|f| expression(&f.predicate)),
         Pattern::IndexSearch(_) => Some("full-text index search"),
         Pattern::VectorSearch(_) => Some("vector search"),
-        Pattern::R2rml(_) => Some("graph source"),
+        Pattern::R2rml(_) | Pattern::Lookup(_) => Some("graph source"),
         // A triple term's components read the ledger state, as a scan does.
         Pattern::Triple(_)
         | Pattern::TermComponents(_)

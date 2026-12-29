@@ -15,16 +15,14 @@ use std::time::Duration;
 use crate::format::run_record::LIST_INDEX_NONE;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::ids::DatatypeDictId;
-use fluree_db_core::ns_encoding::{
-    canonical_split, encode_registered, table_full, NsLookup, NsSplitMode,
-};
+use fluree_db_core::ns_encoding::{canonical_split, NsSplitMode};
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::o_type_registry::OTypeRegistry;
 use fluree_db_core::stats_view::ValueCountsByPredicate;
 use fluree_db_core::value_id::{ObjKey, ObjKind};
 use fluree_db_core::{
-    ContentBytes, ContentId, ContentStore, FlakeMeta, FlakeValue, PrefixTrie, RuntimeSmallDicts,
-    Sid,
+    ContentBytes, ContentId, ContentStore, FlakeMeta, FlakeValue, NamespaceTable,
+    RuntimeSmallDicts, Sid,
 };
 use fluree_db_core::{GraphId, NO_ARENA_GRAPH};
 use fluree_vocab::{geo_names, jsonld_names, namespaces, rdf_names, xsd_names};
@@ -72,12 +70,10 @@ pub(crate) struct DictionarySet {
     pub(crate) subject_count: u32,
     /// Total string count (for DictOverlay watermark).
     pub(crate) string_count: u32,
-    /// Namespace tables and the prefix trie are shared with the previous
-    /// store across a reload when the root's namespace table is unchanged
-    /// (`Arc::make_mut` on augmentation), so a publish does not rebuild them.
-    pub(crate) namespace_codes: Arc<HashMap<u16, String>>,
-    pub(crate) namespace_reverse: Arc<HashMap<String, u16>>,
-    pub(crate) prefix_trie: Arc<PrefixTrie>,
+    /// The root's namespace table as loaded, then the snapshot's
+    /// ([`BinaryIndexStore::adopt_namespaces`]): shared with it, never a
+    /// copy.
+    pub(crate) namespaces: Arc<NamespaceTable>,
     pub(crate) language_tags: LanguageTagDict,
     pub(crate) dt_sids: Vec<Sid>,
 }
@@ -244,6 +240,46 @@ where
         "sync CAS fetch bridge unavailable on wasm32; this read path is missing \
          a residency-tier arm (expected get_local + NeedFetch)",
     ))
+}
+
+/// Wait on a synchronous single-flight (moka `get_with`/`try_get_with`,
+/// `OnceCell::get_or_try_init`, `OnceLock::get_or_init`) in a Tokio blocking
+/// region when on a multi-thread runtime.
+///
+/// A single-flight wait is **synchronous**: when N callers contend on one key
+/// or cell, one runs the initializer and the other N-1 **block the calling
+/// thread** until it finishes. The leader's load can need runtime tasks to run
+/// (a CAS fetch through [`run_sync_on_runtime`]), and a waiter that parks its
+/// worker outright can starve them two ways:
+///
+/// - On a small (e.g. AWS Lambda 2-worker) runtime the waiters park every
+///   worker, leaving nothing to drive the IO reactor (one envelope's
+///   sub-queries, contending the same cold dict/column key, burn the
+///   container).
+/// - A parked worker keeps the task in its LIFO slot, which no other worker
+///   can steal. When that task is one the leader's fetch needs, the fetch
+///   never completes, however many workers are idle.
+///
+/// Either way the key or cell stays locked forever: a hard, permanent wedge.
+/// `block_in_place` converts the waiting worker: Tokio promotes a replacement
+/// that keeps the reactor live, and the LIFO slot's task moves to the
+/// stealable queue.
+///
+/// Callers MUST peek first (non-blocking `get`) and only enter this region on
+/// a miss, so hits never pay the conversion cost (every scan and dictionary
+/// lookup flows through these waits).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// wasm32 is single-threaded: there is no worker to convert, run inline.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 // ============================================================================
@@ -474,14 +510,9 @@ pub struct BinaryIndexStore {
     /// a big-number constant or novelty fact encodes to, as
     /// `decimal_encoding` does for decimals.
     num_big_typing: fluree_db_core::NumBigTyping,
-    /// Ledger-fixed split mode for canonical IRI encoding.
-    /// Set from the snapshot's `ns_split_mode` via `set_ns_split_mode()`.
-    ns_split_mode: NsSplitMode,
-    /// Whether `set_ns_split_mode` was called. Debug-asserted on first encode.
-    ns_split_mode_set: bool,
     /// Lazily-built persisted `p_id → Sid` table, shared by scan operators.
     /// Initialized on first query use — always after load-time `&mut`
-    /// configuration (`set_ns_split_mode`, namespace augmentation), which
+    /// configuration ([`Self::adopt_namespaces`]), which
     /// cannot occur once the store is behind `Arc`.
     p_sid_table: std::sync::OnceLock<Arc<[Sid]>>,
     scan_hidden_p_ids: std::sync::OnceLock<Box<[u32]>>,
@@ -555,9 +586,8 @@ impl BinaryIndexStore {
     /// structural `Option` at every use site.
     ///
     /// The store resolves nothing on its own: callers are expected to supply a
-    /// `DictNovelty` alongside it, and to seed the namespace table with
-    /// [`Self::augment_namespace_codes`] from the snapshot's
-    /// `shared_namespaces()` so ID→IRI resolution can complete.
+    /// `DictNovelty` alongside it, and to hand it the snapshot's namespace
+    /// table ([`Self::adopt_namespaces`]) so ID→IRI resolution can complete.
     pub fn empty() -> Self {
         Self {
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -572,9 +602,7 @@ impl BinaryIndexStore {
                 term_dict: None,
                 subject_count: 0,
                 string_count: 0,
-                namespace_codes: Arc::new(HashMap::new()),
-                namespace_reverse: Arc::new(HashMap::new()),
-                prefix_trie: Arc::new(PrefixTrie::new()),
+                namespaces: Arc::new(NamespaceTable::empty(NsSplitMode::default())),
                 language_tags: LanguageTagDict::new(),
                 dt_sids: Vec::new(),
             }),
@@ -596,8 +624,6 @@ impl BinaryIndexStore {
             ordered_string_ids: 0,
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
-            ns_split_mode: NsSplitMode::default(),
-            ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
@@ -892,8 +918,6 @@ impl BinaryIndexStore {
             ordered_string_ids: root.ordered_string_ids(),
             decimal_encoding: root.decimal_encoding(),
             num_big_typing: root.num_big_typing,
-            ns_split_mode: root.ns_split_mode,
-            ns_split_mode_set: true,
             p_sid_table: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
@@ -924,9 +948,17 @@ impl BinaryIndexStore {
         decode: impl FnOnce() -> Option<Arc<ValueCountsByPredicate>>,
     ) -> Option<Arc<ValueCountsByPredicate>> {
         let mut decode = Some(decode);
-        let (cached_root, counts) = self
-            .value_counts
-            .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()));
+        // The decode reads the string dictionary, whose cold packs load
+        // remotely: a caller waiting on another's decode parks outside the
+        // worker, as `PackHandle::ensure_loaded` does (see
+        // `in_blocking_region`). The peek keeps a decoded root off it.
+        let (cached_root, counts) = match self.value_counts.get() {
+            Some(held) => held,
+            None => in_blocking_region(|| {
+                self.value_counts
+                    .get_or_init(|| (root.clone(), (decode.take().expect("decoded once"))()))
+            }),
+        };
         if cached_root == root {
             return counts.clone();
         }
@@ -1064,16 +1096,8 @@ impl BinaryIndexStore {
         self.base_t
     }
 
-    /// Set the ledger's split mode for canonical IRI encoding.
-    ///
-    /// Called after loading to sync with the snapshot's `ns_split_mode`.
     pub fn set_remote_leaf_fetch(&mut self, policy: RemoteLeafFetch) {
         self.remote_leaf_fetch = policy;
-    }
-
-    pub fn set_ns_split_mode(&mut self, mode: NsSplitMode) {
-        self.ns_split_mode = mode;
-        self.ns_split_mode_set = true;
     }
 
     /// True if `StringId` / `LEX_ID` ordering is lexicographic by UTF-8 bytes.
@@ -1171,8 +1195,6 @@ impl BinaryIndexStore {
             ordered_string_ids: self.ordered_string_ids,
             decimal_encoding: self.decimal_encoding,
             num_big_typing: self.num_big_typing,
-            ns_split_mode: self.ns_split_mode,
-            ns_split_mode_set: self.ns_split_mode_set,
             p_sid_table: std::sync::OnceLock::new(),
             scan_hidden_p_ids: std::sync::OnceLock::new(),
             pred_subject_ids: std::sync::OnceLock::new(),
@@ -1312,11 +1334,10 @@ impl BinaryIndexStore {
         (shared, total)
     }
 
-    /// Whether this store's namespace tables are the same allocation as
+    /// Whether this store's namespace table is the same allocation as
     /// `other`'s (carried over by a reload with an unchanged namespace table).
     pub fn shares_namespace_tables_with(&self, other: &BinaryIndexStore) -> bool {
-        Arc::ptr_eq(&self.dicts.namespace_codes, &other.dicts.namespace_codes)
-            && Arc::ptr_eq(&self.dicts.prefix_trie, &other.dicts.prefix_trie)
+        Arc::ptr_eq(&self.dicts.namespaces, &other.dicts.namespaces)
     }
 
     /// Best-effort concurrent prewarm of the leaves a `[min_key, max_key]`
@@ -2489,7 +2510,7 @@ impl BinaryIndexStore {
         if namespaces::is_full_iri(ns_code) {
             return Ok(suffix);
         }
-        let prefix = self.dicts.namespace_codes.get(&ns_code).ok_or_else(|| {
+        let prefix = self.dicts.namespaces.prefix(ns_code).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no namespace prefix for code={ns_code}"),
@@ -2512,8 +2533,8 @@ impl BinaryIndexStore {
 
         let a_prefix = self
             .dicts
-            .namespace_codes
-            .get(&a_sid.ns_code())
+            .namespaces
+            .prefix(a_sid.ns_code())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2522,8 +2543,8 @@ impl BinaryIndexStore {
             })?;
         let b_prefix = self
             .dicts
-            .namespace_codes
-            .get(&b_sid.ns_code())
+            .namespaces
+            .prefix(b_sid.ns_code())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2742,22 +2763,9 @@ impl BinaryIndexStore {
         self.dicts.predicate_reverse.get(iri).copied()
     }
 
-    /// Encode an IRI to a namespaced `Sid` using canonical splitting and
-    /// exact-prefix lookup, per [`encode_registered`]: an IRI whose prefix has
-    /// no code is `Sid(OVERFLOW, iri)` once the table is full, else
-    /// `Sid(EMPTY, iri)`. No longest-prefix-match — canonical encoding
-    /// prohibits `starts_with` matching.
+    /// [`NamespaceTable::encode_iri`] against this store's table.
     pub fn encode_iri(&self, iri: &str) -> Sid {
-        debug_assert!(
-            self.ns_split_mode_set,
-            "BinaryIndexStore::encode_iri called before ns_split_mode was set"
-        );
-        encode_registered(
-            iri,
-            self.ns_split_mode,
-            |prefix| self.dicts.namespace_reverse.get(prefix).copied(),
-            || table_full(&self.dicts.namespace_codes),
-        )
+        self.dicts.namespaces.encode_iri(iri)
     }
 
     /// Resolve language ID to BCP 47 tag string.
@@ -2929,20 +2937,9 @@ impl BinaryIndexStore {
             .map(|&idx| &self.o_type_table[idx])
     }
 
-    /// Reconstruct the full IRI string from a `Sid` (strict decode).
-    ///
-    /// - `EMPTY (0)` / `OVERFLOW (0xFFFE)`: returns `Some(sid.name)`.
-    /// - Registered code: returns `Some(prefix + name)`.
-    /// - Unknown code: returns `None`.
+    /// [`NamespaceTable::decode_sid`] against this store's table.
     pub fn sid_to_iri(&self, sid: &Sid) -> Option<String> {
-        // EMPTY (0) and OVERFLOW (0xFFFE) store the full IRI as sid.name
-        if sid.namespace_code == 0 || sid.namespace_code == 0xFFFE {
-            return Some(sid.name.to_string());
-        }
-        self.dicts
-            .namespace_codes
-            .get(&sid.namespace_code)
-            .map(|prefix| format!("{}{}", prefix, sid.name))
+        self.dicts.namespaces.decode_sid(sid)
     }
 
     fn reverse_lookup_subject_key(&self, ns_code: u16, suffix: &[u8]) -> io::Result<Option<u64>> {
@@ -3003,8 +3000,9 @@ impl BinaryIndexStore {
         iri: &str,
         missed: Option<(u16, &str)>,
     ) -> io::Result<Option<u64>> {
-        let (canonical_prefix, canonical_suffix) = canonical_split(iri, self.ns_split_mode);
-        if let Some(&ns_code) = self.dicts.namespace_reverse.get(canonical_prefix) {
+        let namespaces = &self.dicts.namespaces;
+        let (canonical_prefix, canonical_suffix) = canonical_split(iri, namespaces.split_mode());
+        if let Some(ns_code) = namespaces.code(canonical_prefix) {
             if missed != Some((ns_code, canonical_suffix)) {
                 if let Some(s_id) =
                     self.reverse_lookup_subject_key(ns_code, canonical_suffix.as_bytes())?
@@ -3020,8 +3018,9 @@ impl BinaryIndexStore {
 
     /// Resolve the exact persisted subject SID for a full IRI, if present.
     pub fn find_subject_sid(&self, iri: &str) -> io::Result<Option<Sid>> {
-        let (canonical_prefix, canonical_suffix) = canonical_split(iri, self.ns_split_mode);
-        if let Some(&ns_code) = self.dicts.namespace_reverse.get(canonical_prefix) {
+        let namespaces = &self.dicts.namespaces;
+        let (canonical_prefix, canonical_suffix) = canonical_split(iri, namespaces.split_mode());
+        if let Some(ns_code) = namespaces.code(canonical_prefix) {
             if self
                 .reverse_lookup_subject_key(ns_code, canonical_suffix.as_bytes())?
                 .is_some()
@@ -3054,17 +3053,16 @@ impl BinaryIndexStore {
                 .find_subject_sid(&suffix)?
                 .unwrap_or_else(|| self.encode_iri(&suffix)));
         }
-        let prefix = self.dicts.namespace_codes.get(&ns_code).ok_or_else(|| {
+        let prefix = self.dicts.namespaces.prefix(ns_code).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no namespace prefix for code={ns_code}"),
             )
         })?;
         let iri = format!("{prefix}{suffix}");
-        let (canonical_prefix, canonical_suffix) = canonical_split(&iri, self.ns_split_mode);
-        if canonical_suffix == suffix
-            && self.dicts.namespace_reverse.get(canonical_prefix) == Some(&ns_code)
-        {
+        let namespaces = &self.dicts.namespaces;
+        let (canonical_prefix, canonical_suffix) = canonical_split(&iri, namespaces.split_mode());
+        if canonical_suffix == suffix && namespaces.code(canonical_prefix) == Some(ns_code) {
             return Ok(Sid::new(ns_code, suffix));
         }
         Ok(self
@@ -3241,11 +3239,17 @@ impl BinaryIndexStore {
                 .entry((g_id, p_id))
                 .or_default(),
         );
-        let identity = cell.get_or_try_init(|| {
-            #[cfg(test)]
-            self.identity_builds
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            VectorIdentity::build(arena, cancellation).map(Arc::new)
+        // A caller waiting on another's build parks outside the worker, as
+        // `PackHandle::ensure_loaded` does: the build loads shards remotely,
+        // and a parked worker strands its LIFO task, which those loads may
+        // need. `built_vector_identity` above is the non-blocking peek.
+        let identity = in_blocking_region(|| {
+            cell.get_or_try_init(|| {
+                #[cfg(test)]
+                self.identity_builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                VectorIdentity::build(arena, cancellation).map(Arc::new)
+            })
         })?;
         Ok(Some(Arc::clone(identity)))
     }
@@ -3854,77 +3858,40 @@ impl BinaryIndexStore {
             .map(std::string::ToString::to_string)
     }
 
-    /// Augment namespace codes with entries from novelty commits.
+    /// Read namespaces through `table`, the snapshot's: this store's own
+    /// (its root's) and whatever commits registered since. The table is
+    /// shared, not copied.
     ///
-    /// Validates namespace bimap uniqueness: a delta entry is rejected
-    /// if the code already maps to a different prefix or the prefix already
-    /// maps to a different code.
-    ///
-    /// # Panics
-    ///
-    /// Returns `Err` on a namespace bimap conflict so the caller
-    /// can reject the invalid state rather than crashing the process.
-    pub fn augment_namespace_codes(
-        &mut self,
-        codes: &std::collections::HashMap<u16, String>,
-    ) -> io::Result<()> {
-        // Validate and collect genuinely new entries using bidirectional checks
-        // against both forward (namespace_codes) and reverse (namespace_reverse) maps.
-        let mut new_entries: Vec<(u16, String)> = Vec::new();
-        for (&code, prefix) in codes {
-            // code → prefix direction
-            if let Some(existing) = self.dicts.namespace_codes.get(&code) {
-                if existing != prefix {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "namespace conflict: code {code} maps to {existing:?} but augment has {prefix:?}"
-                        ),
-                    ));
-                }
-                continue; // already present and matching
-            }
-            // prefix → code direction
-            if let Some(&existing_code) = self.dicts.namespace_reverse.get(prefix.as_str()) {
-                if existing_code != code {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "namespace conflict: prefix {prefix:?} has code {existing_code} but augment has code {code}"
-                        ),
-                    ));
-                }
-                continue; // already present and matching
-            }
-            new_entries.push((code, prefix.clone()));
+    /// `Err` if `table` lacks an entry of this store's or names it
+    /// otherwise, which no snapshot loaded from this store's root does.
+    pub fn adopt_namespaces(&mut self, table: Arc<NamespaceTable>) -> io::Result<()> {
+        if Arc::ptr_eq(&self.dicts.namespaces, &table) {
+            return Ok(());
         }
-
-        // Apply validated new entries to all three structures. The tables may
-        // be shared with the previous store; `make_mut` unshares only when
-        // there is something to add.
-        if !new_entries.is_empty() {
-            // A store shares its dictionaries only with the stores derived
-            // from it once it was loaded, and loading is where it is augmented.
-            let dicts = Arc::get_mut(&mut self.dicts).ok_or_else(|| {
-                io::Error::other("cannot augment the namespaces of a derived index store")
-            })?;
-            let codes = Arc::make_mut(&mut dicts.namespace_codes);
-            let trie = Arc::make_mut(&mut dicts.prefix_trie);
-            let reverse = Arc::make_mut(&mut dicts.namespace_reverse);
-            for (code, prefix) in new_entries {
-                codes.insert(code, prefix.clone());
-                if !prefix.is_empty() {
-                    trie.insert(&prefix, code);
-                }
-                reverse.insert(prefix, code);
+        for (code, prefix) in self.dicts.namespaces.iter() {
+            let adopted = table.prefix(code);
+            if adopted != Some(prefix) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "namespace conflict: code {code} is {prefix:?} in the index root \
+                         but {adopted:?} in the table read through it"
+                    ),
+                ));
             }
         }
+        // A store shares its dictionaries only with the stores derived from
+        // it once it was loaded, and loading is where it adopts a table.
+        let dicts = Arc::get_mut(&mut self.dicts).ok_or_else(|| {
+            io::Error::other("cannot change the namespace table of a derived index store")
+        })?;
+        dicts.namespaces = table;
         Ok(())
     }
 
-    /// Access the namespace codes table.
-    pub fn namespace_codes(&self) -> &HashMap<u16, String> {
-        &self.dicts.namespace_codes
+    /// The namespace table this store reads through.
+    pub fn namespaces(&self) -> &Arc<NamespaceTable> {
+        &self.dicts.namespaces
     }
 
     /// Access the o_type table.
@@ -3965,12 +3932,26 @@ impl BinaryIndexStore {
         map
     }
 
+    /// The full-text arena of `(g_id, p_id, lang_id)`, as
+    /// [`Self::fulltext_provider_map`] keys it.
+    pub fn fulltext_arena(
+        &self,
+        g_id: GraphId,
+        p_id: u32,
+        lang_id: u16,
+    ) -> Option<&Arc<crate::arena::fulltext::FulltextArena>> {
+        self.graph_indexes
+            .get(&g_id)?
+            .fulltext
+            .get(&(p_id, lang_id))
+    }
+
     /// Returns the IRI prefix for a namespace code.
     pub fn namespace_prefix(&self, ns_code: u16) -> io::Result<String> {
         self.dicts
-            .namespace_codes
-            .get(&ns_code)
-            .cloned()
+            .namespaces
+            .prefix(ns_code)
+            .map(str::to_owned)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -4193,23 +4174,6 @@ fn compare_prefix_suffix_bytes(
         }
     }
     a_total.cmp(&b_total)
-}
-
-// ============================================================================
-// NsLookup implementation
-// ============================================================================
-
-impl NsLookup for BinaryIndexStore {
-    fn code_for_prefix(&self, prefix: &str) -> Option<u16> {
-        self.dicts.namespace_reverse.get(prefix).copied()
-    }
-
-    fn prefix_for_code(&self, code: u16) -> Option<&str> {
-        self.dicts
-            .namespace_codes
-            .get(&code)
-            .map(std::string::String::as_str)
-    }
 }
 
 // ============================================================================
@@ -4578,7 +4542,9 @@ impl ArenaVector {
 pub struct TermView {
     store: Arc<BinaryIndexStore>,
     dict_novelty: Option<Arc<fluree_db_core::dict_novelty::DictNovelty>>,
-    namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
+    /// The table a namespace code is spelled from: the snapshot's where the
+    /// reader has one ([`Self::with_namespaces`]), else the store's.
+    namespaces: Arc<NamespaceTable>,
     /// Optional fuel tracker. When set, each forward-pack dict touch (a call
     /// into the persisted dictionary that wasn't satisfied by in-memory
     /// novelty) charges 1 fuel = 1000 micro-fuel.
@@ -4714,14 +4680,9 @@ impl BinaryGraphView {
         self
     }
 
-    /// [`TermView::with_namespace_codes_fallback`].
-    pub fn with_namespace_codes_fallback(
-        mut self,
-        namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
-    ) -> Self {
-        self.terms = self
-            .terms
-            .with_namespace_codes_fallback(namespace_codes_fallback);
+    /// [`TermView::with_namespaces`].
+    pub fn with_namespaces(mut self, namespaces: Arc<NamespaceTable>) -> Self {
+        self.terms = self.terms.with_namespaces(namespaces);
         self
     }
 
@@ -4767,9 +4728,9 @@ impl TermView {
         dict_novelty: Option<Arc<fluree_db_core::dict_novelty::DictNovelty>>,
     ) -> Self {
         Self {
+            namespaces: Arc::clone(&store.dicts.namespaces),
             store,
             dict_novelty,
-            namespace_codes_fallback: None,
             tracker: None,
             subject_sids: SubjectMemo::new(),
             subject_iris: SubjectMemo::new(),
@@ -4819,18 +4780,17 @@ impl TermView {
         Ok(())
     }
 
-    /// Provide snapshot-derived namespace codes for novelty subject decoding when
-    /// the attached store predates a namespace-adding commit.
-    pub fn with_namespace_codes_fallback(
-        mut self,
-        namespace_codes_fallback: Option<Arc<HashMap<u16, String>>>,
-    ) -> Self {
-        self.namespace_codes_fallback = namespace_codes_fallback;
+    /// Spell namespace codes from `namespaces`, the table of the snapshot
+    /// the ids are read at: it holds the namespaces commits registered after
+    /// the store's root was built, which the store's own table may not.
+    pub fn with_namespaces(mut self, namespaces: Arc<NamespaceTable>) -> Self {
+        self.namespaces = namespaces;
         self
     }
 
-    pub fn namespace_codes_fallback(&self) -> Option<Arc<HashMap<u16, String>>> {
-        self.namespace_codes_fallback.clone()
+    /// The table this view spells namespace codes from.
+    pub fn namespaces(&self) -> &Arc<NamespaceTable> {
+        &self.namespaces
     }
 
     /// A provisional triple-term handle's term, from dictionary novelty;
@@ -5264,13 +5224,9 @@ impl TermView {
     }
 
     pub fn namespace_prefix(&self, ns_code: u16) -> io::Result<String> {
-        match self.store.namespace_prefix(ns_code) {
-            Ok(prefix) => Ok(prefix),
-            Err(err) => self
-                .namespace_codes_fallback
-                .as_ref()
-                .and_then(|codes| codes.get(&ns_code).cloned())
-                .ok_or(err),
+        match self.namespaces.prefix(ns_code) {
+            Some(prefix) => Ok(prefix.to_owned()),
+            None => self.store.namespace_prefix(ns_code),
         }
     }
 
@@ -5400,42 +5356,27 @@ async fn build_dictionary_set(
         None => None,
     };
 
-    // Namespace codes: shared with the previous store when it already holds
-    // every entry of the root's table. Codes are never reassigned within a
-    // ledger, and the previous store's extras (codes the snapshot augmented
-    // it with after its root) are exactly what `augment_namespace_codes`
-    // would add back after this load, so the shared table ends up identical
-    // to a rebuilt one. A publish rarely adds a namespace, so this is the
-    // common case.
-    let carried = prev.filter(|p| {
-        root.namespace_codes
-            .iter()
-            .all(|(code, prefix)| p.namespace_codes.get(code) == Some(prefix))
-    });
-    let (namespace_codes, namespace_reverse, prefix_trie) = match carried {
-        Some(p) => (
-            Arc::clone(&p.namespace_codes),
-            Arc::clone(&p.namespace_reverse),
-            Arc::clone(&p.prefix_trie),
-        ),
-        None => {
-            let namespace_codes: HashMap<u16, String> = root
-                .namespace_codes
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect();
-            let namespace_reverse: HashMap<String, u16> = namespace_codes
-                .iter()
-                .map(|(&code, prefix)| (prefix.clone(), code))
-                .collect();
-            let prefix_trie = PrefixTrie::from_namespace_codes(&namespace_codes);
-            (
-                Arc::new(namespace_codes),
-                Arc::new(namespace_reverse),
-                Arc::new(prefix_trie),
-            )
-        }
-    };
+    // Shared with the previous store when its table already holds every
+    // entry of the root's. Codes are never reassigned within a ledger, and
+    // the previous store's extras are the snapshot's, which this store
+    // adopts after the load. A publish rarely adds a namespace, so this is
+    // the common case.
+    let namespaces = prev
+        .map(|p| &p.namespaces)
+        .filter(|held| {
+            held.split_mode() == root.ns_split_mode
+                && root
+                    .namespace_codes
+                    .iter()
+                    .all(|(&code, prefix)| held.prefix(code) == Some(prefix))
+        })
+        .map(Arc::clone)
+        .unwrap_or_else(|| {
+            Arc::new(NamespaceTable::from_code_map(
+                &root.namespace_codes,
+                root.ns_split_mode,
+            ))
+        });
 
     // Language tags.
     let mut language_tags = LanguageTagDict::new();
@@ -5453,14 +5394,7 @@ async fn build_dictionary_set(
     let dt_sids: Vec<Sid> = root
         .datatype_iris
         .iter()
-        .map(|iri| {
-            encode_registered(
-                iri,
-                root.ns_split_mode,
-                |prefix| namespace_reverse.get(prefix).copied(),
-                || table_full(&namespace_codes),
-            )
-        })
+        .map(|iri| namespaces.encode_iri(iri))
         .collect();
 
     // Graph IRIs → GraphId (1-based).
@@ -5505,9 +5439,7 @@ async fn build_dictionary_set(
         term_dict,
         subject_count,
         string_count: root.string_watermark,
-        namespace_codes,
-        namespace_reverse,
-        prefix_trie,
+        namespaces,
         language_tags,
         dt_sids,
     })
@@ -5815,6 +5747,141 @@ impl super::leaf_access::RangeReadFetcher for LocalSourceFetcher {
 pub(crate) mod tests {
     use super::*;
 
+    /// The gate on a single-flight load that cannot finish until another
+    /// task runs: the leader's load [`passes`](Self::pass) it, and the
+    /// helper of [`lead_and_wait_beside_a_lifo_task`] opens it.
+    #[derive(Debug, Default)]
+    pub(crate) struct Gate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        /// Report that the load started, then wait to be let through.
+        pub(crate) async fn pass(&self) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// A remote content store whose every `get` passes `gate` first. It holds
+    /// nothing locally, so each read is a remote fetch.
+    #[derive(Debug, Default)]
+    pub(crate) struct GatedStore {
+        pub(crate) inner: fluree_db_core::MemoryContentStore,
+        pub(crate) gate: Arc<Gate>,
+    }
+
+    #[async_trait::async_trait]
+    impl fluree_db_core::ContentStore for GatedStore {
+        async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+            self.inner.has(id).await
+        }
+        async fn get(&self, id: &ContentId) -> fluree_db_core::Result<ContentBytes> {
+            self.gate.pass().await;
+            self.inner.get(id).await
+        }
+        async fn put(
+            &self,
+            kind: fluree_db_core::ContentKind,
+            bytes: &[u8],
+        ) -> fluree_db_core::Result<ContentId> {
+            self.inner.put(kind, bytes).await
+        }
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+            self.inner.put_with_id(id, bytes).await
+        }
+        async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+            self.inner.release(id).await
+        }
+        fn get_local(&self, _id: &ContentId) -> fluree_db_core::Result<Option<ContentBytes>> {
+            Ok(None)
+        }
+    }
+
+    /// Regression harness for a waiter on a single-flight load stranding
+    /// its worker's LIFO task. `lead` and `wait` are first calls on one cold
+    /// cell whose load passes `gate`. On a 2-worker runtime, `lead` starts
+    /// the load; then `wait` wakes the helper that opens `gate`, landing it
+    /// in its own worker's LIFO slot, and blocks on the same cell before
+    /// yielding. A waiter that parks its worker outright leaves the helper
+    /// unstealable: the load never finishes, both calls hang, and the other
+    /// worker sits idle. Returns both calls' results; a watchdog turns a
+    /// hang into a failure.
+    pub(crate) fn lead_and_wait_beside_a_lifo_task<T: Send + 'static>(
+        gate: Arc<Gate>,
+        lead: impl FnOnce() -> T + Send + 'static,
+        wait: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, T) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let found = rt.block_on(async move {
+                let (wake, mut woken) = tokio::sync::mpsc::unbounded_channel::<()>();
+                let helper = {
+                    let gate = Arc::clone(&gate);
+                    tokio::spawn(async move {
+                        woken.recv().await;
+                        gate.release.notify_one();
+                    })
+                };
+                // Let the helper reach its `recv` first, so the wake below
+                // is what schedules it.
+                tokio::task::yield_now().await;
+                let leader = tokio::spawn(async move { lead() });
+                gate.started.notified().await;
+                let waiter = tokio::spawn(async move {
+                    wake.send(()).unwrap();
+                    wait()
+                });
+                let (a, b, _) = tokio::join!(leader, waiter, helper);
+                (a.unwrap(), b.unwrap())
+            });
+            let _ = tx.send(found);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "a waiter on a single-flight load stranded its worker's LIFO task, \
+                     and the leader's load never finished (regression)"
+                )
+            })
+    }
+
+    /// A caller waiting on another's decode of the value tables leaves the
+    /// task in its worker's LIFO slot free to run, when the decode's
+    /// dictionary reads need it (see [`lead_and_wait_beside_a_lifo_task`]).
+    #[test]
+    fn a_waiter_on_the_value_table_decode_does_not_strand_its_workers_lifo_task() {
+        use fluree_db_core::ContentKind;
+        let store = Arc::new(BinaryIndexStore::empty());
+        let root = ContentId::new(ContentKind::IndexRoot, b"root-a");
+        let gate = Arc::new(Gate::default());
+        let leader = {
+            let (store, root, gate) = (Arc::clone(&store), root.clone(), Arc::clone(&gate));
+            move || {
+                store.decoded_value_counts(&root, || {
+                    run_sync_on_runtime(async move {
+                        gate.pass().await;
+                        Ok(())
+                    })
+                    .ok()
+                    .map(|()| Arc::new(ValueCountsByPredicate::new()))
+                })
+            }
+        };
+        let waiter = {
+            let store = Arc::clone(&store);
+            move || store.decoded_value_counts(&root, || panic!("decoded twice"))
+        };
+        let (a, b) = lead_and_wait_beside_a_lifo_task(gate, leader, waiter);
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+    }
+
     /// A store decodes its root's value tables once, and another root's
     /// each time without keeping them.
     #[test]
@@ -6089,6 +6156,44 @@ pub(crate) mod tests {
         );
         assert!(tables.iter().all(|t| Arc::ptr_eq(t, &tables[0])));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A caller waiting on another's build of an identity table leaves the
+    /// task in its worker's LIFO slot free to run, when the build's remote
+    /// shard reads need it (see [`lead_and_wait_beside_a_lifo_task`]).
+    #[test]
+    fn a_waiter_on_an_identity_table_build_does_not_strand_its_workers_lifo_task() {
+        let cs = Arc::new(GatedStore::default());
+        let shards = vec![vec![vec![1.0, 0.0], vec![0.5, 0.5]]];
+        let cache = Arc::new(LeafletCache::with_max_bytes(10 * 1024 * 1024));
+        let (arena, _) = vector_arena_in(
+            Arc::clone(&cs) as Arc<dyn fluree_db_core::ContentStore>,
+            2,
+            2,
+            &shards,
+            cache,
+        );
+        let store = Arc::new(store_with_vector_arenas(vec![(0, 7, arena)]));
+        let build = |store: Arc<BinaryIndexStore>| {
+            move || {
+                store
+                    .vector_identity(0, 7, &fluree_db_core::QueryCancellation::disabled())
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let (a, b) = lead_and_wait_beside_a_lifo_task(
+            Arc::clone(&cs.gate),
+            build(Arc::clone(&store)),
+            build(Arc::clone(&store)),
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(
+            store
+                .identity_builds
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     /// With the identity table built, keying a vector reads no shard: every
@@ -6735,6 +6840,15 @@ pub(crate) mod tests {
     /// Delegates to the production [`BinaryIndexStore::empty`] and re-attaches
     /// the CAS handle plus the `max_t` these tests assume, so there is one
     /// definition of "field-complete and empty" to keep current.
+    fn table<const N: usize>(codes: [(u16, &str); N]) -> Arc<NamespaceTable> {
+        let codes: HashMap<u16, String> =
+            codes.into_iter().map(|(c, p)| (c, p.to_string())).collect();
+        Arc::new(NamespaceTable::from_code_map(
+            &codes,
+            NsSplitMode::MostGranular,
+        ))
+    }
+
     pub(crate) fn empty_store(cs: Arc<dyn ContentStore>) -> BinaryIndexStore {
         let mut store = BinaryIndexStore::empty();
         #[cfg(any(target_arch = "wasm32", feature = "residency"))]
@@ -8273,9 +8387,9 @@ pub(crate) mod tests {
         const EX: u16 = 100;
         // Registered, but its subject's IRI splits under a prefix that is not.
         const EX_A: u16 = 101;
-        // Same prefix as EX; the reverse map names EX for it.
+        // Same prefix as EX, which is the code the prefix encodes under.
         const DUP: u16 = 102;
-        // Its IRI's canonical prefix maps back to it, with another suffix.
+        // A prefix that is not its IRI's canonical one.
         const EX_C: u16 = 103;
         let subjects: [(u16, &str); 6] = [
             (EX, "alice"),
@@ -8287,19 +8401,13 @@ pub(crate) mod tests {
         ];
 
         let mut store = empty_store(Arc::new(MemoryContentStore::new()));
-        store.set_ns_split_mode(NsSplitMode::MostGranular);
         // Full-IRI namespaces have no prefix, as in a real store.
-        store.dicts_mut().namespace_codes = Arc::new(HashMap::from([
-            (EX, "https://example.org/".to_string()),
-            (EX_A, "https://example.org/a/".to_string()),
-            (DUP, "https://example.org/".to_string()),
-            (EX_C, "https://example.org/c".to_string()),
-        ]));
-        store.dicts_mut().namespace_reverse = Arc::new(HashMap::from([
-            ("https://example.org/".to_string(), EX),
-            ("https://example.org/a/".to_string(), EX_A),
-            ("https://example.org/c/".to_string(), EX_C),
-        ]));
+        store.dicts_mut().namespaces = table([
+            (EX, "https://example.org/"),
+            (EX_A, "https://example.org/a/"),
+            (DUP, "https://example.org/"),
+            (EX_C, "https://example.org/c"),
+        ]);
         let mut reverse = Vec::new();
         for (ns_code, suffix) in subjects {
             store.dicts_mut().subject_forward_packs.insert(
@@ -8357,12 +8465,8 @@ pub(crate) mod tests {
         const VENDORS_PREFIX: &str = "http://vendors.example/v/";
         for (twin_ns, twin_suffix) in [(namespaces::EMPTY, IRI), (VENDORS, "1")] {
             let mut store = empty_store(Arc::new(MemoryContentStore::new()));
-            store.set_ns_split_mode(NsSplitMode::MostGranular);
             if twin_ns == VENDORS {
-                store.dicts_mut().namespace_codes =
-                    Arc::new(HashMap::from([(VENDORS, VENDORS_PREFIX.to_string())]));
-                store.dicts_mut().namespace_reverse =
-                    Arc::new(HashMap::from([(VENDORS_PREFIX.to_string(), VENDORS)]));
+                store.dicts_mut().namespaces = table([(VENDORS, VENDORS_PREFIX)]);
             }
             let mut reverse = Vec::new();
             for (ns_code, suffix) in [(twin_ns, twin_suffix), (namespaces::OVERFLOW, IRI)] {
@@ -8410,8 +8514,7 @@ pub(crate) mod tests {
         use fluree_db_core::tracking::{Tracker, TrackingOptions};
 
         let mut store = empty_store(Arc::new(MemoryContentStore::new()));
-        store.dicts_mut().namespace_codes =
-            Arc::new(HashMap::from([(100, "https://example.org/".to_string())]));
+        store.dicts_mut().namespaces = table([(100, "https://example.org/")]);
         store.dicts_mut().subject_forward_packs.insert(
             100,
             ForwardPackReader::from_memory(vec![Arc::from(
@@ -8454,10 +8557,10 @@ pub(crate) mod tests {
 
         for initialized in [true, false] {
             let mut store = empty_store(Arc::new(MemoryContentStore::new()));
-            store.dicts_mut().namespace_codes = Arc::new(HashMap::from([
-                (100, "https://example.org/".to_string()),
-                (namespaces::BLANK_NODE, "_:".to_string()),
-            ]));
+            store.dicts_mut().namespaces = table([
+                (100, "https://example.org/"),
+                (namespaces::BLANK_NODE, "_:"),
+            ]);
             let mut dn = if initialized {
                 DictNovelty::with_watermarks(vec![], 0)
             } else {
@@ -8468,10 +8571,7 @@ pub(crate) mod tests {
             let new_namespace = dn.subjects.assign_or_lookup(101, "product");
             let unknown = dn.subjects.assign_or_lookup(102, "product");
             let view = BinaryGraphView::with_novelty(Arc::new(store), 0, Some(Arc::new(dn)))
-                .with_namespace_codes_fallback(Some(Arc::new(HashMap::from([(
-                    101,
-                    "https://new.example.org/".to_string(),
-                )]))));
+                .with_namespaces(table([(101, "https://new.example.org/")]));
             assert_eq!(
                 view.resolve_subject_iri(ordinary).unwrap(),
                 "https://example.org/product"
@@ -8531,9 +8631,7 @@ pub(crate) mod tests {
         let whole = "https://example.org/whole";
         let split = "https://example.org/split";
         let mut store = empty_store(Arc::new(MemoryContentStore::new()));
-        store.set_ns_split_mode(NsSplitMode::MostGranular);
-        store.dicts_mut().namespace_codes = Arc::new(HashMap::from([(EX, prefix.to_string())]));
-        store.dicts_mut().namespace_reverse = Arc::new(HashMap::from([(prefix.to_string(), EX)]));
+        store.dicts_mut().namespaces = table([(EX, prefix)]);
         let whole_id = SubjectId::new(namespaces::OVERFLOW, 7).as_u64();
         let split_id = SubjectId::new(EX, 8).as_u64();
         let mut entries = vec![

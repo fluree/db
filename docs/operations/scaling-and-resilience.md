@@ -168,7 +168,9 @@ Plan and monitor these layers independently:
 - **Shared content store:** required for commit and index objects; protect it
   with the storage provider's durability, versioning, and replication features.
 - **Nameservice or Raft state:** contains authoritative heads and must be part of
-  the backup and disaster-recovery plan.
+  the backup and disaster-recovery plan. On a Raft cluster, `fluree backup` copies
+  it together with the objects it names; see
+  [Backup and restore](raft-clusters.md#backup-and-restore).
 - **Index storage:** performance-critical but rebuildable from canonical
   commits.
 

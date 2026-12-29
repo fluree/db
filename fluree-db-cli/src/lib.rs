@@ -210,6 +210,9 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
         #[cfg(feature = "server")]
         Commands::Cluster { action } => commands::cluster::run(action).await,
 
+        #[cfg(feature = "server")]
+        Commands::Backup { action } => commands::backup::run(action).await,
+
         Commands::Encryption { action } => commands::encryption::run(action, config_path).await,
 
         Commands::Drop {
@@ -252,7 +255,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::insert::run(
                 &args,
                 ledger.as_deref(),
@@ -275,7 +282,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::update::run(
                 &args,
                 ledger.as_deref(),
@@ -321,7 +332,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::upsert::run(
                 &args,
                 ledger.as_deref(),
@@ -348,7 +363,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::graph_sync::run(commands::graph_sync::SyncArgs {
                 args: &args,
                 ledger: ledger.as_deref(),
@@ -390,7 +409,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             max_fuel,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::query::run(
                 &args,
                 ledger.as_deref(),
@@ -430,7 +453,11 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             remote,
             policy,
         } => {
+            // Read and parse the policy flags once, before any route is
+            // chosen: every route consumes this value.
+            let policy = policy.resolve().map_err(error::CliError::Usage)?;
             let fluree_dir = config::require_fluree_dir_or_global(config_path)?;
+            let policy = policy.with_stored_prefixes(fluree_dir.data_dir());
             commands::multi_query::run(
                 &args,
                 expr.as_deref(),
@@ -829,7 +856,7 @@ pub async fn run(cli: Cli) -> error::CliResult<()> {
             commands::model::run(&action, &fluree_dir).await
         }
 
-        // Reads files only: no project, no ledger.
+        Commands::Api { action } => commands::api::run(action, config_path).await,
         Commands::Ontology { action } => commands::ontology::run(action),
         Commands::Catalog { action } => commands::ontology::run_catalog(action),
 

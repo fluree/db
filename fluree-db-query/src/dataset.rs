@@ -48,6 +48,52 @@ pub enum MemberKind {
     GraphSource,
 }
 
+/// The view policy a dataset member is read under.
+///
+/// Each state has one meaning, which the execution context resolves the same
+/// way at any `GRAPH` scope depth (`ExecutionContext::member_policy`), so no
+/// reader decides for itself what a member without an enforcer reads under.
+#[derive(Clone, Default)]
+pub enum MemberPolicy {
+    /// The query's own policy: the one the query was built with, never an
+    /// enclosing `GRAPH` scope's. What a member a caller adds without deciding
+    /// its policy reads under ([`GraphRef::new`]).
+    #[default]
+    Inherit,
+    /// This enforcer, built for the member.
+    Own(Arc<QueryPolicyEnforcer>),
+    /// No view policy governs the member: it is read unfiltered, whatever
+    /// policy the query or an enclosing scope runs under. For a builder that
+    /// applied the member's governance and found no policy.
+    Unrestricted,
+}
+
+impl MemberPolicy {
+    /// A member whose governance its builder applied: its enforcer, or
+    /// [`Unrestricted`](Self::Unrestricted) when that found none.
+    pub fn governed(enforcer: Option<Arc<QueryPolicyEnforcer>>) -> Self {
+        enforcer.map_or(Self::Unrestricted, Self::Own)
+    }
+
+    /// The member's own enforcer, if it has one.
+    pub fn own(&self) -> Option<&Arc<QueryPolicyEnforcer>> {
+        match self {
+            Self::Own(enforcer) => Some(enforcer),
+            Self::Inherit | Self::Unrestricted => None,
+        }
+    }
+}
+
+impl fmt::Debug for MemberPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inherit => f.write_str("Inherit"),
+            Self::Own(enforcer) => write!(f, "Own(root: {})", enforcer.is_root()),
+            Self::Unrestricted => f.write_str("Unrestricted"),
+        }
+    }
+}
+
 /// Reference to a single graph view (borrowed, for execution)
 ///
 /// Contains all the information needed to scan a single graph:
@@ -81,12 +127,9 @@ pub struct GraphRef<'a> {
     /// which ledger a SID came from. This enables correct re-encoding when
     /// joining across ledgers with different namespace tables.
     pub ledger_id: Arc<str>,
-    /// Optional per-graph policy enforcer
-    ///
-    /// When present, this graph's data is filtered by the enforcer's policy.
-    /// Enables per-graph policy in datasets (e.g., different policies for
-    /// different named graphs).
-    pub policy_enforcer: Option<Arc<QueryPolicyEnforcer>>,
+    /// The view policy this graph is read under ([`MemberPolicy`]), so the
+    /// members of one dataset can each carry their own.
+    pub policy: MemberPolicy,
     /// What this graph reads, when the caller that loaded it knows.
     pub kind: MemberKind,
 }
@@ -113,7 +156,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: ledger_id.into(),
-            policy_enforcer: None,
+            policy: MemberPolicy::Inherit,
             kind: MemberKind::Unclassified,
         }
     }
@@ -141,7 +184,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: ledger_id.into(),
-            policy_enforcer: Some(policy_enforcer),
+            policy: MemberPolicy::Own(policy_enforcer),
             kind: MemberKind::Unclassified,
         }
     }
@@ -160,7 +203,7 @@ impl<'a> GraphRef<'a> {
             overlay,
             to_t,
             ledger_id: Arc::from(snapshot.ledger_id.as_str()),
-            policy_enforcer: None,
+            policy: MemberPolicy::Inherit,
             kind: MemberKind::Unclassified,
         }
     }
@@ -171,12 +214,17 @@ impl<'a> GraphRef<'a> {
         self
     }
 
-    /// Check if this graph has a policy enforcer attached
+    /// Record the view policy this graph is read under (see [`MemberPolicy`]).
+    pub fn with_member_policy(mut self, policy: MemberPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Whether this graph carries a non-root view policy of its own. A member
+    /// that inherits the query's policy answers no: the query's own enforcer
+    /// reports that one.
     pub fn has_policy(&self) -> bool {
-        self.policy_enforcer
-            .as_ref()
-            .map(|e| !e.is_root())
-            .unwrap_or(false)
+        self.policy.own().is_some_and(|e| !e.is_root())
     }
 }
 
@@ -187,7 +235,7 @@ impl fmt::Debug for GraphRef<'_> {
             .field("overlay", &"<dyn OverlayProvider>")
             .field("to_t", &self.to_t)
             .field("ledger_id", &self.ledger_id)
-            .field("has_policy", &self.policy_enforcer.is_some())
+            .field("policy", &self.policy)
             .field("kind", &self.kind)
             .finish()
     }
@@ -220,6 +268,43 @@ pub struct DataSet<'a> {
     /// Reads any other name as one of the above
     /// ([`DataSet::with_name_resolver`]).
     name_resolver: Option<GraphNameResolver<'a>>,
+    /// The ledgers of the graphs above, kept as they are added: a `BIND` asks
+    /// [`Self::spans_multiple_ledgers`] per row.
+    ledgers: LedgerOrder,
+}
+
+/// A ledger of a dataset, as its place in the dataset's [`LedgerOrder`]: a
+/// binding carries it for the price of an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeLedger(u16);
+
+/// The distinct ledgers of a dataset in id order, which is the same whatever
+/// order its graphs were added in: the executor writes a [`HomeLedger`] by it
+/// and the formatter reads one back.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerOrder(Vec<Arc<str>>);
+
+impl LedgerOrder {
+    /// Add `ledger_id`, if it is not here yet.
+    pub fn add(&mut self, ledger_id: &Arc<str>) {
+        if let Err(at) = self.0.binary_search(ledger_id) {
+            self.0.insert(at, Arc::clone(ledger_id));
+        }
+    }
+
+    /// `ledger_id`'s place, or `None` for a ledger the dataset does not hold.
+    pub fn home(&self, ledger_id: &str) -> Option<HomeLedger> {
+        let at = self
+            .0
+            .binary_search_by(|l| l.as_ref().cmp(ledger_id))
+            .ok()?;
+        u16::try_from(at).ok().map(HomeLedger)
+    }
+
+    /// The ledger at `home`.
+    pub fn ledger(&self, home: HomeLedger) -> Option<&Arc<str>> {
+        self.0.get(usize::from(home.0))
+    }
 }
 
 /// Reads a `GRAPH` name no member is keyed by as the key of the member it
@@ -249,7 +334,13 @@ impl<'a> DataSet<'a> {
             named_graph_aliases: HashMap::new(),
             explicit: true,
             name_resolver: None,
+            ledgers: LedgerOrder::default(),
         }
+    }
+
+    /// The ledgers this dataset's graphs belong to.
+    pub fn ledgers(&self) -> &LedgerOrder {
+        &self.ledgers
     }
 
     /// Mark this dataset as one the query did not name: a ledger's union
@@ -282,12 +373,14 @@ impl<'a> DataSet<'a> {
 
     /// Add a default graph
     pub fn with_default_graph(mut self, graph: GraphRef<'a>) -> Self {
+        self.ledgers.add(&graph.ledger_id);
         self.default_graphs.push(graph);
         self
     }
 
     /// Add a named graph
     pub fn with_named_graph(mut self, iri: impl Into<Arc<str>>, graph: GraphRef<'a>) -> Self {
+        self.ledgers.add(&graph.ledger_id);
         self.named_graphs.insert(iri.into(), graph);
         self
     }
@@ -395,8 +488,10 @@ impl<'a> DataSet<'a> {
                 && graph.to_t == to_t;
             // A graph that reads derived facts judges class policies by
             // its subjects' reasoned classes.
-            let policy_enforcer = match &graph.policy_enforcer {
-                Some(enforcer) if matches => Some(Arc::new(enforcer.for_reasoned_view())),
+            let policy = match &graph.policy {
+                MemberPolicy::Own(enforcer) if matches => {
+                    MemberPolicy::Own(Arc::new(enforcer.for_reasoned_view()))
+                }
                 other => other.clone(),
             };
             GraphRef {
@@ -405,7 +500,7 @@ impl<'a> DataSet<'a> {
                 overlay: if matches { overlay } else { graph.overlay },
                 to_t: graph.to_t,
                 ledger_id: Arc::clone(&graph.ledger_id),
-                policy_enforcer,
+                policy,
                 kind: graph.kind,
             }
         };
@@ -422,6 +517,7 @@ impl<'a> DataSet<'a> {
                 .map(|(iri, g)| (Arc::clone(iri), patch(g)))
                 .collect(),
             explicit: self.explicit,
+            ledgers: self.ledgers.clone(),
             name_resolver: self.name_resolver.as_ref().map(|resolver| {
                 let resolve: Arc<ResolveGraphName<'b>> = resolver.0.clone();
                 GraphNameResolver(resolve)
@@ -480,15 +576,7 @@ impl<'a> DataSet<'a> {
     /// stamp inner results with their home ledger so the formatter decodes
     /// SIDs against the correct namespace table.
     pub fn spans_multiple_ledgers(&self) -> bool {
-        let mut first: Option<&str> = None;
-        for graph in self.default_graphs.iter().chain(self.named_graphs.values()) {
-            match first {
-                None => first = Some(graph.ledger_id.as_ref()),
-                Some(f) if f != graph.ledger_id.as_ref() => return true,
-                _ => {}
-            }
-        }
-        false
+        self.ledgers.0.len() > 1
     }
 
     /// The member a SERVICE naming `ledger_id` reads, chosen the same way on
@@ -532,14 +620,12 @@ impl<'a> DataSet<'a> {
     ///
     /// # Invariant
     ///
-    /// Ledger IDs should be unique within a dataset. If multiple graphs
-    /// have the same ledger ID, this method returns the first match
-    /// (checking default graphs before named graphs). This could lead to
-    /// incorrect encoding/decoding if the invariant is violated.
-    ///
-    /// The dataset construction code should ensure uniqueness, or the caller
-    /// should be aware that duplicate addresses may cause ambiguous behavior.
-    /// A SERVICE reads [`DataSet::service_member`] instead.
+    /// A dataset can hold one ledger several times: several of its graphs,
+    /// or the ledger at several times. Any of them answers for its encoding,
+    /// provided they share one namespace table, as the members of a
+    /// `DataSetDb` (fluree-db-api) do.
+    /// The entry returned says nothing about which `t` to read: a SERVICE
+    /// reads [`DataSet::service_member`] instead.
     pub fn find_by_ledger_id(&self, ledger_id: &str) -> Option<&GraphRef<'a>> {
         // Check default graphs first
         self.default_graphs

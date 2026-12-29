@@ -610,7 +610,16 @@ For JSON-LD requests (`POST /query/*`, `POST /insert/*`, `POST /upsert/*`,
 injects each field into the request body's `opts` object using the same names
 (`opts.identity`, `opts.policy-class` as a JSON array, `opts.policy`,
 `opts.policy-values` as an object, `opts.default-allow` as a bool). Servers
-should treat header values as defaults that body values override.
+should treat header values as defaults that body values override. The CLI never
+sends a flag that disagrees with the body: before any request, it refuses a
+flag that names a policy option the body's `opts` (or a SPARQL body's
+`# PRAGMA` lines) name with a different value, so the headers and the body
+always agree.
+
+The flags ride on the ledger-scoped endpoints (`/query/*ledger`, its streaming
+and explain twins) and on the connection-scoped `POST /query` alike: a query
+whose `FROM` / `from` names another ledger, or that runs with `--connection`,
+carries them the same way.
 
 For SPARQL requests (`Content-Type: application/sparql-query`,
 `application/sparql-update`), the CLI sends headers only. A SPARQL body can also
@@ -756,6 +765,17 @@ across JSON-LD and SPARQL. Servers should accept either.
    | `x-fdb-time` | tracker.time | duration string, e.g. `"12.34ms"` |
    | `x-fdb-policy` | tracker.policy | base64-encoded JSON object |
    | `x-fdb-policy-enforcement` | tracker.policy_enforcement | JSON object (omitted when unenforced) |
+   | `x-fdb-reasoning` | tracker.reasoning | JSON object (only when a reasoning mode ran); `"capped": true` means the answer may be incomplete |
+
+5. **A tracked request for a text format** (`--format csv` / `tsv`, sent as
+   `Accept: text/csv` / `text/tab-separated-values` with a SPARQL or JSON-LD
+   query to `POST /query/{ledger}`) gets the body an
+   untracked request gets, with the tally in the headers above alone. The
+   CLI writes the body to stdout as it is and prints the tally on its
+   stderr footer, e.g. `(csv, 12.3ms, time 9.81ms, fuel 1.016)`, adding
+   `reasoning capped (facts): results may be incomplete` when
+   `x-fdb-reasoning` says the run was capped. A server that answers `406`
+   instead makes `--track` with `--format csv` / `tsv` fail.
 
 ### Reference behavior
 

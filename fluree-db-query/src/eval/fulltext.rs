@@ -290,7 +290,7 @@ fn get_or_build_delta(
         return None;
     }
     let overlay = ctx.overlay?;
-    let binary_store = ctx.binary_store.as_ref()?;
+    let binary_store = ctx.binary_store()?;
 
     // Resolve target predicate Sid for overlay filtering
     let pred_iri = binary_store.resolve_predicate_iri(p_id)?;
@@ -312,7 +312,7 @@ fn get_or_build_delta(
         Arc::new(build_novelty_delta(
             overlay,
             binary_store,
-            ctx.dict_novelty.as_deref(),
+            ctx.dict_novelty().map(Arc::as_ref),
             g_id,
             &target_p_sid,
             to_t,
@@ -541,8 +541,7 @@ fn get_or_prepare(
     let prepare = || {
         // Bucket's BCP-47 tag → analyzer; same choice that built the arena.
         let bucket_tag: String = ctx
-            .binary_store
-            .as_ref()
+            .binary_store()
             .and_then(|s| s.resolve_language_tag(lang_id))
             .unwrap_or_else(|| "en".to_string());
         let language = Language::from_bcp47(&bucket_tag);
@@ -560,7 +559,7 @@ fn get_or_prepare(
         return prepare();
     };
     let probe = RowProbe {
-        store_id: ctx.binary_store.as_ref().map_or(0, |s| s.store_id()),
+        store_id: ctx.binary_store().map_or(0, |s| s.store_id()),
         content_version,
         to_t: ctx.to_t,
         g_id,
@@ -665,20 +664,15 @@ pub fn eval_fulltext<R: RowAccess>(
                     // Resolve arena lang_id:
                     //   1. @fulltext datatype → English bucket only.
                     //   2. row lang_id if non-zero (rdf:langString)
-                    //   3. context english_lang_id fallback (untagged strings).
+                    //   3. the index's English lang id (untagged strings).
                     // Full resolution order with explicit-arg / config-derived
                     // language lands with the 3rd-arg fulltext() form (follow-up).
-                    let lookup_lang_id = if is_fulltext_dt {
-                        ctx.english_lang_id.unwrap_or(0)
-                    } else if *lang_id != 0 {
+                    let lookup_lang_id = if !is_fulltext_dt && *lang_id != 0 {
                         *lang_id
                     } else {
-                        ctx.english_lang_id.unwrap_or(0)
+                        ctx.fulltext_english_lang_id().unwrap_or(0)
                     };
-                    if let Some(arena) = ctx
-                        .fulltext_providers
-                        .and_then(|providers| providers.get(&(g_id, *p_id, lookup_lang_id)))
-                    {
+                    if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
                         let prepared =
                             get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
                         if prepared.terms.is_empty() {
@@ -773,16 +767,12 @@ pub fn eval_fulltext<R: RowAccess>(
                 //   3. untagged strings → English bucket.
                 let lookup_lang_id = match dtc.lang_tag() {
                     Some(tag) => ctx
-                        .binary_store
-                        .as_ref()
+                        .binary_store()
                         .and_then(|s| s.resolve_lang_id(tag))
                         .unwrap_or(0),
-                    None => ctx.english_lang_id.unwrap_or(0),
+                    None => ctx.fulltext_english_lang_id().unwrap_or(0),
                 };
-                if let Some(arena) = ctx
-                    .fulltext_providers
-                    .and_then(|providers| providers.get(&(g_id, *p_id, lookup_lang_id)))
-                {
+                if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
                     let prepared =
                         get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
                     if prepared.terms.is_empty() {
@@ -794,10 +784,9 @@ pub fn eval_fulltext<R: RowAccess>(
                     // score from the precomputed BoW instead of re-analyzing
                     // the document text per row.
                     if let Some(bow) = ctx
-                        .binary_store
-                        .as_ref()
+                        .binary_store()
                         .and_then(|store| {
-                            resolve_string_id(store, ctx.dict_novelty.as_deref(), text)
+                            resolve_string_id(store, ctx.dict_novelty().map(Arc::as_ref), text)
                         })
                         .and_then(|string_id| arena.doc_bow(string_id))
                     {

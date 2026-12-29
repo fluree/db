@@ -243,7 +243,7 @@ fn build_exists_semijoin_cache(
     };
     // Every scope arm reads this store: `index_scope` admits a member only
     // when it is read through the context's store.
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return Ok(None);
     };
 
@@ -493,7 +493,7 @@ fn try_eval_simple_exists_semijoin(
     ctx: &ExecutionContext<'_>,
     cache: &ExistsSemijoinCache,
 ) -> Result<Option<bool>> {
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return Ok(None);
     };
     if patterns.len() != 1 {

@@ -127,8 +127,8 @@ fluree query '{
     ["optional", {"@id": "?p", "ex:salary": "?salary"}]
   ],
   "opts": {
-    "identity": "ex:aliceIdentity",
-    "policy-class": ["ex:CorpPolicy"],
+    "identity": "http://example.org/aliceIdentity",
+    "policy-class": ["http://example.org/CorpPolicy"],
     "default-allow": false
   }
 }'
@@ -138,7 +138,7 @@ Alice sees every name but no salaries — the required policy denies `ex:salary`
 
 **As Bob (manager in platform)**:
 
-Same query, but `"identity": "ex:bobIdentity"`. Bob sees salaries for Alice and Bob (same department) but Carol's salary stays hidden — different department.
+Same query, but `"identity": "http://example.org/bobIdentity"`. Bob sees salaries for Alice and Bob (same department) but Carol's salary stays hidden — different department.
 
 ## Inline policies (no insert needed)
 
@@ -301,8 +301,8 @@ curl -X POST 'http://localhost:8090/v1/fluree/query?ledger=mydb:main' \
     "select": "?name",
     "where": [{"@id": "?p", "schema:name": "?name"}],
     "opts": {
-      "identity": "ex:aliceIdentity",
-      "policy-class": ["ex:CorpPolicy"],
+      "identity": "http://example.org/aliceIdentity",
+      "policy-class": ["http://example.org/CorpPolicy"],
       "default-allow": false
     }
   }'

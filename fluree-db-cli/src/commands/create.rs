@@ -4,6 +4,7 @@ use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use crate::remote_client::RemoteLedgerClient;
 use fluree_db_api::server_defaults::FlureeDir;
+use fluree_db_api::RdfInput;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -633,9 +634,15 @@ pub async fn run(
 
                     let graph = fluree.graph(ledger);
                     let txn = graph.transact();
-                    let result = match detect::WriteBody::new(format, &content)? {
+                    let result = match detect::WriteBody::read(format, content)? {
                         detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
-                        detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+                        detect::WriteBody::Rdf { text, syntax } => {
+                            let input = RdfInput {
+                                text: &text,
+                                syntax,
+                            };
+                            txn.insert_rdf(input).commit().await?
+                        }
                     };
 
                     config::write_active_ledger(dirs.data_dir(), ledger)?;

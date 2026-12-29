@@ -14,7 +14,8 @@
 //! - `{"type":"heartbeat","t_ms":N,"fuel":F?}` — emitted on a wall-clock timer
 //!   when no row has flowed recently; carries elapsed time and (when fuel is
 //!   tracked) the live running fuel total as a progress signal.
-//! - `{"type":"end","rows":N,...}` — success terminator.
+//! - `{"type":"end","rows":N,...}` — success terminator, with the tally
+//!   (`fuel`, `time`, `policy_enforcement`, `reasoning`) when tracked.
 //! - `{"type":"error","error":{...},"rows":N}` — failure terminator.
 //!
 //! Exactly one terminal record (`end` or `error`) is emitted, and never a row
@@ -51,8 +52,15 @@ pub fn heartbeat_record(elapsed_ms: u64, fuel: Option<f64>) -> String {
 }
 
 /// `end` record: success terminator carrying the final row count and, when
-/// tracked, the same `t`/`fuel`/`time`/`policy_enforcement` metadata the
-/// buffered endpoint reports.
+/// tracked, the same `t`/`fuel`/`time`/`policy_enforcement`/`reasoning`
+/// metadata the buffered endpoint reports.
+///
+/// `reasoning` is present when a reasoning mode ran, as in a buffered tracked
+/// response: `capped: true` says a reasoning budget cut materialization short,
+/// so the rows streamed may be missing entailments. A caller under a non-root
+/// view policy is given the trimmed block
+/// ([`fluree_db_core::ReasoningTally::for_restricted_view`]), as the buffered
+/// response gives it.
 ///
 /// `policy_enforcement` is present only when policy tracking was requested and
 /// a non-root policy context governed the query — the same presence rule the
@@ -65,6 +73,7 @@ pub fn end_record(
     fuel: Option<f64>,
     time: Option<&str>,
     policy_enforcement: Option<&fluree_db_core::PolicyEnforcement>,
+    reasoning: Option<&fluree_db_core::ReasoningTally>,
 ) -> String {
     let mut value = json!({ "type": "end", "rows": rows });
     if let Some(t) = t {
@@ -78,6 +87,9 @@ pub fn end_record(
     }
     if let Some(enforcement) = policy_enforcement {
         value["policy_enforcement"] = json!(enforcement);
+    }
+    if let Some(reasoning) = reasoning {
+        value["reasoning"] = json!(reasoning);
     }
     let mut line = value.to_string();
     line.push('\n');
@@ -133,14 +145,22 @@ mod tests {
 
     #[test]
     fn end_includes_only_tracked_fields() {
-        let v = parse(&end_record(50213, None, None, None, None));
+        let v = parse(&end_record(50213, None, None, None, None, None));
         assert_eq!(v["type"], "end");
         assert_eq!(v["rows"], 50213);
         assert!(v.get("t").is_none());
         assert!(v.get("fuel").is_none());
         assert!(v.get("policy_enforcement").is_none());
+        assert!(v.get("reasoning").is_none());
 
-        let v = parse(&end_record(3, Some(42), Some(1.01), Some("12.34ms"), None));
+        let v = parse(&end_record(
+            3,
+            Some(42),
+            Some(1.01),
+            Some("12.34ms"),
+            None,
+            None,
+        ));
         assert_eq!(v["t"], 42);
         assert_eq!(v["fuel"], 1.01);
         assert_eq!(v["time"], "12.34ms");
@@ -157,7 +177,14 @@ mod tests {
             unevaluable_policies: Vec::new(),
             undecidable_class_maps: Vec::new(),
         };
-        let v = parse(&end_record(0, Some(7), None, None, Some(&enforcement)));
+        let v = parse(&end_record(
+            0,
+            Some(7),
+            None,
+            None,
+            Some(&enforcement),
+            None,
+        ));
         assert_eq!(
             v["policy_enforcement"],
             json!({"enforced": true, "denies_all_data": true})

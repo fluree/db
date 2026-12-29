@@ -87,7 +87,7 @@ impl Operator for CountRowsOperator {
         // novelty was present (~50% of real queries). A binary store is still
         // required; without one the scan would take the range fallback, which
         // the generic `fallback` tree already covers identically.
-        if allow_cursor_fast_path(ctx) && ctx.binary_store.is_some() {
+        if allow_cursor_fast_path(ctx) && ctx.binary_store().is_some() {
             self.use_fallback = false;
             self.fast_child.open(ctx).await?;
         } else if let Some(fallback) = self.fallback.as_mut() {

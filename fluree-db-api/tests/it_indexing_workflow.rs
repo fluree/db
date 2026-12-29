@@ -1439,8 +1439,8 @@ async fn new_namespace_after_indexing_is_queryable() {
                 loaded
                     .snapshot
                     .namespaces()
-                    .values()
-                    .any(|p| p == "http://newprefix.org/"),
+                    .code("http://newprefix.org/")
+                    .is_some(),
                 "LedgerSnapshot namespace codes should include the new prefix from novelty"
             );
 

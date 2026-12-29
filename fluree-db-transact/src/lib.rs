@@ -37,6 +37,7 @@ pub mod commit_flakes;
 pub mod current_facts;
 pub mod datatype_limit;
 mod delete_witness;
+mod dense_ids;
 pub mod error;
 pub mod flake_sink;
 pub mod generate;

@@ -19,12 +19,16 @@ mod it_import_ndjson;
 mod it_import_ns_split_mode;
 #[path = "it_import_pooled_graphs.rs"]
 mod it_import_pooled_graphs;
+#[path = "it_import_prelude_namespaces.rs"]
+mod it_import_prelude_namespaces;
 #[path = "it_import_rdf_xml.rs"]
 mod it_import_rdf_xml;
 #[path = "it_import_remote.rs"]
 mod it_import_remote;
 #[path = "it_import_skolem.rs"]
 mod it_import_skolem;
+#[path = "it_import_spelled_out_lists.rs"]
+mod it_import_spelled_out_lists;
 #[path = "it_import_string_keyed_values.rs"]
 mod it_import_string_keyed_values;
 #[path = "it_import_turtle_star.rs"]

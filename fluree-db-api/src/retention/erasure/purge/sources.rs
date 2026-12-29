@@ -46,7 +46,8 @@ impl SourceCopy {
             GraphSourceType::R2rml
             | GraphSourceType::Iceberg
             | GraphSourceType::Sql
-            | GraphSourceType::Delta => Self::Nothing,
+            | GraphSourceType::Delta
+            | GraphSourceType::Api => Self::Nothing,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::context;
 use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult};
 use fluree_db_api::server_defaults::FlureeDir;
-use fluree_db_api::{Fluree, FlureeBuilder};
+use fluree_db_api::{Fluree, FlureeBuilder, RdfInput};
 use fluree_db_doc::gazetteer::{Gazetteer, GazetteerBuilder};
 use fluree_db_doc::model::{Model, ModelBuilder};
 use fluree_db_nameservice::{GraphSourceKind, GraphSourceType};
@@ -141,11 +141,17 @@ impl Opened {
                 let graph = fluree.graph(&alias);
                 let txn = graph.transact();
                 let format = file_format(path).unwrap_or(RdfFormat::JsonLd);
-                match detect::WriteBody::new(format, &content)
+                match detect::WriteBody::read(format, content)
                     .map_err(|e| CliError::Input(format!("{}: {e}", path.display())))?
                 {
                     detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
-                    detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+                    detect::WriteBody::Rdf { text, syntax } => {
+                        let input = RdfInput {
+                            text: &text,
+                            syntax,
+                        };
+                        txn.insert_rdf(input).commit().await?
+                    }
                 };
                 Ok(Self {
                     fluree,

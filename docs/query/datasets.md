@@ -174,6 +174,8 @@ WHERE {
 }
 ```
 
+Policy governs `txn-meta` reads like any other graph. Commit subjects have no class, so class grants don't reach them; see [Policy in queries → Commit metadata](../security/policy-in-queries.md#commit-metadata-txn-meta) for the grant that exposes the commit chain.
+
 ### User-Defined Named Graphs
 
 Fluree supports user-defined named graphs ingested via TriG format. These graphs are queryable using the structured `from` object syntax with a `graph` field.
@@ -348,7 +350,7 @@ Each graph source can have its own policy, enabling fine-grained access control 
 - `policy-class`: Policy class IRI or array of IRIs
 - `policy`: Inline policy JSON
 - `policy-values`: Policy parameter values
-- `default-allow`: Boolean (default: false). Governs access when no policies match. Ignored (forced false) if `identity` is specified but has no subject node in the ledger.
+- `default-allow`: Boolean (default: false). Governs access when no policies match. Applies as given, including when `identity` names an identity the ledger holds no facts about. `?$identity` binds to that identity either way.
 
 **Example:**
 
@@ -365,7 +367,7 @@ Each graph source can have its own policy, enabling fine-grained access control 
       "@id": "sensitive:main",
       "policy": {
         "identity": "did:fluree:alice",
-        "policy-class": ["ex:EmployeePolicy"],
+        "policy-class": ["http://example.org/EmployeePolicy"],
         "default-allow": false
       }
     }

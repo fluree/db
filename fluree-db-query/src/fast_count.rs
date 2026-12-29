@@ -53,7 +53,7 @@ pub fn count_rows_operator(
     FastPathOperator::new(
         out_var,
         move |ctx| {
-            let Some(store) = ctx.binary_store.as_ref() else {
+            let Some(store) = ctx.binary_store() else {
                 return Ok(None); // no binary store => general/filtered fallback
             };
             let pred_sid = normalize_pred_sid(store, &predicate)?;
@@ -203,7 +203,7 @@ pub fn count_rows_numeric_compare_operator(
             // O1: under a non-root view policy, keep the fast path when the scanned
             // predicate is provably uncovered. An uncovered default-deny predicate
             // is wholly hidden, so the count is 0.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 match cursor_fast_path_for_predicate(ctx, &pred_sid) {
                     PredicateFastPath::Decline => return Ok(None),
@@ -211,7 +211,7 @@ pub fn count_rows_numeric_compare_operator(
                     PredicateFastPath::Allow => {}
                 }
             }
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 if ctx.has_binary_store() && ctx.to_t >= store.max_t() {
                     let pred_sid = normalize_pred_sid(store, &predicate)?;
                     if let Some(count) = count_rows_for_predicate_numeric_compare_post(
@@ -232,7 +232,7 @@ pub fn count_rows_numeric_compare_operator(
             }
             // Overlay / time-travel lane: per-row compare over the merged cursor.
             // The O1 gate above already cleared single-ledger / no-from_t / policy.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 // Absent in base => COUNT is 0 only if also absent in novelty; a
                 // novelty-only predicate has no base id, so defer to the fallback.
@@ -286,14 +286,14 @@ pub fn sum_compare_as_count_operator(
             // uncovered. An uncovered default-deny predicate feeds the aggregate
             // *no rows* (empty SUM = identity 0) — defer to the fallback, which
             // emits that 0; this matches the absent/empty-input handling below.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 match cursor_fast_path_for_predicate(ctx, &pred_sid) {
                     PredicateFastPath::Decline | PredicateFastPath::Empty => return Ok(None),
                     PredicateFastPath::Allow => {}
                 }
             }
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 if ctx.has_binary_store() && ctx.to_t >= store.max_t() {
                     let pred_sid = normalize_pred_sid(store, &predicate)?;
                     if let Some(count) = count_rows_for_predicate_numeric_compare_post(
@@ -312,7 +312,7 @@ pub fn sum_compare_as_count_operator(
             // Overlay / time-travel lane: the merged cursor count gives both the
             // matches and the total rows. The O1 gate above already cleared
             // single-ledger / no-from_t / policy.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
                     return Ok(None);
@@ -1069,7 +1069,7 @@ pub fn count_rows_encoded_filters_operator(
             // O1: keep the fast path when the scanned predicate is provably
             // uncovered; an uncovered default-deny predicate has all rows hidden
             // => COUNT is 0.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &pattern.p)?;
                 match cursor_fast_path_for_predicate(ctx, &pred_sid) {
                     PredicateFastPath::Decline => return Ok(None),
@@ -1117,7 +1117,7 @@ pub fn count_rows_encoded_filters_operator(
             // Overlay / time-travel lane: apply the same encoded filters per row over
             // the merged cursor. A novelty-only predicate has no base id => defer.
             // The O1 gate above already cleared single-ledger / no-from_t / policy.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &pattern.p)?;
                 let Some(p_id) = store.sid_to_p_id(&pred_sid) else {
                     return Ok(None);
@@ -1210,7 +1210,7 @@ pub fn count_rows_lang_filter_operator(
             // O1: keep the fast path when the scanned predicate is provably
             // uncovered; an uncovered default-deny predicate has all rows hidden
             // => COUNT is 0.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 match cursor_fast_path_for_predicate(ctx, &pred_sid) {
                     PredicateFastPath::Decline => return Ok(None),
@@ -1244,7 +1244,7 @@ pub fn count_rows_lang_filter_operator(
             // lang-string type. A predicate or lang present only in novelty has no
             // base id, so defer to the fallback (it handles novelty-only terms).
             // The O1 gate above already cleared single-ledger / no-from_t / policy.
-            if let Some(store) = ctx.binary_store.as_ref() {
+            if let Some(store) = ctx.binary_store() {
                 let pred_sid = normalize_pred_sid(store, &predicate)?;
                 let (Some(p_id), Some(lang_id)) = (
                     store.sid_to_p_id(&pred_sid),

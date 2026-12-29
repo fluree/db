@@ -3952,9 +3952,9 @@ async fn shacl_pattern_on_iri_values() {
         .unwrap_err();
     assert_shacl_violation(err, "does not match pattern");
 
-    // An IRI whose namespace is first seen in this very transaction can't be
-    // decoded against the base snapshot — pattern fails closed (still a
-    // violation, with the generic non-literal message).
+    // An IRI whose namespace is first seen in this very transaction reads
+    // through the transaction's own namespaces and fails the pattern with the
+    // same precise message.
     let ledger_fresh = create_shacl_ledger(&fluree, "shacl/iripat-fresh:main")
         .await
         .unwrap();
@@ -3975,7 +3975,7 @@ async fn shacl_pattern_on_iri_values() {
         )
         .await
         .unwrap_err();
-    assert_shacl_violation(err, "Pattern constraint");
+    assert_shacl_violation(err, "does not match pattern");
 }
 
 /// `sh:message` on an anonymous member inside a logical constraint surfaces in

@@ -121,7 +121,7 @@ impl ServiceOperator {
     /// - `fluree:ledger:orders:main` → `"orders:main"`
     /// - `fluree:ledger:orders:dev` → `"orders:dev"`
     /// - `fluree:ledger:urn:fluree:orders:dev` → `"orders:dev"`
-    fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
+    pub(crate) fn parse_fluree_ledger_ref(endpoint: &str) -> Option<String> {
         let rest = endpoint.strip_prefix(FLUREE_LEDGER_PREFIX)?;
         let address = LedgerRef::parse(rest).ok()?;
         address.is_bare().then(|| address.into_id().to_string())
@@ -224,8 +224,7 @@ impl ServiceOperator {
         let ctx_to_use: &ExecutionContext<'_> = if let Some(gref) = graph_ref {
             let mut per_graph_ctx = ctx.with_graph_ref(gref);
             if let Some(ledger_id) = &cross_ledger {
-                per_graph_ctx.binary_store = None;
-                per_graph_ctx.dict_novelty = None;
+                per_graph_ctx.drop_binary_store();
                 per_graph_ctx.runtime_small_dicts = None;
                 per_graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
             }
@@ -279,6 +278,8 @@ impl ServiceOperator {
             }
             Err(e) => return Err(e),
         }
+
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
 
         loop {
             let batch = match inner.next_batch(ctx_to_use).await {
@@ -351,7 +352,7 @@ impl ServiceOperator {
                             .get(inner_row_idx, *var)
                             .cloned()
                             .unwrap_or(Binding::Unbound);
-                        merged_row.push(crossing.leave(binding)?);
+                        merged_row.push(entry.binding(crossing.leave(binding)?));
                     }
                 }
 

@@ -191,6 +191,48 @@ const LINE_MAP: &str = r#"
         ] .
 "#;
 
+/// One keyed table split over two maps on one subject template: a line's number
+/// and quantity in the first, its order in the second.
+const SPLIT_LINE_MAPS: &str = r#"
+    <http://example.org/mapping#LineA>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/line/{line_id}" ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:lineNo ;
+            rr:objectMap [ rr:column "line_id" ; rr:datatype xsd:integer ]
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:qty ;
+            rr:objectMap [ rr:column "amount" ; rr:datatype xsd:integer ]
+        ] .
+
+    <http://example.org/mapping#LineB>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [ rr:template "http://example.org/line/{line_id}" ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:extra ;
+            rr:objectMap [ rr:column "order_id" ; rr:datatype xsd:integer ]
+        ] .
+"#;
+
+/// A class whole in one map, beside the split lines: both mint `ex:lineNo`,
+/// and they never share a subject.
+const WHOLE_LINE_MAP: &str = r#"
+    <http://example.org/mapping#Whole>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.order_lines" ; f:key ( "line_id" ) ] ;
+        rr:subjectMap [
+            rr:template "http://example.org/whole/{line_id}" ;
+            rr:class ex:Whole
+        ] ;
+        rr:predicateObjectMap [
+            rr:predicate ex:lineNo ;
+            rr:objectMap [ rr:column "line_id" ; rr:datatype xsd:integer ]
+        ] .
+"#;
+
 /// The two regional tables, each keyed by `id`, minting one customer
 /// template: each map mints a subject from one row, but customer 7 is minted
 /// by a row of each.
@@ -214,6 +256,49 @@ const REGIONAL_MAPS: &str = r#"
         ] ;
         rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] ;
         rr:predicateObjectMap [ rr:predicate ex:city ; rr:objectMap [ rr:column "city" ] ] .
+"#;
+
+/// A predicate two object maps of one map supply (`ex:label`, from the name and
+/// from the nullable city), and a second map over the same rows and subject
+/// supplying one of them. No key is declared.
+const LABEL_MAPS: &str = r#"
+    <http://example.org/mapping#Labelled>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.customers_history" ] ;
+        rr:subjectMap [
+            rr:template "http://example.org/customer/{customer_id}" ;
+            rr:class ex:Customer
+        ] ;
+        rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "name" ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "city" ] ] .
+
+    <http://example.org/mapping#Named>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.customers_history" ] ;
+        rr:subjectMap [
+            rr:template "http://example.org/customer/{customer_id}" ;
+            rr:class ex:Named
+        ] ;
+        rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "name" ] ] .
+"#;
+
+/// The same predicate over a keyed table, and one supplied by two references.
+const KEYED_LABEL_MAP: &str = r#"
+    <http://example.org/mapping#KeyedLabelled>
+        a rr:TriplesMap ;
+        rr:logicalTable [ rr:tableName "sets.customers_us" ; f:key ( "id" ) ] ;
+        rr:subjectMap [
+            rr:template "http://example.org/customer/{id}" ;
+            rr:class ex:Customer
+        ] ;
+        rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "name" ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:label ; rr:objectMap [ rr:column "city" ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ref ; rr:objectMap [
+            rr:template "http://example.org/n/{name}" ; rr:termType rr:IRI ] ] ;
+        rr:predicateObjectMap [ rr:predicate ex:ref ; rr:objectMap [
+            rr:template "http://example.org/c/{city}" ; rr:termType rr:IRI ] ] .
 "#;
 
 const CURRENT_MAP: &str = r#"
@@ -308,6 +393,18 @@ const REGIONS: Source = Source {
     native: "sets-regions-native:main",
     maps: &[REGIONAL_MAPS],
 };
+/// A predicate two object maps supply, no key declared.
+const LABELS: Source = Source {
+    alias: "sets-labels",
+    native: "sets-labels-native:main",
+    maps: &[LABEL_MAPS],
+};
+/// A predicate two object maps supply, over a keyed table.
+const KEYED_LABELS: Source = Source {
+    alias: "sets-keyed-labels",
+    native: "sets-keyed-labels-native:main",
+    maps: &[KEYED_LABEL_MAP],
+};
 /// The order lines per order, no key declared.
 const LINES_PER_ORDER: Source = Source {
     alias: "sets-order-lines",
@@ -319,6 +416,13 @@ const LINES_KEYED: Source = Source {
     alias: "sets-lines",
     native: "sets-lines-native:main",
     maps: &[LINE_MAP],
+};
+/// The order lines, one subject split over two keyed maps, and a class of
+/// lines beside them that one map holds whole.
+const SPLIT_LINES: Source = Source {
+    alias: "sets-split-lines",
+    native: "sets-split-lines-native:main",
+    maps: &[SPLIT_LINE_MAPS, WHOLE_LINE_MAP],
 };
 /// The current table alone, no key declared: its Iceberg identifier field
 /// is the key.
@@ -397,6 +501,28 @@ impl Source {
                 }
             }
         }
+        if has(LABEL_MAPS) {
+            for (id, name, city, _) in HISTORY {
+                let Some(id) = id else { continue };
+                add(customer(id), "@type", iri(ex("Customer")));
+                add(customer(id), "@type", iri(ex("Named")));
+                add(customer(id), "name", name.to_string());
+                add(customer(id), "label", name.to_string());
+                if let Some(c) = city {
+                    add(customer(id), "label", c.to_string());
+                }
+            }
+        }
+        if has(KEYED_LABEL_MAP) {
+            for (id, name, city) in REGIONAL[0].1 {
+                add(customer(id), "@type", iri(ex("Customer")));
+                add(customer(id), "name", name.to_string());
+                add(customer(id), "label", name.to_string());
+                add(customer(id), "label", city.to_string());
+                add(customer(id), "ref", iri(ex(&format!("n/{name}"))));
+                add(customer(id), "ref", iri(ex(&format!("c/{city}"))));
+            }
+        }
         if has(ORDER_LINE_MAP) {
             for (_, oid, amount) in LINES {
                 add(order(oid), "amount", format!("integer:{amount}"));
@@ -409,6 +535,21 @@ impl Source {
                     "amount",
                     format!("integer:{amount}"),
                 );
+            }
+        }
+        if has(SPLIT_LINE_MAPS) {
+            for (lid, oid, amount) in LINES {
+                let line = ex(&format!("line/{lid}"));
+                add(line.clone(), "lineNo", format!("integer:{lid}"));
+                add(line.clone(), "qty", format!("integer:{amount}"));
+                add(line, "extra", format!("integer:{oid}"));
+            }
+        }
+        if has(WHOLE_LINE_MAP) {
+            for (lid, ..) in LINES {
+                let whole = ex(&format!("whole/{lid}"));
+                add(whole.clone(), "@type", iri(ex("Whole")));
+                add(whole, "lineNo", format!("integer:{lid}"));
             }
         }
         if has(KEYED_MAPS) {
@@ -1114,6 +1255,200 @@ fn regional_cases() -> Vec<Case> {
     ]
 }
 
+/// Patterns on a predicate two object maps of one map supply: each subject holds
+/// both maps' values, and a row whose first value is NULL (or whose second is)
+/// still holds the other.
+fn label_cases() -> Vec<Case> {
+    let name = ex("name");
+    let label = ex("label");
+    let customer_class = ex("Customer");
+    vec![
+        case(
+            "a predicate two object maps supply",
+            "SELECT ?s ?l FROM <{from}> WHERE { ?s ex:label ?l }",
+            select(&["s", "l"], json!({ "@id": "?s", label.clone(): "?l" })),
+            &["s", "l"],
+        )
+        .rows(13),
+        case(
+            "a bound subject's values from both object maps",
+            "SELECT ?l FROM <{from}> WHERE { <http://example.org/customer/1> ex:label ?l }",
+            select(&["l"], json!({ "@id": customer(1), label.clone(): "?l" })),
+            &["l"],
+        )
+        .rows(3),
+        case(
+            "a constant the second object map mints",
+            "SELECT ?s FROM <{from}> WHERE { ?s ex:label \"Austin\" }",
+            select(&["s"], json!({ "@id": "?s", label.clone(): "Austin" })),
+            &["s"],
+        )
+        .rows(1),
+        case(
+            "a constant the first object map mints, beside a NULL in the second",
+            "SELECT ?s FROM <{from}> WHERE { ?s ex:label \"dave\" }",
+            select(&["s"], json!({ "@id": "?s", label.clone(): "dave" })),
+            &["s"],
+        )
+        .rows(1),
+        case(
+            "a star over both object maps' values",
+            "SELECT ?s ?n ?l FROM <{from}> WHERE { ?s ex:name ?n ; ex:label ?l }",
+            select(
+                &["s", "n", "l"],
+                json!({ "@id": "?s", name.clone(): "?n", label.clone(): "?l" }),
+            ),
+            &["s", "n", "l"],
+        )
+        .rows(20),
+        case(
+            "a star's constant the second object map mints",
+            "SELECT ?s ?n FROM <{from}> WHERE { ?s ex:name ?n ; ex:label \"Austin\" }",
+            select(
+                &["s", "n"],
+                json!({ "@id": "?s", name.clone(): "?n", label.clone(): "Austin" }),
+            ),
+            &["s", "n"],
+        )
+        .rows(2),
+        case(
+            "an OPTIONAL over both object maps",
+            "SELECT ?s ?l FROM <{from}> WHERE { ?s a ex:Customer OPTIONAL { ?s ex:label ?l } }",
+            select(
+                &["s", "l"],
+                json!([
+                    { "@id": "?s", "@type": customer_class.clone() },
+                    ["optional", { "@id": "?s", label.clone(): "?l" }]
+                ]),
+            ),
+            &["s", "l"],
+        )
+        .rows(13),
+        case(
+            "FILTER EXISTS on the second object map's value",
+            "SELECT ?s FROM <{from}> WHERE { ?s a ex:Customer FILTER EXISTS { ?s ex:label \"Miami\" } }",
+            select(
+                &["s"],
+                json!([
+                    { "@id": "?s", "@type": customer_class.clone() },
+                    ["exists", { "@id": "?s", label.clone(): "Miami" }]
+                ]),
+            ),
+            &["s"],
+        )
+        .rows(1),
+        case(
+            "FILTER on the second object map's value",
+            "SELECT ?s ?l FROM <{from}> WHERE { ?s ex:label ?l FILTER(?l = \"Tampa\") }",
+            select(
+                &["s", "l"],
+                json!([{ "@id": "?s", label.clone(): "?l" }, ["filter", "(= ?l \"Tampa\")"]]),
+            ),
+            &["s", "l"],
+        )
+        .rows(1),
+        count(
+            "COUNT a predicate two object maps supply",
+            "?s ex:label ?l",
+            "l",
+            json!({ "@id": "?s", label.clone(): "?l" }),
+        ),
+        case(
+            "a bound subject's wildcard holds both object maps' values",
+            "SELECT ?p ?o FROM <{from}> WHERE { <http://example.org/customer/1> ?p ?o }",
+            select(&["p", "o"], json!({ "@id": customer(1), "?p": "?o" })),
+            &["p", "o"],
+        )
+        .rows(6),
+    ]
+}
+
+/// [`label_cases`]' shapes over a keyed table, where a star and a constant are
+/// read from one row and an aggregate folds rows.
+fn keyed_label_cases() -> Vec<Case> {
+    let name = ex("name");
+    let label = ex("label");
+    let reference = ex("ref");
+    vec![
+        case(
+            "a keyed predicate two object maps supply",
+            "SELECT ?s ?l FROM <{from}> WHERE { ?s ex:label ?l }",
+            select(&["s", "l"], json!({ "@id": "?s", label.clone(): "?l" })),
+            &["s", "l"],
+        )
+        .rows(4),
+        case(
+            "a fused star over both object maps' values",
+            "SELECT ?s ?n ?l FROM <{from}> WHERE { ?s ex:name ?n ; ex:label ?l }",
+            select(
+                &["s", "n", "l"],
+                json!({ "@id": "?s", name.clone(): "?n", label.clone(): "?l" }),
+            ),
+            &["s", "n", "l"],
+        )
+        .rows(4),
+        case(
+            "a fused star's constant the second object map mints",
+            "SELECT ?s ?n FROM <{from}> WHERE { ?s ex:name ?n ; ex:label \"Miami\" }",
+            select(
+                &["s", "n"],
+                json!({ "@id": "?s", name.clone(): "?n", label.clone(): "Miami" }),
+            ),
+            &["s", "n"],
+        )
+        .rows(1),
+        count(
+            "COUNT a star constrained by the second object map's value",
+            "?s ex:name ?n ; ex:label \"Miami\"",
+            "n",
+            json!({ "@id": "?s", name.clone(): "?n", label.clone(): "Miami" }),
+        ),
+        count(
+            "COUNT subjects constrained by the second object map's value",
+            "?s a ex:Customer ; ex:label \"Austin\"",
+            "s",
+            json!({ "@id": "?s", "@type": ex("Customer"), label.clone(): "Austin" }),
+        ),
+        count(
+            "COUNT a keyed predicate two object maps supply",
+            "?s ex:label ?l",
+            "l",
+            json!({ "@id": "?s", label.clone(): "?l" }),
+        ),
+        case(
+            "GROUP BY a name, constrained by the second object map's value",
+            "SELECT ?n (COUNT(?s) AS ?k) FROM <{from}> WHERE { ?s ex:name ?n ; ex:label \"Miami\" } GROUP BY ?n",
+            json!({
+                "select": ["?n", "(as (count ?s) ?k)"],
+                "where": { "@id": "?s", name.clone(): "?n", label.clone(): "Miami" },
+                "groupBy": ["?n"]
+            }),
+            &["n", "k"],
+        )
+        .rows(1),
+        case(
+            "an IRI constant the second object map's template mints",
+            "SELECT ?s FROM <{from}> WHERE { ?s ex:ref <http://example.org/c/Miami> }",
+            select(
+                &["s"],
+                json!({ "@id": "?s", reference.clone(): { "@id": ex("c/Miami") } }),
+            ),
+            &["s"],
+        )
+        .rows(1),
+        case(
+            "a star's IRI constant the second object map's template mints",
+            "SELECT ?s ?n FROM <{from}> WHERE { ?s ex:name ?n ; ex:ref <http://example.org/c/Miami> }",
+            select(
+                &["s", "n"],
+                json!({ "@id": "?s", name.clone(): "?n", reference: { "@id": ex("c/Miami") } }),
+            ),
+            &["s", "n"],
+        )
+        .rows(1),
+    ]
+}
+
 /// `ORDER BY DESC(?a) LIMIT k [OFFSET n]` over the order lines' amounts. The
 /// first file holds the two largest amounts; the scan-side top-k reads it
 /// first, and its bound tells it whether the second file can hold any of the
@@ -1254,6 +1589,19 @@ async fn patterns_over_repeated_rows_match_each_triple_once() {
     let mut failures = check(&fluree, &history_cases(), &HIST).await;
     failures.extend(check(&fluree, &union_cases(), &UNION).await);
     failures.extend(check(&fluree, &amount_cases(), &AMOUNTS_SRC).await);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A predicate two object maps of one map supply holds both maps' values, on
+/// every lane, keyed and not.
+#[tokio::test]
+async fn every_object_map_of_a_predicate_is_read() {
+    let _serial = SERIAL.lock().await;
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree, &[&LABELS, &KEYED_LABELS]).await;
+    let mut failures = check(&fluree, &label_cases(), &LABELS).await;
+    failures.extend(check(&fluree, &keyed_label_cases(), &KEYED_LABELS).await);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -1732,4 +2080,66 @@ async fn registration_names_each_map_its_queries_deduplicate() {
             .contains("its known keys are (customer_id, valid_from)"),
         "{keyless:?}"
     );
+}
+
+/// A constant beside a wildcard on one subject, over maps that split the
+/// subject's triples between them.
+fn split_line_cases() -> Vec<Case> {
+    let c = |name, constants: &str, twin: Value| {
+        let mut node = twin;
+        node["@id"] = json!("?s");
+        node["?k"] = json!("?v");
+        case(
+            name,
+            &format!("SELECT ?s ?k ?v FROM <{{from}}> WHERE {{ ?s {constants} ; ?k ?v }}"),
+            select(&["s", "k", "v"], node),
+            &["s", "k", "v"],
+        )
+    };
+    vec![
+        c(
+            "a constant of the first map",
+            "ex:qty 50",
+            json!({ ex("qty"): 50 }),
+        )
+        .rows(3),
+        c(
+            "a constant of the second map",
+            "ex:extra 43",
+            json!({ ex("extra"): 43 }),
+        )
+        .rows(3),
+        c(
+            "a constant two subjects hold",
+            "ex:lineNo 3",
+            json!({ ex("lineNo"): 3 }),
+        )
+        .rows(5),
+        c(
+            "a constant from each map",
+            "ex:lineNo 3 ; ex:extra 43",
+            json!({ ex("lineNo"): 3, ex("extra"): 43 }),
+        )
+        .rows(3),
+        // The class is whole in one map, so its scan alone answers.
+        c(
+            "a class one map holds whole",
+            "a ex:Whole ; ex:lineNo 3",
+            json!({ "@type": ex("Whole"), ex("lineNo"): 3 }),
+        )
+        .rows(2)
+        .scans(1, 1),
+    ]
+}
+
+/// A constant folds onto a wildcard's scan only where no map the wildcard
+/// reads would lose a subject's triples by it.
+#[tokio::test]
+async fn a_constant_beside_a_wildcard_keeps_every_map_of_the_subject() {
+    let _serial = SERIAL.lock().await;
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree, &[&SPLIT_LINES]).await;
+    let failures = check(&fluree, &split_line_cases(), &SPLIT_LINES).await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

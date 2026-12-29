@@ -47,14 +47,16 @@
 //!
 //! This module is only available with the `iceberg` feature.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value as JsonValue};
 
 use fluree_db_iceberg::io::ColumnBatch;
 use fluree_db_iceberg::DeleteConvention;
-use fluree_db_query::r2rml::{ColumnBatchStream, R2rmlProvider, ScanCmpOp, ScanFilter, ScanValue};
-use fluree_db_r2rml::mapping::{ObjectMap, TermType, TriplesMap};
+use fluree_db_query::r2rml::{
+    ColumnBatchStream, R2rmlProvider, R2rmlTableProvider, ScanCmpOp, ScanFilter, ScanValue,
+};
+use fluree_db_r2rml::mapping::{validate_template, ObjectMap, TermType, TriplesMap};
 use fluree_db_r2rml::materialize::{
     batch_has_column, column_is_orderable, column_sort_key, column_string, emit_row_terms,
     expand_template_from_batch, materialize_graph_from_batch, materialize_subject_from_batch,
@@ -266,6 +268,18 @@ pub trait MaterializeSource: Send + Sync {
         version: i64,
         filters: &[ScanFilter],
     ) -> Result<ColumnBatchStream>;
+
+    /// The column names of the schema a scan of `table_name` reads, when the
+    /// source can say ([`R2rmlTableProvider::read_columns`]); `None` skips the
+    /// check a pass makes of its mapping against them.
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let _ = (graph_source_id, table_name);
+        Ok(None)
+    }
 }
 
 /// The production implementation: straight delegation to [`FlureeR2rmlProvider`], so the
@@ -311,6 +325,14 @@ impl MaterializeSource for FlureeR2rmlProvider<'_> {
         Ok(self
             .rows_at_version(graph_source_id, table_name, version, filters)
             .await?)
+    }
+
+    async fn read_columns(
+        &self,
+        graph_source_id: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(R2rmlTableProvider::read_columns(self, graph_source_id, table_name).await?)
     }
 }
 
@@ -391,6 +413,7 @@ impl Fluree {
         txn_budget_override: Option<usize>,
         accum_budget_override: Option<usize>,
     ) -> Result<MaterializeResult> {
+        validate_materialize_target(target_ledger_id)?;
         // 1. Compiled R2RML mapping (subject / predicate / object maps) and the
         //    materialization options (delete convention + latest-by-key ordering).
         let mapping = provider.compiled_mapping(source_graph_source_id).await?;
@@ -400,6 +423,29 @@ impl Fluree {
             )));
         }
         refuse_query_backed_maps(&mapping)?;
+        // A column the mapping reads that its table lacks maps to no triples:
+        // refused before anything is read or committed.
+        {
+            use crate::graph_source::{
+                mapped_tables, missing_columns_message, missing_mapped_columns,
+            };
+            let mut columns = HashMap::new();
+            for table in mapped_tables(&mapping) {
+                if let Some(names) = provider
+                    .read_columns(source_graph_source_id, &table)
+                    .await?
+                {
+                    columns.insert(table, names);
+                }
+            }
+            let missing = missing_mapped_columns(&mapping, &columns);
+            if let Some(message) = missing_columns_message(&missing, &columns) {
+                return Err(ApiError::Config(format!(
+                    "materialize refused: {message}. Map the source again without them, or \
+                     restore the columns, then run materialize again"
+                )));
+            }
+        }
         let MaterializeOptions {
             delete: delete_convention,
             order_by,
@@ -2986,10 +3032,28 @@ fn blank_node_objects(mapping: &CompiledR2rmlMapping) -> Option<&str> {
 /// when a template placeholder column is null/missing — the row cannot be routed
 /// to a ledger and is skipped (it could not be isolated to a user anyway).
 fn resolve_target_ledger(target: &str, batch: &ColumnBatch, row: usize) -> Option<String> {
-    if !target.contains('{') {
+    if !is_target_template(target) {
         return Some(target.to_string());
     }
     expand_template_from_batch(target, batch, row).ok()
+}
+
+/// Whether a materialization `target` is a template rather than a ledger id.
+fn is_target_template(target: &str) -> bool {
+    target.contains('{')
+}
+
+/// Refuse a materialization `target` that is a template but not valid
+/// `rr:template` syntax. Its expansion would fail on every row, and a row
+/// whose target cannot be resolved is skipped as unroutable, so the pass
+/// would write nothing and report success. A target with no `{` is a ledger
+/// id and is not checked here.
+pub fn validate_materialize_target(target: &str) -> Result<()> {
+    if !is_target_template(target) {
+        return Ok(());
+    }
+    validate_template(target)
+        .map_err(|e| ApiError::Config(format!("Invalid target template {target:?}: {e}")))
 }
 
 /// Each of `deleted`'s keys as `table_name` holds it at `version`: its winning
@@ -4798,6 +4862,38 @@ mod engine_tests {
         );
     }
 
+    /// A templated target that is not valid `rr:template` syntax is refused
+    /// before the source is read, rather than every row being skipped as
+    /// unroutable while the pass reports success.
+    #[tokio::test]
+    async fn an_invalid_target_template_is_refused() {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let src = FakeSource::new(
+            people_mapping(),
+            vec![batch(&[
+                ("id", &["1", "2"]),
+                ("name", &["alice", "bob"]),
+                ("tenant", &["acme", "globex"]),
+            ])],
+        );
+
+        for (target, near) in [
+            ("people_{tenant:main", "never closed at `{tenant:main`"),
+            ("people_{tenant}}:main", "must be escaped at `}:main`"),
+        ] {
+            let err = fluree
+                .materialize_from_source(&src, "people:main", target, false, None, None)
+                .await
+                .expect_err(target);
+            assert!(
+                matches!(&err, ApiError::Config(msg)
+                    if msg.contains("Invalid target template") && msg.contains(near)),
+                "{target}: {err}"
+            );
+        }
+        assert_eq!(src.scans(), 0, "refused before the source is read");
+    }
+
     /// The reviewer's round-2 mutation, finally covered.
     ///
     /// Their mutation was NOT to break `chunk_nodes_by_size` — its own unit tests catch
@@ -5214,6 +5310,7 @@ mod engine_tests {
                     term_type: TermType::BlankNode,
                     datatype: None,
                     language: None,
+                    iri_escape: Default::default(),
                 },
             });
         let mapping = Arc::new(CompiledR2rmlMapping::new(vec![tm]));

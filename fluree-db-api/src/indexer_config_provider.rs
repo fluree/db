@@ -18,8 +18,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluree_db_core::graph_registry::names_config_graph;
-use fluree_db_core::{first_t_where_graph_registered, GraphRegistrationProbe};
+use fluree_db_core::graph_registry::{names_config_graph, CONFIG_GRAPH_ID};
+use fluree_db_core::{first_t_where_graph_registered_after, GraphRegistrationProbe};
 use fluree_db_indexer::{LedgerConfigProvider, LedgerIndexingConfig};
 use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::NameServiceLookup;
@@ -92,45 +92,68 @@ impl ApiLedgerConfigProvider {
                 } else {
                     self.backend.content_store(&record.storage_namespace())
                 };
-                let probe =
-                    first_t_where_graph_registered(cs.as_ref(), head_id, names_config_graph)
-                        .await
-                        .map_err(|e| format!("envelope walk for config graph: {e}"))?;
-                match probe {
-                    GraphRegistrationProbe::NotFound => {
-                        tracing::debug!(
-                            ledger_id,
-                            "ledger config provider: config graph never registered; \
+                // The last index holds whatever config its commits wrote:
+                // with any, go straight to the full load; with none, only
+                // the commits since can register the config graph, so the
+                // probe reads one envelope per new commit instead of walking
+                // back to genesis on every build.
+                let after_t = match record.index_head_id.as_ref() {
+                    Some(root_id) => {
+                        let bytes = cs
+                            .get(root_id)
+                            .await
+                            .map_err(|e| format!("read index root: {e}"))?;
+                        let root = fluree_db_binary_index::IndexRoot::decode(&bytes)
+                            .map_err(|e| format!("decode index root: {e}"))?;
+                        (!root.holds_named_graph(CONFIG_GRAPH_ID)).then_some(root.index_t)
+                    }
+                    None => Some(0),
+                };
+                if let Some(after_t) = after_t {
+                    let probe = first_t_where_graph_registered_after(
+                        cs.as_ref(),
+                        head_id,
+                        names_config_graph,
+                        after_t,
+                    )
+                    .await
+                    .map_err(|e| format!("envelope walk for config graph: {e}"))?;
+                    match probe {
+                        GraphRegistrationProbe::NotFound => {
+                            tracing::debug!(
+                                ledger_id,
+                                "ledger config provider: config graph never registered; \
                              skipping LedgerState::load + resolve_ledger_config"
-                        );
-                        return Ok(LedgerIndexingConfig::default());
-                    }
-                    GraphRegistrationProbe::Found(t) => {
-                        // FUTURE OPTIMIZATION (per PR #1211 review by @bplatz):
-                        // `t` here is the earliest commit at which the config
-                        // graph was registered — every flake we care about lives
-                        // at `t' >= t`. The `LedgerState::load` call below still
-                        // walks the whole chain (`stop_at_t = 0`) because that's
-                        // the only entry point it currently exposes. Threading
-                        // `t` through as a `stop_at_t` hint, OR moving config
-                        // resolution behind a `g_id`-filtered novelty load,
-                        // would eliminate the redundant pass on registered-
-                        // config ledgers. Tracked as a follow-up; the
-                        // `Found(t)` value here is already plumbed through the
-                        // public API to support that work.
-                        tracing::debug!(
-                            ledger_id,
-                            first_t = t,
-                            "ledger config provider: config graph registered; \
+                            );
+                            return Ok(LedgerIndexingConfig::default());
+                        }
+                        GraphRegistrationProbe::Found(t) => {
+                            // FUTURE OPTIMIZATION (per PR #1211 review by @bplatz):
+                            // `t` here is the earliest commit at which the config
+                            // graph was registered — every flake we care about lives
+                            // at `t' >= t`. The `LedgerState::load` call below still
+                            // walks the whole chain (`stop_at_t = 0`) because that's
+                            // the only entry point it currently exposes. Threading
+                            // `t` through as a `stop_at_t` hint, OR moving config
+                            // resolution behind a `g_id`-filtered novelty load,
+                            // would eliminate the redundant pass on registered-
+                            // config ledgers. Tracked as a follow-up; the
+                            // `Found(t)` value here is already plumbed through the
+                            // public API to support that work.
+                            tracing::debug!(
+                                ledger_id,
+                                first_t = t,
+                                "ledger config provider: config graph registered; \
                              proceeding with full state load + resolve"
-                        );
-                    }
-                    GraphRegistrationProbe::Inconclusive => {
-                        tracing::debug!(
-                            ledger_id,
-                            "ledger config provider: envelope-only probe inconclusive \
+                            );
+                        }
+                        GraphRegistrationProbe::Inconclusive => {
+                            tracing::debug!(
+                                ledger_id,
+                                "ledger config provider: envelope-only probe inconclusive \
                              (v3 envelope on chain); falling through to full state load"
-                        );
+                            );
+                        }
                     }
                 }
             }

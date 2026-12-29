@@ -356,7 +356,7 @@ impl Bm25SearchOperator {
                     }
                 }
                 Some(Binding::EncodedPid { p_id }) => {
-                    if let Some(store) = ctx.binary_store.as_deref() {
+                    if let Some(store) = ctx.binary_store().map(Arc::as_ref) {
                         match store.resolve_predicate_iri(*p_id) {
                             Some(iri) => Ok(Some(iri.to_string())),
                             None => Ok(None),
@@ -497,6 +497,7 @@ impl Operator for Bm25SearchOperator {
 
         let limit = self.pattern.limit.unwrap_or(usize::MAX);
 
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
         #[allow(clippy::needless_range_loop)]
         for row_idx in 0..input_batch.len() {
             let row_view = input_batch.row_view(row_idx).unwrap();
@@ -622,6 +623,7 @@ impl Operator for Bm25SearchOperator {
                     // since "cannot encode ⇒ cannot scan anyway".
                     Binding::Iri(subject_iri.clone())
                 };
+                let id_binding = entry.binding(id_binding);
 
                 let score_binding =
                     Binding::lit(FlakeValue::Double(score), self.datatypes.xsd_double.clone());

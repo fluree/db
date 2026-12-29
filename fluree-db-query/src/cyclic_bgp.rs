@@ -1418,8 +1418,9 @@ impl CyclicBgpOperator {
                 // No index scope for the default graph of several graphs: a
                 // policy that filters, a history range, no store, or members
                 // that do not share this store and its dictionary novelty.
-                let shared_store_only =
-                    ctx.binary_store.is_some() && !ctx.is_history_range() && ctx.allow_unfiltered();
+                let shared_store_only = ctx.binary_store().is_some()
+                    && !ctx.is_history_range()
+                    && ctx.allow_unfiltered();
                 FastPathOutcome::Fallback(if shared_store_only {
                     FastPathFallback::StoreMismatch
                 } else {
@@ -1513,10 +1514,8 @@ impl CyclicBgpOperator {
         if self.emit.decoded || matches!(self.join_mode, CyclicJoinMode::EncodedObject) {
             let member = &reads[0].member;
             self.emit.view = Some(
-                member
-                    .store()
-                    .graph_with_novelty(member.g_id(), ctx.dict_novelty.clone())
-                    .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone())
+                ctx.terms()
+                    .graph_view_in(member.store(), member.g_id())
                     .with_tracker(ctx.tracker.clone()),
             );
         }

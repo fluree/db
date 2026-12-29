@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::commands::insert::{run_write, WriteOp};
 use crate::error::CliResult;
 use fluree_db_api::server_defaults::FlureeDir;
@@ -14,7 +14,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     run_write(
         WriteOp::Upsert,

@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::commands::insert::{
     build_policy_ctx, print_txn_result, resolve_inputs, warn_novelty_if_needed,
 };
@@ -8,6 +8,25 @@ use crate::input;
 use fluree_db_api::server_defaults::FlureeDir;
 use fluree_db_api::CommitOpts;
 use std::path::Path;
+
+/// An update's body, read once. A JSON-LD update is parsed here, settles the
+/// update's policy and is then sent or committed as it is; its text is not
+/// kept.
+enum UpdateBody {
+    JsonLd(serde_json::Value),
+    Sparql(String),
+    Cypher(String),
+}
+
+impl UpdateBody {
+    fn read(format: UpdateFormat, content: String) -> CliResult<Self> {
+        Ok(match format {
+            UpdateFormat::JsonLd => Self::JsonLd(serde_json::from_str(&content)?),
+            UpdateFormat::SparqlUpdate => Self::Sparql(content),
+            UpdateFormat::Cypher => Self::Cypher(content),
+        })
+    }
+}
 
 /// Format detected for the update body.
 ///
@@ -64,8 +83,9 @@ fn sniff_update_format(content: &str) -> CliResult<UpdateFormat> {
         return Ok(UpdateFormat::Cypher);
     }
 
-    // Try JSON parse first
-    if serde_json::from_str::<serde_json::Value>(content).is_ok() {
+    // Try JSON parse first. A validating pass builds nothing; the body is
+    // parsed once, into the value it is sent as, by `UpdateBody::read`.
+    if serde_json::from_str::<serde::de::IgnoredAny>(content).is_ok() {
         return Ok(UpdateFormat::JsonLd);
     }
 
@@ -105,7 +125,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     let (explicit_ledger, positional_inline, positional_file) = resolve_inputs(ledger_flag, args)?;
 
@@ -121,6 +141,28 @@ pub async fn run(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let txn_format = detect_update_format(detect_path, &content, format_flag)?;
+    let body = UpdateBody::read(txn_format, content)?;
+
+    // The policy the update runs under, settled before any route is chosen:
+    // the flags reconciled with the options the body names for itself (a
+    // JSON-LD `opts`, a SPARQL update's `# PRAGMA` lines). A disagreement is
+    // refused on every route alike.
+    let write_policy = match &body {
+        UpdateBody::JsonLd(json) => policy
+            .reconcile_jsonld(json, "the update")
+            .map_err(CliError::Usage)?,
+        UpdateBody::Sparql(text) => policy
+            .reconcile_sparql(text, "the update")
+            .map_err(CliError::Usage)?,
+        // Policy enforcement on Cypher writes isn't wired on either transport;
+        // fail rather than silently ignore it.
+        UpdateBody::Cypher(_) if policy.is_set() => {
+            return Err(CliError::Usage(
+                "policy enforcement is not yet supported for Cypher writes".into(),
+            ));
+        }
+        UpdateBody::Cypher(_) => policy.to_options(),
+    };
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -138,75 +180,61 @@ pub async fn run(
             remote_name,
             ..
         } => {
-            // Policy enforcement on Cypher writes isn't wired on either transport
-            // (the local arm rejects it too); fail rather than silently ignore it.
-            if txn_format == UpdateFormat::Cypher && policy.is_set() {
-                return Err(CliError::Usage(
-                    "policy enforcement is not yet supported for Cypher writes".into(),
-                ));
-            }
             let client = client.with_policy(policy.clone());
-            let result = match txn_format {
-                UpdateFormat::SparqlUpdate => client.update_sparql(&remote_alias, &content).await?,
-                UpdateFormat::JsonLd => {
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-                    client.update_jsonld(&remote_alias, &json).await?
-                }
+            let result = match &body {
+                UpdateBody::Sparql(text) => client.update_sparql(&remote_alias, text).await?,
+                UpdateBody::JsonLd(json) => client.update_jsonld(&remote_alias, json).await?,
                 // Send the body verbatim (raw Cypher or a `{cypher, params}`
                 // envelope); the server extracts the envelope itself, exactly
                 // like the read path and `fluree load --cypher --remote`.
-                UpdateFormat::Cypher => client.update_cypher_body(&remote_alias, &content).await?,
+                UpdateBody::Cypher(text) => client.update_cypher_body(&remote_alias, text).await?,
             };
 
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
 
             print_txn_result(&result);
         }
-        LedgerMode::Local { fluree, alias } => match txn_format {
-            UpdateFormat::Cypher => {
-                if policy.is_set() {
-                    return Err(CliError::Usage(
-                        "policy enforcement is not yet supported for Cypher writes".into(),
-                    ));
+        LedgerMode::Local { fluree, alias } => {
+            // A Cypher write's policy is the flags alone, and it has none (see
+            // above), so this loads nothing for it.
+            let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
+            let graph = fluree.graph(&alias);
+            let (receipt, indexing) = match &body {
+                UpdateBody::Cypher(text) => {
+                    let ledger = fluree.ledger(&alias).await?;
+                    let (cypher, params) = fluree_db_api::extract_cypher_envelope(text);
+                    let result = fluree
+                        .transact_cypher_with_params(ledger, &cypher, params.as_ref())
+                        .await?;
+                    (result.receipt, result.indexing)
                 }
-                let ledger = fluree.ledger(&alias).await?;
-                let (cypher, params) = fluree_db_api::extract_cypher_envelope(&content);
-                let result = fluree
-                    .transact_cypher_with_params(ledger, &cypher, params.as_ref())
-                    .await?;
-                println!(
-                    "Committed t={}, {} flakes",
-                    result.receipt.t, result.receipt.flake_count
-                );
-                warn_novelty_if_needed(&result.indexing);
-            }
-            UpdateFormat::SparqlUpdate | UpdateFormat::JsonLd => {
-                // Parse JSON-LD up front so the body outlives the borrowed builder.
-                let json = if txn_format == UpdateFormat::JsonLd {
-                    Some(serde_json::from_str::<serde_json::Value>(&content)?)
-                } else {
-                    None
-                };
-                let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
-                let graph = fluree.graph(&alias);
-                let txn = graph.transact().commit_opts(CommitOpts::default());
-                let txn = match &json {
-                    Some(j) => txn.update(j),
-                    None => txn.sparql_update(&content),
-                };
-                let txn = match policy_ctx {
-                    Some(ctx) => txn.policy(ctx),
-                    None => txn,
-                };
-                let result = txn.commit().await?;
+                UpdateBody::JsonLd(json) => {
+                    let mut b = graph
+                        .transact()
+                        .commit_opts(CommitOpts::default())
+                        .update(json);
+                    if let Some(ctx) = policy_ctx {
+                        b = b.policy(ctx);
+                    }
+                    let result = b.commit().await?;
+                    (result.receipt, result.indexing)
+                }
+                UpdateBody::Sparql(text) => {
+                    let mut b = graph
+                        .transact()
+                        .commit_opts(CommitOpts::default())
+                        .sparql_update(text);
+                    if let Some(ctx) = policy_ctx {
+                        b = b.policy(ctx);
+                    }
+                    let result = b.commit().await?;
+                    (result.receipt, result.indexing)
+                }
+            };
 
-                println!(
-                    "Committed t={}, {} flakes",
-                    result.receipt.t, result.receipt.flake_count
-                );
-                warn_novelty_if_needed(&result.indexing);
-            }
-        },
+            println!("Committed t={}, {} flakes", receipt.t, receipt.flake_count);
+            warn_novelty_if_needed(&indexing);
+        }
     }
 
     Ok(())

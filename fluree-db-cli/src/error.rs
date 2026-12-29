@@ -11,6 +11,9 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_VERIFY_PROVENANCE: i32 = 3;
 /// `fluree verify`: the commit chain or index root is broken.
 pub const EXIT_VERIFY_CHAIN: i32 = 4;
+/// `fluree backup run --time-limit`: the limit was reached; run it again to
+/// continue.
+pub const EXIT_BACKUP_UNFINISHED: i32 = 5;
 
 /// Unified error type for CLI operations.
 pub enum CliError {

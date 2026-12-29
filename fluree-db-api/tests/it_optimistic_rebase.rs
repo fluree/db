@@ -199,14 +199,8 @@ async fn a_stage_whose_namespace_code_was_taken_is_rebased_onto_a_fresh_code() {
     }
     let view = handle.snapshot().await;
     let (a, b) = (
-        view.snapshot
-            .namespace_reverse()
-            .get("http://a.example/")
-            .copied(),
-        view.snapshot
-            .namespace_reverse()
-            .get("http://b.example/")
-            .copied(),
+        view.snapshot.namespaces().code("http://a.example/"),
+        view.snapshot.namespaces().code("http://b.example/"),
     );
     assert!(
         a.is_some() && b.is_some() && a != b,

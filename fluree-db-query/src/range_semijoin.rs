@@ -593,7 +593,7 @@ impl RangeSemiJoinOperator {
         if ctx.allow_unfiltered() {
             return false;
         }
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return true;
         };
         let pred_sids: Option<Vec<fluree_db_core::Sid>> = self
@@ -748,7 +748,7 @@ impl RangeSemiJoinOperator {
         envelope: &Envelope,
         ctx: &ExecutionContext<'_>,
     ) -> Result<WalkOutcome> {
-        let Some(store) = ctx.binary_store.as_ref() else {
+        let Some(store) = ctx.binary_store() else {
             return Ok(WalkOutcome::Declined);
         };
         if ctx.is_multi_ledger()
@@ -1026,7 +1026,7 @@ impl RangeSemiJoinOperator {
         ctx: &ExecutionContext<'_>,
     ) -> Result<()> {
         self.probe_batches += 1;
-        let store = ctx.binary_store.clone();
+        let store = ctx.binary_store().cloned();
         let pred_sid = store
             .as_ref()
             .and_then(|s| try_normalize_pred_sid(s, &self.conditions[c].predicate));
@@ -1318,7 +1318,7 @@ impl Operator for RangeSemiJoinOperator {
             self.norm = equality_norm(ctx);
         }
         self.restore_child();
-        if ctx.binary_store.is_none()
+        if ctx.binary_store().is_none()
             || self.policy_blocks_lanes(ctx)
             || ctx.is_multi_ledger()
             || ctx.eager_materialization

@@ -540,6 +540,14 @@ pub async fn resolve_incremental_commits_v6(
         }
     }
 
+    // 6.0 Every namespace the window publishes, before any of its commits
+    // resolves: a commit can use a code that only a later commit publishes.
+    for walked in &walked_commits {
+        let envelope = fluree_db_core::commit::codec::read_commit_envelope(&walked.bytes)
+            .map_err(|e| IncrementalResolveError::Resolve(e.into()))?;
+        shared.apply_namespace_delta(&envelope.namespace_delta);
+    }
+
     // 6.1 Resolve commits into chunk, leaving out what a drop later in the
     // window took (see `Commit::graph_drops`).
     let lifecycles = window_lifecycles(&walked_commits)?;

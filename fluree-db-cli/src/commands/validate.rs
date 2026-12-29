@@ -9,7 +9,7 @@ use crate::context::{self, LedgerMode};
 use crate::detect::{self, RdfFormat};
 use crate::error::{CliError, CliResult, EXIT_ERROR};
 use fluree_db_api::validate::{ShapesSource, ValidateOptions, ValidateReport};
-use fluree_db_api::Fluree;
+use fluree_db_api::{Fluree, RdfInput};
 use std::io::Write;
 use std::path::Path;
 
@@ -108,9 +108,15 @@ async fn validate_file(
         RdfFormat::Turtle | RdfFormat::NTriples => detect::refuse_trig_body("validate", &content)?,
         _ => {}
     }
-    match detect::WriteBody::new(data_format, &content)? {
+    match detect::WriteBody::read(data_format, content)? {
         detect::WriteBody::JsonLd(json) => txn.insert(&json).commit().await?,
-        detect::WriteBody::Rdf(input) => txn.insert_rdf(input).commit().await?,
+        detect::WriteBody::Rdf { text, syntax } => {
+            let input = RdfInput {
+                text: &text,
+                syntax,
+            };
+            txn.insert_rdf(input).commit().await?
+        }
     };
 
     let options = ValidateOptions {

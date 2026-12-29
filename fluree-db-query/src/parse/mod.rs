@@ -41,7 +41,7 @@ pub use ast::{
     UnresolvedRoot, UnresolvedSortDirection, UnresolvedSortSpec, UnresolvedTerm,
     UnresolvedTriplePattern, UnresolvedValue,
 };
-pub use encode::{IriEncoder, MemoryEncoder, NoEncoder, StagedTerms};
+pub use encode::{IriEncoder, MemoryEncoder, NoEncoder};
 pub use error::{ParseError, Result};
 pub use graph_name::{classify_written_graph_name, GraphNameEnv, WrittenGraphName};
 pub(crate) use lower::{lower_query, SelectMode};

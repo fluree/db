@@ -1245,19 +1245,14 @@ fn txn_meta_sid_after(
     state: &LedgerState,
     decoded: &[PushCommitDecoded],
 ) -> std::result::Result<Sid, PushError> {
-    let mut namespaces = fluree_db_core::ns_encoding::NamespaceCodes::from_code_to_prefix(
-        state.snapshot.namespaces().clone(),
-    )
-    .map_err(|e| PushError::Invalid(format!("base snapshot namespace corruption: {e}")))?;
+    let mut namespaces = state.snapshot.namespaces().clone();
     for c in decoded {
-        namespaces
-            .merge_delta(&c.commit.namespace_delta)
-            .map_err(|e| {
-                PushError::Invalid(format!(
-                    "commit t={}: namespace delta conflict: {}",
-                    c.commit.t, e
-                ))
-            })?;
+        namespaces.extend(&c.commit.namespace_delta).map_err(|e| {
+            PushError::Invalid(format!(
+                "commit t={}: namespace delta conflict: {}",
+                c.commit.t, e
+            ))
+        })?;
     }
     // As `apply_pushed_commits_to_state` sets it.
     let mode = decoded
@@ -1265,12 +1260,8 @@ fn txn_meta_sid_after(
         .rev()
         .find_map(|c| c.commit.ns_split_mode)
         .unwrap_or(state.snapshot.ns_split_mode());
-    Ok(fluree_db_core::ns_encoding::encode_registered(
-        &fluree_db_core::txn_meta_graph_iri(state.ledger_id()),
-        mode,
-        |prefix| namespaces.get_code(prefix),
-        || namespaces.is_full(),
-    ))
+    namespaces.set_split_mode(mode);
+    Ok(namespaces.encode_iri(&fluree_db_core::txn_meta_graph_iri(state.ledger_id())))
 }
 
 /// Refuse a commit a merge brought in that drops graphs. A merge never

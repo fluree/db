@@ -80,6 +80,18 @@ pub struct S3Config {
     pub max_concurrent_requests: Option<usize>,
 }
 
+/// How [`S3Storage::copy_from`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3Copy {
+    /// Copied. `sha256` is the digest S3 gives for the whole object, when it
+    /// gives one.
+    Copied { sha256: Option<[u8; 32]> },
+    /// An object is at the destination already; it was left as it is.
+    Exists,
+    /// There is no such object to copy.
+    SourceMissing,
+}
+
 /// S3-based storage backend
 ///
 /// Implements `Storage` and `StorageWrite` traits for Amazon S3.
@@ -275,7 +287,7 @@ impl S3Storage {
     }
 
     /// Convert a Fluree address to an S3 key
-    fn to_key(&self, address: &str) -> std::result::Result<String, CoreError> {
+    pub fn to_key(&self, address: &str) -> std::result::Result<String, CoreError> {
         address_to_key(address, self.prefix.as_deref())
             .map_err(|e| CoreError::storage(format!("Invalid address: {e}")))
     }
@@ -284,6 +296,77 @@ impl S3Storage {
     fn to_address(&self, key: &str) -> String {
         key_to_address(key, self.prefix.as_deref())
     }
+
+    /// Have S3 copy the object at `key` of `bucket` to `address`, unless an
+    /// object is there. Its bytes do not pass through this process. The
+    /// bucket may be in another region, and this storage's credentials must
+    /// be able to read it. S3 refuses an object over 5 GB.
+    ///
+    /// An S3-compatible service may ignore the condition and write over what
+    /// is there.
+    pub async fn copy_from(
+        &self,
+        bucket: &str,
+        key: &str,
+        address: &str,
+    ) -> std::result::Result<S3Copy, CoreError> {
+        use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+        use aws_sdk_s3::types::{ChecksumAlgorithm, TaggingDirective};
+
+        let to = self.to_key(address)?;
+        let permit = self.acquire_request_permit_core().await?;
+        let request = self
+            .client
+            .copy_object()
+            .copy_source(copy_source(bucket, key))
+            .bucket(&self.bucket)
+            .key(&to)
+            .if_none_match("*")
+            .checksum_algorithm(ChecksumAlgorithm::Sha256)
+            // Copying tags takes permissions of its own.
+            .tagging_directive(TaggingDirective::Replace);
+        let sent = tokio::time::timeout(self.send_timeout, request.send()).await;
+        drop(permit);
+        match sent {
+            Ok(Ok(copied)) => Ok(S3Copy::Copied {
+                sha256: copied
+                    .copy_object_result()
+                    .and_then(|result| result.checksum_sha256())
+                    .and_then(whole_object_sha256),
+            }),
+            Ok(Err(e)) => {
+                if let SdkError::ServiceError(refused) = &e {
+                    if refused.raw().status().as_u16() == 412 {
+                        return Ok(S3Copy::Exists);
+                    }
+                    if refused.err().code() == Some("NoSuchKey") {
+                        return Ok(S3Copy::SourceMissing);
+                    }
+                }
+                Err(map_s3_error_core(e, &to))
+            }
+            Err(_) => Err(CoreError::io(format!(
+                "S3 CopyObject timed out after {} ms for {to}",
+                self.send_timeout.as_millis()
+            ))),
+        }
+    }
+}
+
+/// The `x-amz-copy-source` header for an object, which S3 takes URL-encoded.
+fn copy_source(bucket: &str, key: &str) -> String {
+    let key: Vec<_> = key.split('/').map(urlencoding::encode).collect();
+    format!("{bucket}/{}", key.join("/"))
+}
+
+/// The digest in a checksum S3 returns. `None` for the checksum of a
+/// multipart upload, which is taken over its parts' and ends in their
+/// number.
+fn whole_object_sha256(checksum: &str) -> Option<[u8; 32]> {
+    aws_smithy_types::base64::decode(checksum)
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 #[async_trait]
@@ -1354,6 +1437,104 @@ mod tests {
         // Edge cases
         assert!(!S3Storage::is_express_bucket(""));
         assert!(!S3Storage::is_express_bucket("--x-s3"));
+    }
+
+    /// Copy an object against a server that gives `response`. Returns the
+    /// request it got as well.
+    async fn copy_answered(response: &str) -> (String, std::result::Result<S3Copy, CoreError>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let response = response.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::for_tests())
+            .load()
+            .await;
+        let config = S3Config {
+            bucket: "to".to_string(),
+            endpoint: Some(endpoint),
+            force_path_style: Some(true),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        let storage = S3Storage::new(&sdk, config).await.unwrap();
+        let copied = storage
+            .copy_from("from", "a b/@x/é.fli", "fluree:s3://x.fli")
+            .await;
+        (server.join().unwrap(), copied)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_copy_asks_for_a_digest_and_writes_over_nothing() {
+        use sha2::{Digest, Sha256};
+
+        let digest: [u8; 32] = Sha256::digest(b"one").into();
+        let checksum = aws_smithy_types::base64::encode(digest);
+        let body =
+            |checksum| format!("<CopyObjectResult>{checksum}<ETag>\"e\"</ETag></CopyObjectResult>");
+        let with = |c: &str| body(format!("<ChecksumSHA256>{c}</ChecksumSHA256>"));
+
+        let (request, copied) = copy_answered(&http("200 OK", &with(&checksum))).await;
+        let request = request.to_lowercase();
+        for header in [
+            "put /to/x.fli",
+            "x-amz-copy-source: from/a%20b/%40x/%c3%a9.fli",
+            "if-none-match: *",
+            "x-amz-checksum-algorithm: sha256",
+            "x-amz-tagging-directive: replace",
+        ] {
+            assert!(request.contains(header), "{header} not in {request}");
+        }
+        let sha256 = Some(digest);
+        assert_eq!(copied.unwrap(), S3Copy::Copied { sha256 });
+
+        let none = S3Copy::Copied { sha256: None };
+        for answer in [body(String::new()), with(&format!("{checksum}-3"))] {
+            let (_, copied) = copy_answered(&http("200 OK", &answer)).await;
+            assert_eq!(copied.unwrap(), none, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_tells_a_missing_object_from_one_in_the_way_and_from_a_failure() {
+        let error = |code: &str| format!("<Error><Code>{code}</Code><Message>m</Message></Error>");
+        let answer = |status: &str, code: &str| http(status, &error(code));
+
+        let (_, copied) = copy_answered(&answer("404 Not Found", "NoSuchKey")).await;
+        assert_eq!(copied.unwrap(), S3Copy::SourceMissing);
+        let refused = answer("412 Precondition Failed", "PreconditionFailed");
+        let (_, copied) = copy_answered(&refused).await;
+        assert_eq!(copied.unwrap(), S3Copy::Exists);
+        for refused in [
+            answer("404 Not Found", "NoSuchBucket"),
+            answer("403 Forbidden", "AccessDenied"),
+            // S3 may report a failed copy after it began to answer.
+            answer("200 OK", "InternalError"),
+        ] {
+            let (_, copied) = copy_answered(&refused).await;
+            assert!(copied.is_err(), "{refused}: {copied:?}");
+        }
     }
 
     /// The whole point of the knob is the URL shape the SDK emits, so

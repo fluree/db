@@ -208,12 +208,11 @@ An identity on the request (`fluree-identity` header,
 `opts.identity`, or a verified credential's DID) is **bind-only**
 under a cross-ledger `f:policySource`:
 
-- The identity resolves against **D** (identities are a
-  data-ledger concept — M never contributes identity records) and
-  populates `?$identity` for any `f:query` rules in M's policy
-  set. An owner-only rule authored in M therefore works across
-  every governed data ledger, with each D binding its own
-  identities.
+- The identity binds `?$identity` for any `f:query` rules in M's
+  policy set, encoded against **D** (the data the rules read). It
+  binds whether or not D holds any facts about the identity, and
+  whichever graph those facts live in. An owner-only rule authored
+  in M therefore works across every governed data ledger.
 - The identity **never selects rules**. Same-ledger identity-mode
   loads policies via the identity's `f:policyClass` triples;
   under cross-ledger those D-local triples are intentionally not
@@ -231,17 +230,12 @@ under a cross-ledger `f:policySource`:
   In practice, setting `f:policyClass` in D's config (as in the
   configuration example above) makes authenticated requests work
   with no per-request changes.
-- An identity IRI with no subject node in D yields an unbound
-  `?$identity`: `f:query` rules referencing it match nothing, so
-  `f:required` rules deny — the same contract as same-ledger
-  identity-mode's unknown-identity case.
-- **Identity records must live in D's default graph.** The
-  subject-existence probe that decides whether to bind `?$identity`
-  searches D's default graph only. An identity whose subject node
-  is written into a *named* graph is treated as absent (unbound
-  `?$identity`), so `f:required` rules deny even for a legitimate
-  owner. Keep identity/user records in the default graph, or bind
-  `?$identity` explicitly via `opts.policy_values`.
+- A condition that reads facts about the identity sees exactly the
+  facts D holds, in whichever graph the condition names. Facts D
+  doesn't hold don't match, as for any other term.
+- A request with no identity binds `?$identity` from
+  `opts.policy_values` when it gives one; with neither, `?$identity`
+  is a placeholder that matches nothing.
 
 ### Virtual graph sources (Iceberg / SQL)
 
@@ -258,9 +252,8 @@ with two adjustments, because D has nowhere to hold identity records:
   `f:onProperty` expand through M's hierarchy. On a native D the same
   axioms are inert, since D holds no data under those namespaces.
 
-`?$identity` stays unbound (D has no subject node for it), which only
-matters for `f:query` rules — and those cannot run against a virtual source
-anyway. See [Iceberg → Access policy](../graph-sources/iceberg.md#access-policy).
+`?$identity` binds as on a native D, but that only matters for `f:query`
+rules, and those cannot run against a virtual source anyway. See [Iceberg → Access policy](../graph-sources/iceberg.md#access-policy).
 
 The source records which ledger its model was when it was registered. If
 that ledger is dropped and another created under its name, queries against

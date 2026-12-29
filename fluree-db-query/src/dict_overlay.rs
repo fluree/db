@@ -116,7 +116,7 @@ impl DictOverlay {
                 graph_view.g_id(),
                 Some(Arc::clone(&dict_novelty)),
             )
-            .with_namespace_codes_fallback(graph_view.namespace_codes_fallback())
+            .with_namespaces(Arc::clone(graph_view.terms().namespaces()))
         };
 
         Self {

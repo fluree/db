@@ -26,11 +26,9 @@
 //! [`PARTITIONED_GROUP_BY_UNION_SITE`] and leaves the rows to the general
 //! plan.
 
-use std::sync::Arc;
-
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
-use fluree_db_binary_index::{BinaryFilter, BinaryGraphView, ColumnProjection, ColumnSet};
+use fluree_db_binary_index::{BinaryFilter, ColumnProjection, ColumnSet};
 use rustc_hash::FxBuildHasher;
 
 use crate::binary_scan::BinaryScanOperator;
@@ -210,8 +208,9 @@ pub(crate) fn count_groups_over_union(
     let Some(g_id) = decode_graph.filter(|_| !runs.is_empty()) else {
         return Ok(Ok(Vec::new()));
     };
-    let view = BinaryGraphView::with_novelty(Arc::clone(store), g_id, ctx.dict_novelty.clone())
-        .with_namespace_codes_fallback(ctx.namespace_codes_fallback.clone())
+    let view = ctx
+        .terms()
+        .graph_view_in(store, g_id)
         .with_tracker(ctx.tracker.clone());
     let norm = equality_norm(ctx);
     let (dicts, gv) = EqualityNorm::parts(&norm);

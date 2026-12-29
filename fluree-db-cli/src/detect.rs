@@ -1,6 +1,7 @@
+use crate::cli::RequestPolicy;
 use crate::error::{CliError, CliResult};
 pub use fluree_db_api::rdf::RdfFormat;
-use fluree_db_api::{RdfInput, RdfSyntax};
+use fluree_db_api::RdfSyntax;
 use std::path::Path;
 
 /// Format for queries.
@@ -128,10 +129,14 @@ pub fn refuse_trig_body(command: &str, content: &str) -> CliResult<()> {
 /// The format of a body with no name or flag to go by: RDF/XML when it
 /// opens like an XML document, JSON-LD when it parses as JSON, Turtle (which
 /// covers N-Triples and TriG) otherwise.
+///
+/// JSON is told by parsing it, not by its first character. The validating pass
+/// builds nothing, so a large body is not parsed into a value only to be thrown
+/// away.
 pub fn sniff_data_format(content: &str) -> RdfFormat {
     if looks_like_rdf_xml(content) {
         RdfFormat::RdfXml
-    } else if serde_json::from_str::<serde_json::Value>(content).is_ok() {
+    } else if serde_json::from_str::<serde::de::IgnoredAny>(content).is_ok() {
         RdfFormat::JsonLd
     } else {
         RdfFormat::Turtle
@@ -172,37 +177,52 @@ pub fn looks_like_rdf_xml(text: &str) -> bool {
     }
 }
 
-/// A write's body in the form the transact builders take.
-pub enum WriteBody<'a> {
+/// A write's body, read once. A JSON-LD document is parsed here, settles the
+/// write's policy ([`Self::policy`]) and is then sent or committed as it is;
+/// its text is not kept. RDF stays text, which the write's own entry points
+/// parse ([`fluree_db_api::RdfInput`]).
+pub enum WriteBody {
     JsonLd(serde_json::Value),
-    Rdf(RdfInput<'a>),
+    Rdf { text: String, syntax: RdfSyntax },
 }
 
-impl<'a> WriteBody<'a> {
+impl WriteBody {
     /// `content` read as `format`. Turtle, N-Triples and TriG share the
     /// Turtle reader, which places TriG graph blocks in their graphs.
-    pub fn new(format: RdfFormat, content: &'a str) -> CliResult<Self> {
-        Ok(match format {
-            RdfFormat::JsonLd => WriteBody::JsonLd(serde_json::from_str(content)?),
-            RdfFormat::RdfXml => WriteBody::Rdf(RdfInput::rdf_xml(content)),
-            RdfFormat::Turtle | RdfFormat::NTriples | RdfFormat::TriG => {
-                WriteBody::Rdf(RdfInput::turtle(content))
-            }
+    pub fn read(format: RdfFormat, content: String) -> CliResult<Self> {
+        let syntax = match format {
+            RdfFormat::JsonLd => return Ok(Self::JsonLd(serde_json::from_str(&content)?)),
+            RdfFormat::RdfXml => RdfSyntax::RdfXml,
+            RdfFormat::Turtle | RdfFormat::NTriples | RdfFormat::TriG => RdfSyntax::Turtle,
             RdfFormat::NQuads => return Err(CliError::Usage(nquads_help("nq"))),
+        };
+        Ok(Self::Rdf {
+            text: content,
+            syntax,
         })
     }
 
-    /// The media type a remote write sends this body as. Turtle, N-Triples
-    /// and TriG go as `text/turtle`, which every server's Turtle reader
-    /// takes for all three.
-    pub fn media_type(&self) -> &'static str {
+    /// The policy the write runs under, settled before any route is chosen: the
+    /// flags reconciled with what a JSON-LD body names in its own `opts`. A flag
+    /// that disagrees with the body is refused, locally and remotely alike, and
+    /// a body's own options apply locally as the server applies them. RDF text
+    /// names no options of its own.
+    pub fn policy(&self, policy: &RequestPolicy) -> CliResult<fluree_db_api::GovernanceOptions> {
         match self {
-            WriteBody::JsonLd(_) => RdfFormat::JsonLd.media_type(),
-            WriteBody::Rdf(input) => match input.syntax {
-                RdfSyntax::Turtle => RdfFormat::Turtle.media_type(),
-                RdfSyntax::RdfXml => RdfFormat::RdfXml.media_type(),
-            },
+            Self::JsonLd(json) => policy
+                .reconcile_jsonld(json, "the transaction")
+                .map_err(CliError::Usage),
+            Self::Rdf { .. } => Ok(policy.to_options()),
         }
+    }
+}
+
+/// The media type a remote write sends RDF text as. Turtle, N-Triples and TriG
+/// go as `text/turtle`, which every server's Turtle reader takes for all three.
+pub fn rdf_media_type(syntax: RdfSyntax) -> &'static str {
+    match syntax {
+        RdfSyntax::Turtle => RdfFormat::Turtle.media_type(),
+        RdfSyntax::RdfXml => RdfFormat::RdfXml.media_type(),
     }
 }
 
@@ -499,20 +519,20 @@ pub(crate) mod tests {
             (RdfFormat::TriG, "text/turtle"),
             (RdfFormat::RdfXml, "application/rdf+xml"),
         ] {
-            let body = WriteBody::new(format, "").unwrap();
-            assert_eq!(body.media_type(), media, "{format}");
-            let WriteBody::Rdf(input) = body else {
+            let WriteBody::Rdf { syntax, .. } = WriteBody::read(format, String::new()).unwrap()
+            else {
                 panic!("{format} is RDF text")
             };
-            let syntax = if format == RdfFormat::RdfXml {
+            assert_eq!(rdf_media_type(syntax), media, "{format}");
+            let expected = if format == RdfFormat::RdfXml {
                 RdfSyntax::RdfXml
             } else {
                 RdfSyntax::Turtle
             };
-            assert_eq!(input.syntax, syntax, "{format}");
+            assert_eq!(syntax, expected, "{format}");
         }
         assert!(matches!(
-            WriteBody::new(RdfFormat::JsonLd, "{}").unwrap(),
+            WriteBody::read(RdfFormat::JsonLd, "{}".to_string()).unwrap(),
             WriteBody::JsonLd(_)
         ));
     }

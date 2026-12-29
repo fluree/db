@@ -253,6 +253,16 @@ where
     }
 }
 
+/// `plaintext` as [`EncryptedStorage`] stores it, under the current key.
+pub fn encrypt_object<K: KeyProvider>(keys: &K, plaintext: &[u8]) -> Result<Vec<u8>> {
+    EncryptedStorage::<(), K>::encrypt_with(keys, WriteFormat::Segmented, plaintext)
+}
+
+/// The plaintext of an object [`EncryptedStorage`] stored.
+pub fn decrypt_object<K: KeyProvider>(keys: &K, envelope: &[u8]) -> Result<Vec<u8>> {
+    EncryptedStorage::<(), K>::decrypt_with(keys, envelope)
+}
+
 /// The envelope new writes use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteFormat {

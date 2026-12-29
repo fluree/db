@@ -1,12 +1,12 @@
-use crate::cli::PolicyArgs;
+use crate::cli::RequestPolicy;
 use crate::context::{self, LedgerMode};
-use crate::detect;
+use crate::detect::{self, WriteBody};
 use crate::error::{CliError, CliResult};
 use crate::input;
 use crate::remote_client::{RemoteLedgerClient, RemoteLedgerError};
 use fluree_db_api::rdf::RdfFormat;
 use fluree_db_api::server_defaults::FlureeDir;
-use fluree_db_api::{CommitOpts, RdfSyntax};
+use fluree_db_api::{CommitOpts, RdfInput, RdfSyntax};
 use std::path::{Path, PathBuf};
 
 /// Resolve positional args for insert/query/upsert/update commands.
@@ -168,7 +168,7 @@ pub async fn run(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     run_write(
         WriteOp::Insert,
@@ -195,7 +195,7 @@ pub async fn run_write(
     format_flag: Option<&str>,
     dirs: &FlureeDir,
     remote_flag: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     let (explicit_ledger, positional_inline, positional_file) = resolve_inputs(ledger_flag, args)?;
 
@@ -211,7 +211,8 @@ pub async fn run_write(
     // For format detection, prefer the -f path, then positional file
     let detect_path = file_flag.or(positional_file.as_deref());
     let data_format = detect::detect_data_format(detect_path, &content, format_flag)?;
-    let body = detect::WriteBody::new(data_format, &content)?;
+    let body = WriteBody::read(data_format, content)?;
+    let write_policy = body.policy(policy)?;
 
     // Resolve ledger mode: --remote flag, local, tracked, or auto-route to local server
     let mode = if let Some(remote_name) = remote_flag {
@@ -238,14 +239,20 @@ pub async fn run_write(
             print_txn_result(&result);
         }
         LedgerMode::Local { fluree, alias } => {
-            let policy_ctx = build_policy_ctx(&fluree, &alias, policy).await?;
+            let policy_ctx = build_policy_ctx(&fluree, &alias, &write_policy).await?;
             let graph = fluree.graph(&alias);
             let txn = graph.transact();
             let mut b = match (op, &body) {
-                (WriteOp::Insert, detect::WriteBody::JsonLd(json)) => txn.insert(json),
-                (WriteOp::Upsert, detect::WriteBody::JsonLd(json)) => txn.upsert(json),
-                (WriteOp::Insert, detect::WriteBody::Rdf(input)) => txn.insert_rdf(*input),
-                (WriteOp::Upsert, detect::WriteBody::Rdf(input)) => txn.upsert_rdf(*input),
+                (WriteOp::Insert, WriteBody::JsonLd(json)) => txn.insert(json),
+                (WriteOp::Upsert, WriteBody::JsonLd(json)) => txn.upsert(json),
+                (WriteOp::Insert, WriteBody::Rdf { text, syntax }) => txn.insert_rdf(RdfInput {
+                    text,
+                    syntax: *syntax,
+                }),
+                (WriteOp::Upsert, WriteBody::Rdf { text, syntax }) => txn.upsert_rdf(RdfInput {
+                    text,
+                    syntax: *syntax,
+                }),
             }
             .commit_opts(CommitOpts::default());
             if let Some(ctx) = policy_ctx {
@@ -272,20 +279,19 @@ async fn write_remote(
     client: &RemoteLedgerClient,
     op: WriteOp,
     ledger: &str,
-    body: &detect::WriteBody<'_>,
+    body: &WriteBody,
 ) -> CliResult<serde_json::Value> {
     match body {
-        detect::WriteBody::JsonLd(json) => Ok(match op {
+        WriteBody::JsonLd(json) => Ok(match op {
             WriteOp::Insert => client.insert_jsonld(ledger, json).await?,
             WriteOp::Upsert => client.upsert_jsonld(ledger, json).await?,
         }),
-        detect::WriteBody::Rdf(input) => {
-            match send_rdf(client, op, ledger, input.text, body.media_type()).await {
+        WriteBody::Rdf { text, syntax } => {
+            match send_rdf(client, op, ledger, text, detect::rdf_media_type(*syntax)).await {
                 Err(e)
-                    if input.syntax == RdfSyntax::RdfXml
-                        && detect::server_cannot_read_rdf_xml(&e) =>
+                    if *syntax == RdfSyntax::RdfXml && detect::server_cannot_read_rdf_xml(&e) =>
                 {
-                    let turtle = detect::rdf_xml_as_turtle(input.text)?;
+                    let turtle = detect::rdf_xml_as_turtle(text)?;
                     detect::note_rdf_xml_sent_as_turtle();
                     let media_type = RdfFormat::Turtle.media_type();
                     Ok(send_rdf(client, op, ledger, &turtle, media_type).await?)
@@ -309,23 +315,24 @@ async fn send_rdf(
     }
 }
 
-/// Build a `PolicyContext` from `PolicyArgs` against a freshly-loaded ledger state.
+/// Build a `PolicyContext` from a write's policy options against a
+/// freshly-loaded ledger state.
 ///
 /// The CLI has no auth layer, so the transact builders that take this context
 /// never get a `server_identity`: an `f:IdentityRestricted` override control
 /// (policy defaults, SHACL `validationMode`) denies CLI writes by design.
 ///
-/// Returns `None` when no policy flags are set.
+/// Returns `None` when the options engage no policy, on the test a server's
+/// write routes apply (`has_any_policy_inputs`).
 pub async fn build_policy_ctx(
     fluree: &fluree_db_api::Fluree,
     alias: &str,
-    policy: &PolicyArgs,
+    opts: &fluree_db_api::GovernanceOptions,
 ) -> CliResult<Option<fluree_db_api::PolicyContext>> {
-    if !policy.is_set() {
+    if !opts.has_any_policy_inputs() {
         return Ok(None);
     }
     let ledger = fluree.ledger(alias).await?;
-    let opts = policy.to_options().map_err(CliError::Usage)?;
     // Config-aware: honors f:policySource (same-ledger named graphs and
     // cross-ledger model references) and merges config policy defaults,
     // matching server-side transact enforcement.
@@ -335,7 +342,7 @@ pub async fn build_policy_ctx(
         ledger.novelty.as_ref(),
         Some(ledger.novelty.as_ref()),
         ledger.t(),
-        &opts,
+        opts,
     )
     .await?;
     Ok(ctx)
@@ -392,8 +399,8 @@ mod tests {
     /// Turtle.
     #[tokio::test]
     async fn a_remote_write_sends_rdf_xml_and_falls_back_to_turtle() {
-        let rdf_xml = detect::WriteBody::new(RdfFormat::RdfXml, OWL_UNION).unwrap();
-        let turtle = detect::WriteBody::new(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .").unwrap();
+        let rdf_xml = WriteBody::read(RdfFormat::RdfXml, OWL_UNION.to_string()).unwrap();
+        let turtle = WriteBody::read(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .".to_string()).unwrap();
         for op in [WriteOp::Insert, WriteOp::Upsert] {
             let (client, seen) = stub(vec![200]).await;
             write_remote(&client, op, "db:main", &rdf_xml)
@@ -438,7 +445,7 @@ mod tests {
     /// own error, and any refusal of Turtle.
     #[tokio::test]
     async fn a_verdict_on_the_data_is_not_retried() {
-        let rdf_xml = detect::WriteBody::new(RdfFormat::RdfXml, OWL_UNION).unwrap();
+        let rdf_xml = WriteBody::read(RdfFormat::RdfXml, OWL_UNION.to_string()).unwrap();
         let (client, seen) = stub_replying(vec![(
             400,
             r#"{"error":"RDF/XML parse error: line 3, column 5: unexpected end","status":400,"@type":"err:parse/RdfXmlParse"}"#,
@@ -450,7 +457,7 @@ mod tests {
         assert!(err.to_string().contains("line 3"), "{err}");
         assert_eq!(*seen.lock().unwrap(), ["application/rdf+xml"]);
 
-        let turtle = detect::WriteBody::new(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .").unwrap();
+        let turtle = WriteBody::read(RdfFormat::Turtle, "<urn:s> <urn:p> 1 .".to_string()).unwrap();
         let (client, seen) = stub(vec![415]).await;
         write_remote(&client, WriteOp::Insert, "db:main", &turtle)
             .await

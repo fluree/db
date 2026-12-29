@@ -275,7 +275,7 @@ fn eval_cached_bool_predicate_with_spec<R: RowAccess>(
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let Some(store) = ctx.binary_store.as_ref() else {
+    let Some(store) = ctx.binary_store() else {
         return Ok(None);
     };
     let Some(spec) = cache_spec else {
@@ -287,7 +287,10 @@ fn eval_cached_bool_predicate_with_spec<R: RowAccess>(
     let Some(binding_key) = encoded_binding_cache_key(binding) else {
         return Ok(None);
     };
-    if !binding_key.names_persisted_terms(ctx.dict_novelty.as_deref(), store.predicate_count()) {
+    if !binding_key.names_persisted_terms(
+        ctx.dict_novelty().map(std::sync::Arc::as_ref),
+        store.predicate_count(),
+    ) {
         return Ok(None);
     }
 
@@ -825,7 +828,7 @@ pub fn parse_datetime_from_binding(
             ..
         } => {
             let ctx = ctx?;
-            let store = ctx.binary_store.as_deref()?;
+            let store = ctx.binary_store().map(std::sync::Arc::as_ref)?;
             let dt_sid = store.dt_sids().get(*dt_id as usize)?.clone();
             if !is_temporal_datatype(&dt_sid, datatypes) {
                 return None;
@@ -853,7 +856,7 @@ pub fn binding_is_temporal(binding: &Binding, ctx: Option<&ExecutionContext<'_>>
     match binding {
         Binding::Lit { dtc, .. } => is_temporal_datatype(dtc.datatype(), datatypes),
         Binding::EncodedLit { dt_id, .. } => ctx
-            .and_then(|c| c.binary_store.as_deref())
+            .and_then(|c| c.binary_store().map(std::sync::Arc::as_ref))
             .and_then(|store| store.dt_sids().get(*dt_id as usize))
             .is_some_and(|dt_sid| is_temporal_datatype(dt_sid, datatypes)),
         _ => false,

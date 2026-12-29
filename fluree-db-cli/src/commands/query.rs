@@ -1,4 +1,4 @@
-use crate::cli::PolicyArgs;
+use crate::cli::{PolicyOrigin, RequestPolicy};
 use crate::commands::insert::resolve_inputs;
 use crate::commands::query_stream::{self, NdjsonConsumer};
 use crate::context::{self, LedgerMode};
@@ -151,6 +151,115 @@ fn format_tally_suffix(
     } else {
         format!(", {}", parts.join(", "))
     }
+}
+
+/// What a tracked query reports beside its result, whichever form it came
+/// back in: the tracked response (local), its JSON envelope (remote JSON), the
+/// tally beside a text answer (local TSV/CSV), or the `x-fdb-*` headers
+/// (remote TSV/CSV). Its footer suffix carries the metrics asked for and, for
+/// a capped reasoning run, a note that the answer may be incomplete.
+#[derive(Debug, Default)]
+struct Tally {
+    fuel: Option<f64>,
+    time: Option<String>,
+    policy: Option<std::collections::HashMap<String, fluree_db_api::PolicyStats>>,
+    enforcement: Option<fluree_db_api::PolicyEnforcement>,
+    reasoning: Option<fluree_db_api::ReasoningTally>,
+}
+
+impl Tally {
+    fn from_tally(tally: Option<&fluree_db_api::TrackingTally>) -> Self {
+        let Some(tally) = tally else {
+            return Self::default();
+        };
+        Self {
+            fuel: tally.fuel,
+            time: tally.time.clone(),
+            policy: tally.policy.clone(),
+            enforcement: tally.policy_enforcement.clone(),
+            reasoning: tally.reasoning.as_deref().cloned(),
+        }
+    }
+
+    /// Split an in-process tracked response into its result and tally.
+    fn from_response(response: fluree_db_api::TrackedQueryResponse) -> (serde_json::Value, Self) {
+        (
+            response.result,
+            Self {
+                fuel: response.fuel,
+                time: response.time,
+                policy: response.policy,
+                enforcement: response.policy_enforcement,
+                reasoning: response.reasoning,
+            },
+        )
+    }
+
+    /// Split a server's tracked response envelope (`{status, result, time,
+    /// fuel, policy, policy_enforcement, reasoning}`) into its result and
+    /// tally.
+    fn from_envelope(mut envelope: serde_json::Value) -> (serde_json::Value, Self) {
+        let mut field = |name: &str| {
+            envelope
+                .as_object_mut()
+                .and_then(|object| object.remove(name))
+        };
+        let result = field("result").unwrap_or(serde_json::Value::Null);
+        let tally = Self {
+            fuel: field("fuel").and_then(|v| v.as_f64()),
+            time: field("time").and_then(|v| v.as_str().map(String::from)),
+            policy: field("policy").and_then(|v| serde_json::from_value(v).ok()),
+            enforcement: field("policy_enforcement").and_then(|v| serde_json::from_value(v).ok()),
+            reasoning: field("reasoning").and_then(|v| serde_json::from_value(v).ok()),
+        };
+        (result, tally)
+    }
+
+    /// The tally a text answer's `x-fdb-*` response headers carry: fuel and
+    /// time as text, policy statistics as base64 JSON, enforcement and
+    /// reasoning as JSON.
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        use base64::Engine as _;
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        Self {
+            fuel: text("x-fdb-fuel").and_then(|v| v.parse().ok()),
+            time: text("x-fdb-time").map(String::from),
+            policy: text("x-fdb-policy")
+                .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok())
+                .and_then(|json| serde_json::from_slice(&json).ok()),
+            enforcement: text("x-fdb-policy-enforcement")
+                .and_then(|v| serde_json::from_str(v).ok()),
+            reasoning: text("x-fdb-reasoning").and_then(|v| serde_json::from_str(v).ok()),
+        }
+    }
+
+    /// The footer suffix: the metrics asked for (see [`format_tally_suffix`]),
+    /// and a capped reasoning run whatever was asked for, since it says the
+    /// answer may be incomplete.
+    fn suffix(&self, metrics: (bool, bool, bool)) -> String {
+        let mut suffix = format_tally_suffix(
+            self.fuel,
+            self.time.as_deref(),
+            self.policy.as_ref(),
+            self.enforcement.as_ref(),
+            metrics,
+        );
+        if let Some(note) = reasoning_note(self.reasoning.as_ref()) {
+            suffix.push_str(", ");
+            suffix.push_str(&note);
+        }
+        suffix
+    }
+}
+
+/// A capped reasoning run, for a footer: the budget cut materialization short,
+/// so the answer may be missing entailments. `None` for a complete run.
+fn reasoning_note(reasoning: Option<&fluree_db_api::ReasoningTally>) -> Option<String> {
+    let reasoning = reasoning.filter(|r| r.capped)?;
+    Some(match reasoning.capped_reason.as_deref() {
+        Some(reason) => format!("reasoning capped ({reason}): results may be incomplete"),
+        None => "reasoning capped: results may be incomplete".to_string(),
+    })
 }
 
 /// Parse a `--at` value into a `TimeSpec`.
@@ -311,7 +420,7 @@ pub async fn run(
     remote_flag: Option<&str>,
     connection: Option<&str>,
     tracking: TrackingFlags,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
 ) -> CliResult<()> {
     const BENCH_ROWS: usize = 5;
     const DEFAULT_TABLE_PREVIEW_ROWS: usize = 200;
@@ -415,8 +524,8 @@ pub async fn run(
 
     // --track* / --max-fuel: validate combinations and resolve metrics.
     // Tracking uses an alternate code path that emits a tally to stderr, so
-    // it is incompatible with --bench, --explain, and the delimited fast
-    // paths (TSV/CSV).
+    // it is incompatible with --bench and --explain. TSV/CSV are written as
+    // they are untracked, with the tally on stderr.
     if tracking.any() {
         if bench {
             return Err(CliError::Usage(
@@ -428,17 +537,21 @@ pub async fn run(
                 "--track* / --max-fuel are not compatible with --explain".to_string(),
             ));
         }
-        if matches!(
-            output_format,
-            OutputFormatKind::Tsv | OutputFormatKind::Csv | OutputFormatKind::Graph(_)
-        ) {
+        if let OutputFormatKind::Graph(format) = output_format {
             return Err(CliError::Usage(format!(
-                "--track* / --max-fuel are not compatible with --format {output_format}"
+                "--track* / --max-fuel are not compatible with --format {format}"
             )));
         }
     }
     let tracking_opts = tracking.as_options();
     let tracking_metrics = tracking.effective();
+
+    // The policy the query runs under, settled once before any route is
+    // chosen: the flags reconciled with what the query names for itself (a
+    // JSON-LD body's `opts`, a SPARQL query's `# PRAGMA` lines). A flag that
+    // disagrees with the query is refused here, whichever route the query then
+    // takes. Every route below consumes `query_policy`.
+    let query_policy = QueryPolicy::settle(policy, is_cypher, query_format, &content)?;
 
     // `--connection [REMOTE]`: force the connection-scoped query path (server
     // root `/query`, dataset in the body's FROM). An explicit REMOTE targets
@@ -588,6 +701,8 @@ pub async fn run(
             at,
             explain,
             limit,
+            &query_policy,
+            &tracking,
             dirs,
         )
         .await;
@@ -607,6 +722,8 @@ pub async fn run(
                 output_format,
                 normalize_arrays,
                 limit,
+                &query_policy,
+                &tracking,
             )
             .await;
         }
@@ -635,13 +752,16 @@ pub async fn run(
             // flag was set. Sent on every non-explain query path below.
             let tracking_headers = tracking.as_request_headers();
             let is_tracked = tracking_opts.is_some();
-            // Tracking is incompatible with TSV/CSV and explain (already
-            // rejected up-front by the early validation block). It is, however,
-            // compatible with --at: time-travel headers (FROM injection for
-            // SPARQL, body `from` for JSON-LD) compose with tracking headers.
+            // Tracking is incompatible with explain (already rejected up-front
+            // by the early validation block). It composes with TSV/CSV (the
+            // tally comes back in the `x-fdb-*` headers) and with --at:
+            // time-travel headers (FROM injection for SPARQL, body `from` for
+            // JSON-LD) compose with tracking headers.
             // Attach policy flags to the remote client so headers + body opts
             // ride through on every request (see RemoteLedgerClient::with_policy).
-            let client = client.with_policy(policy.clone());
+            // The server combines them with the query's own options, which
+            // `query_policy` already checked they agree with.
+            let client = client.with_policy(query_policy.flags.clone());
 
             // NDJSON streaming fast path: stream records from the server's
             // `/stream/query/<ledger>` endpoint straight to stdout. Time travel
@@ -752,62 +872,62 @@ pub async fn run(
                 return Ok(());
             }
 
-            // Delimited fast path: for SPARQL + TSV/CSV, request the format directly
-            // from the server and stream the raw bytes to stdout (no JSON round-trip).
+            // Delimited fast path: request TSV/CSV directly from the server and
+            // write the raw bytes to stdout (no JSON round-trip). The ledger
+            // route answers SPARQL and JSON-LD in either.
             if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
-                if query_format != detect::QueryFormat::Sparql {
-                    return Err(CliError::Usage(
-                        "--format tsv/csv is only supported for SPARQL queries on remote ledgers"
-                            .to_string(),
-                    ));
-                }
                 let accept = if output_format == OutputFormatKind::Tsv {
                     "text/tab-separated-values"
                 } else {
                     "text/csv"
                 };
+                // No route answers a query pinned to a time in CSV or TSV:
+                // a JSON-LD one is answered in JSON only, and a SPARQL one
+                // in JSON, SPARQL Results XML or a graph format.
+                if at.is_some() {
+                    return Err(CliError::Usage(
+                        "--format tsv/csv with --at is not supported on remote ledgers: \
+                         the server answers no query pinned to a time in CSV or TSV"
+                            .to_string(),
+                    ));
+                }
                 let timer = Instant::now();
-                let bytes = match at {
-                    Some(at_str) => {
-                        if fluree_db_api::sparql_has_dataset_clause(&content) {
-                            return Err(CliError::Usage(
-                                "SPARQL query already contains FROM/FROM NAMED; \
-                                 for remote time travel, encode time travel in the FROM IRI \
-                                 (e.g., FROM <ledger@t:1>) instead of using --at"
-                                    .to_string(),
-                            ));
-                        }
-                        let spec = parse_time_spec(at_str)?;
-                        let suffix = time_spec_to_suffix(&spec);
-                        let from_iri =
-                            attach_time_suffix_preserving_fragment(&remote_alias, &suffix);
-                        let injected =
-                            inject_sparql_from_before_where(&content, &from_iri).ok_or_else(
-                                || {
-                                    CliError::Usage(
-                                        "unable to inject SPARQL FROM clause for remote time travel; \
-                                         please write the query as `SELECT ... WHERE { ... }` or include an explicit FROM"
-                                            .to_string(),
-                                    )
-                                },
-                            )?;
+                let bytes = match query_format {
+                    detect::QueryFormat::JsonLd => {
+                        let json_query: serde_json::Value = serde_json::from_str(&content)?;
                         client
-                            .query_connection_sparql_accept_bytes(&injected, accept)
+                            .query_jsonld_accept(
+                                &remote_alias,
+                                &json_query,
+                                accept,
+                                &tracking_headers,
+                            )
                             .await?
                     }
-                    None => {
+                    detect::QueryFormat::Sparql => {
                         client
-                            .query_sparql_accept_bytes(&remote_alias, &content, accept)
+                            .query_sparql_accept(&remote_alias, &content, accept, &tracking_headers)
                             .await?
                     }
                 };
                 let elapsed = timer.elapsed();
+                let (bytes, headers) = bytes;
 
                 context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
 
                 use std::io::Write;
                 std::io::stdout().write_all(&bytes)?;
-                eprintln!("({output_format}, {})", format_duration(elapsed));
+                // A tracked answer's tally rides the `x-fdb-*` headers: the
+                // body is the text an untracked request gets.
+                let tally_suffix = if is_tracked {
+                    Tally::from_headers(&headers).suffix(tracking_metrics)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "({output_format}, {}{tally_suffix})",
+                    format_duration(elapsed)
+                );
                 return Ok(());
             }
 
@@ -986,26 +1106,8 @@ pub async fn run(
             // policy }`. Peel off the result for rendering and capture the
             // tally for the footer.
             let (result, tracked_tally) = if is_tracked {
-                let envelope = result;
-                let inner = envelope
-                    .get("result")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let time = envelope
-                    .get("time")
-                    .and_then(serde_json::Value::as_str)
-                    .map(String::from);
-                let fuel = envelope.get("fuel").and_then(serde_json::Value::as_f64);
-                let policy = envelope.get("policy").and_then(|v| {
-                    serde_json::from_value::<
-                        std::collections::HashMap<String, fluree_db_api::PolicyStats>,
-                    >(v.clone())
-                    .ok()
-                });
-                let enforcement = envelope.get("policy_enforcement").and_then(|v| {
-                    serde_json::from_value::<fluree_db_api::PolicyEnforcement>(v.clone()).ok()
-                });
-                (inner, Some((fuel, time, policy, enforcement)))
+                let (inner, tally) = Tally::from_envelope(result);
+                (inner, Some(tally))
             } else {
                 (result, None)
             };
@@ -1041,14 +1143,8 @@ pub async fn run(
             let output =
                 output::format_result(&result, display_format, query_format, effective_limit)?;
             println!("{}", output.text);
-            if let Some((fuel, time, policy, enforcement)) = tracked_tally {
-                let tally_suffix = format_tally_suffix(
-                    fuel,
-                    time.as_deref(),
-                    policy.as_ref(),
-                    enforcement.as_ref(),
-                    tracking_metrics,
-                );
+            if let Some(tally) = tracked_tally {
+                let tally_suffix = tally.suffix(tracking_metrics);
                 let time_str = format_duration(elapsed);
                 let total = output.total_rows;
                 match effective_limit {
@@ -1075,7 +1171,7 @@ pub async fn run(
                     &content,
                     query_format,
                     at,
-                    policy,
+                    &query_policy,
                     envelope,
                     tracking,
                 )
@@ -1110,11 +1206,13 @@ pub async fn run(
                 "CLI database view ready"
             );
 
-            // No auth layer here: `to_options` leaves `server_identity` unset, so an
-            // `f:IdentityRestricted` override control denies CLI requests by design.
-            let view = if policy.is_set() {
-                let opts = policy.to_options().map_err(CliError::Usage)?;
-                fluree.wrap_policy(view, &opts).await?
+            // The view path reads no `opts` or `# PRAGMA` policy of its own, so
+            // it is wrapped in the settled policy: the flags and the query's own
+            // selection together. No auth layer here: `server_identity` stays
+            // unset, so an `f:IdentityRestricted` override control denies CLI
+            // requests by design.
+            let view = if query_policy.engaged() {
+                fluree.wrap_policy(view, &query_policy.effective).await?
             } else {
                 view
             };
@@ -1138,12 +1236,37 @@ pub async fn run(
 
             // Tracked path: route through the tracked SDK builder so we get a
             // pre-formatted JsonValue plus fuel/time/policy tally. Mutually
-            // exclusive with --bench / --explain / TSV / CSV (checked above).
+            // exclusive with --bench / --explain (checked above).
             if let Some(opts) = tracking_opts.clone() {
                 let json_query: Option<serde_json::Value> = match query_format {
                     detect::QueryFormat::JsonLd => Some(serde_json::from_str(&content)?),
                     detect::QueryFormat::Sparql => None,
                 };
+                // TSV/CSV: the text the untracked path writes, with the tally
+                // beside it.
+                if matches!(output_format, OutputFormatKind::Tsv | OutputFormatKind::Csv) {
+                    let timer = Instant::now();
+                    let builder = view
+                        .query(&fluree)
+                        .tracking(opts)
+                        .format(cli_delimited_config(output_format));
+                    let builder = match query_format {
+                        detect::QueryFormat::Sparql => builder.sparql(content.as_str()),
+                        detect::QueryFormat::JsonLd => {
+                            builder.jsonld(json_query.as_ref().expect("parsed above"))
+                        }
+                    };
+                    let answer = builder.execute_tracked_string().await?;
+                    let elapsed = timer.elapsed();
+                    use std::io::Write;
+                    std::io::stdout().write_all(answer.text().as_bytes())?;
+                    let tally_suffix = Tally::from_tally(answer.tally()).suffix(tracking_metrics);
+                    eprintln!(
+                        "({output_format}, {}{tally_suffix})",
+                        format_duration(elapsed)
+                    );
+                    return Ok(());
+                }
                 let timer = Instant::now();
                 let builder =
                     GraphSnapshotQueryBuilder::new_from_parts(&fluree, &view).tracking(opts);
@@ -1160,17 +1283,11 @@ pub async fn run(
                 // Render the formatted result through the existing output pipeline so
                 // --format {json,typed-json,table} continues to apply.
                 let display_format = json_path_display_format(query_format, output_format);
-                let output =
-                    output::format_result(&response.result, display_format, query_format, None)?;
+                let (result, tally) = Tally::from_response(response);
+                let output = output::format_result(&result, display_format, query_format, None)?;
                 println!("{}", output.text);
 
-                let tally_suffix = format_tally_suffix(
-                    response.fuel,
-                    response.time.as_deref(),
-                    response.policy.as_ref(),
-                    response.policy_enforcement.as_ref(),
-                    tracking_metrics,
-                );
+                let tally_suffix = tally.suffix(tracking_metrics);
                 eprintln!(
                     "({} rows, {}{tally_suffix})",
                     format_count(output.total_rows),
@@ -1449,7 +1566,7 @@ async fn run_local_ndjson_stream(
     content: &str,
     query_format: detect::QueryFormat,
     at: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &QueryPolicy<'_>,
     envelope: bool,
     tracking: TrackingFlags,
 ) -> CliResult<()> {
@@ -1459,7 +1576,7 @@ async fn run_local_ndjson_stream(
     let mut consumer = NdjsonConsumer::new(BufWriter::new(std::io::stdout()), envelope);
     let timer = Instant::now();
 
-    if at.is_some() || policy.is_set() {
+    if at.is_some() || policy.engaged() {
         run_local_ndjson_stream_dataset(
             fluree,
             alias,
@@ -1515,18 +1632,14 @@ async fn run_local_ndjson_stream_dataset(
     content: &str,
     query_format: detect::QueryFormat,
     at: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &QueryPolicy<'_>,
     tracker: Tracker,
     exec_opts: QueryExecutionOptions,
     tx: mpsc::Sender<bytes::Bytes>,
     consumer: &mut NdjsonConsumer<BufWriter<std::io::Stdout>>,
     rx: mpsc::Receiver<bytes::Bytes>,
 ) -> CliResult<()> {
-    let qc_opts = if policy.is_set() {
-        policy.to_options().map_err(CliError::Usage)?
-    } else {
-        fluree_db_api::GovernanceOptions::default()
-    };
+    let qc_opts = policy.effective.clone();
     let time_spec = at.map(parse_time_spec).transpose()?;
 
     let (mut dataset, input) = match query_format {
@@ -1570,7 +1683,7 @@ async fn run_local_ndjson_stream_dataset(
             };
             obj.insert("from".to_string(), serde_json::Value::String(from_id));
 
-            inject_policy_into_jsonld_opts(obj, policy)?;
+            policy.merge_into_body(obj)?;
             let dataset = fluree.build_stream_dataset(&json_query).await?;
             (dataset, OwnedStreamQuery::JsonLd(json_query))
         }
@@ -1596,23 +1709,88 @@ async fn run_local_ndjson_stream_dataset(
     Ok(())
 }
 
-/// Fold CLI `--policy*` flags into a JSON-LD query body's `opts` map. Mirrors
-/// the server-side header injection: explicit body opts always win over CLI
-/// flags.
-fn inject_policy_into_jsonld_opts(
-    body: &mut serde_json::Map<String, serde_json::Value>,
-    policy: &PolicyArgs,
-) -> CliResult<()> {
-    if !policy.is_set() {
-        return Ok(());
+/// The policy a query runs under, settled once before routing ([`run`]).
+///
+/// `flags` is what the remote transport carries (headers, and `opts` on a
+/// JSON-LD body); the server combines them with the query's own options.
+/// `effective` is the flags reconciled with the query's own `opts` or
+/// `# PRAGMA` selection, which the local routes apply. Settling refuses a flag
+/// that disagrees with the query, so the two never say different things.
+struct QueryPolicy<'a> {
+    flags: &'a RequestPolicy,
+    effective: fluree_db_api::GovernanceOptions,
+}
+
+impl<'a> QueryPolicy<'a> {
+    /// Reconcile the flags with the query's own policy options. Cypher names
+    /// none of its own; a JSON-LD body that does not parse is left to the
+    /// route's own parse error.
+    fn settle(
+        flags: &'a RequestPolicy,
+        is_cypher: bool,
+        query_format: detect::QueryFormat,
+        content: &str,
+    ) -> CliResult<Self> {
+        let effective = if is_cypher {
+            flags.to_options()
+        } else {
+            match query_format {
+                detect::QueryFormat::Sparql => flags.reconcile_sparql(content, "the query"),
+                detect::QueryFormat::JsonLd => {
+                    match serde_json::from_str::<serde_json::Value>(content) {
+                        Ok(body) => flags.reconcile_jsonld(&body, "the query"),
+                        Err(_) => Ok(flags.to_options()),
+                    }
+                }
+            }
+            .map_err(CliError::Usage)?
+        };
+        Ok(Self { flags, effective })
     }
-    let opts = body
-        .entry("opts".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let opts_obj = opts
-        .as_object_mut()
-        .ok_or_else(|| CliError::Input("query 'opts' must be a JSON object".to_string()))?;
-    policy.inject_into_opts(opts_obj).map_err(CliError::Input)
+
+    /// Whether the query runs under a request policy at all (rather than the
+    /// ledger's configured defaults). The same test a server's routes and the
+    /// API builders apply, so a query engages one locally exactly where it
+    /// would through a server.
+    fn engaged(&self) -> bool {
+        self.effective.has_any_policy_inputs()
+    }
+
+    /// Merge the flags into a JSON-LD body's `opts`, for a route that reads the
+    /// body's own options (the connection path, a graph source, NDJSON
+    /// streaming). The body then names the settled policy.
+    fn merge_into_body(
+        &self,
+        body: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> CliResult<()> {
+        if !self.flags.is_set() {
+            return Ok(());
+        }
+        let opts = body
+            .entry("opts".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let opts_obj = opts
+            .as_object_mut()
+            .ok_or_else(|| CliError::Input("query 'opts' must be a JSON object".to_string()))?;
+        self.flags
+            .merge_into_opts(opts_obj, PolicyOrigin::Opts("the query"))
+            .map_err(CliError::Usage)
+    }
+
+    /// [`Self::merge_into_body`] for a body not yet known to be an object.
+    fn merge_into_json(&self, body: &mut serde_json::Value) -> CliResult<()> {
+        match body.as_object_mut() {
+            Some(obj) => self.merge_into_body(obj),
+            None => Err(CliError::Input(
+                "JSON-LD query must be a JSON object".to_string(),
+            )),
+        }
+    }
+}
+
+/// A tracked in-process query's error, as the CLI reports it.
+fn tracked_error(e: fluree_db_api::TrackedErrorResponse) -> CliError {
+    CliError::Api(fluree_db_api::ApiError::http(e.status, e.error))
 }
 
 /// Print the NDJSON streaming footer to stderr: row count, wall-clock time, and
@@ -1638,6 +1816,9 @@ fn print_stream_footer(outcome: &query_stream::StreamOutcome, elapsed: std::time
             "policy enforced".to_string()
         });
     }
+    if let Some(note) = reasoning_note(outcome.reasoning.as_ref()) {
+        parts.push(note);
+    }
     eprintln!("({})", parts.join(", "));
 }
 
@@ -1658,7 +1839,7 @@ async fn run_cypher_query(
     bench: bool,
     tracking: &TrackingFlags,
     at: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
     dirs: &FlureeDir,
 ) -> CliResult<()> {
     if bench {
@@ -1715,9 +1896,8 @@ async fn run_cypher_query(
     };
     // No auth layer here: `to_options` leaves `server_identity` unset, so an
     // `f:IdentityRestricted` override control denies CLI requests by design.
-    let view = if policy.is_set() {
-        let opts = policy.to_options().map_err(CliError::Usage)?;
-        fluree.wrap_policy(view, &opts).await?
+    let view = if policy.engages() {
+        fluree.wrap_policy(view, &policy.to_options()).await?
     } else {
         view
     };
@@ -1807,7 +1987,7 @@ async fn run_remote_cypher_query(
     output_format: OutputFormatKind,
     explain: bool,
     at: Option<&str>,
-    policy: &PolicyArgs,
+    policy: &RequestPolicy,
     dirs: &FlureeDir,
 ) -> CliResult<()> {
     // The remote Cypher endpoints have no time-travel handling; local does.
@@ -1817,6 +1997,9 @@ async fn run_remote_cypher_query(
                 .to_string(),
         ));
     }
+    // Attach policy flags so headers + body opts ride through on every request,
+    // the explain request included: a plan under policy can differ.
+    let client = client.with_policy(policy.clone());
     if explain {
         // The body is sent verbatim (raw Cypher or a `{cypher, params}`
         // envelope); the server's /explain handler extracts it.
@@ -1842,9 +2025,6 @@ async fn run_remote_cypher_query(
              Use --format cypher-json, or retry with --direct for local rendering."
         )));
     }
-    // Attach policy flags so headers + body opts ride through on the request.
-    let client = client.with_policy(policy.clone());
-
     // The body is sent verbatim (raw Cypher or a `{cypher, params}` envelope);
     // the server extracts the envelope itself.
     let timer = Instant::now();
@@ -1866,18 +2046,28 @@ async fn run_remote_cypher_query(
 
 /// Print the timing/row-count footer line to stderr.
 fn print_footer(total_rows: usize, limit: Option<usize>, elapsed: std::time::Duration) {
+    print_footer_with(total_rows, limit, elapsed, "");
+}
+
+/// [`print_footer`] with a tracked query's tally appended.
+fn print_footer_with(
+    total_rows: usize,
+    limit: Option<usize>,
+    elapsed: std::time::Duration,
+    suffix: &str,
+) {
     let time_str = format_duration(elapsed);
     match limit {
         Some(n) if n < total_rows => {
             eprintln!(
-                "(first {} of {} rows, {})",
+                "(first {} of {} rows, {}{suffix})",
                 format_count(n),
                 format_count(total_rows),
                 time_str
             );
         }
         _ => {
-            eprintln!("({} rows, {})", format_count(total_rows), time_str);
+            eprintln!("({} rows, {}{suffix})", format_count(total_rows), time_str);
         }
     }
 }
@@ -2216,24 +2406,31 @@ fn json_path_display_format(
 }
 
 /// Render a formatted JSON result (graph-source or connection query) through the
-/// shared output pipeline and print the standard footer.
+/// shared output pipeline and print the standard footer, with the tracked
+/// query's tally when there is one.
 fn render_json_path_result(
     result_json: &serde_json::Value,
     query_format: detect::QueryFormat,
     output_format: OutputFormatKind,
     limit: Option<usize>,
     elapsed: std::time::Duration,
+    tally: Option<(&Tally, (bool, bool, bool))>,
 ) -> CliResult<()> {
     let display_format = json_path_display_format(query_format, output_format);
     let output = output::format_result(result_json, display_format, query_format, limit)?;
     println!("{}", output.text);
-    print_footer(output.total_rows, limit, elapsed);
+    let suffix = tally.map_or_else(String::new, |(tally, metrics)| tally.suffix(metrics));
+    print_footer_with(output.total_rows, limit, elapsed, &suffix);
     Ok(())
 }
 
 /// Execute a single-target query against a local Iceberg/R2RML graph source via
 /// the R2RML-aware `graph().query()` builder — the same path the server uses for
 /// `POST /query/<graph-source>`. Requires the `iceberg` feature.
+///
+/// Policy: a JSON-LD body carries the flags in its `opts`, which the builder
+/// reads; SPARQL has no `opts`, so the settled policy (flags and `# PRAGMA`
+/// lines together) is handed to the builder directly.
 #[cfg(feature = "iceberg")]
 #[allow(clippy::too_many_arguments)]
 async fn run_graph_source_query(
@@ -2245,36 +2442,53 @@ async fn run_graph_source_query(
     output_format: OutputFormatKind,
     normalize_arrays: bool,
     limit: Option<usize>,
+    policy: &QueryPolicy<'_>,
+    tracking: &TrackingFlags,
 ) -> CliResult<()> {
     let fmt = json_path_formatter_config(query_format, output_format, normalize_arrays);
     let spec = at
         .map(parse_time_spec)
         .transpose()?
         .unwrap_or(fluree_db_api::TimeSpec::Latest);
-    let timer = Instant::now();
-    let result_json = match query_format {
-        detect::QueryFormat::Sparql => {
-            fluree
-                .graph_at(alias, spec)
-                .query()
-                .sparql(content)
-                .format(fmt)
-                .execute_formatted()
-                .await?
-        }
+    let json_body = match query_format {
+        detect::QueryFormat::Sparql => None,
         detect::QueryFormat::JsonLd => {
-            let json: serde_json::Value = serde_json::from_str(content)?;
-            fluree
-                .graph_at(alias, spec)
-                .query()
-                .jsonld(&json)
-                .format(fmt)
-                .execute_formatted()
-                .await?
+            let mut json: serde_json::Value = serde_json::from_str(content)?;
+            policy.merge_into_json(&mut json)?;
+            Some(json)
         }
     };
+    let graph = fluree.graph_at(alias, spec);
+    let builder = graph.query().format(fmt);
+    let builder = match &json_body {
+        Some(json) => builder.jsonld(json),
+        None if policy.engaged() => builder
+            .sparql(content)
+            .policy_options(policy.effective.clone()),
+        None => builder.sparql(content),
+    };
+    let timer = Instant::now();
+    let (result_json, tally) = match tracking.as_options() {
+        Some(opts) => {
+            let response = builder
+                .tracking(opts)
+                .execute_tracked()
+                .await
+                .map_err(tracked_error)?;
+            let (result, tally) = Tally::from_response(response);
+            (result, Some(tally))
+        }
+        None => (builder.execute_formatted().await?, None),
+    };
     let elapsed = timer.elapsed();
-    render_json_path_result(&result_json, query_format, output_format, limit, elapsed)
+    render_json_path_result(
+        &result_json,
+        query_format,
+        output_format,
+        limit,
+        elapsed,
+        tally.as_ref().map(|t| (t, tracking.effective())),
+    )
 }
 
 /// Without the `iceberg` feature the local R2RML/Iceberg engine isn't compiled,
@@ -2291,6 +2505,8 @@ async fn run_graph_source_query(
     _output_format: OutputFormatKind,
     _normalize_arrays: bool,
     _limit: Option<usize>,
+    _policy: &QueryPolicy<'_>,
+    _tracking: &TrackingFlags,
 ) -> CliResult<()> {
     Err(CliError::Usage(format!(
         "'{alias}' is a graph source, but this `fluree` build lacks Iceberg/R2RML support.\n  \
@@ -2303,7 +2519,11 @@ async fn run_graph_source_query(
 /// by the query body's own `FROM`/`from`, not by a ledger in the request path.
 /// Local targets run `fluree.query_from()`; tracked/remote targets POST to the
 /// connection root (`/query`). This is how a federated query reaches an
-/// Iceberg/R2RML graph source.
+/// Iceberg/R2RML graph source, and how a query naming another ledger runs.
+///
+/// The policy flags and the tracking flags apply here as on every other route:
+/// remotely as request headers (and JSON-LD body `opts`), locally through the
+/// connection builder.
 #[allow(clippy::too_many_arguments)]
 async fn run_connection_query(
     target: context::QueryTarget,
@@ -2314,6 +2534,8 @@ async fn run_connection_query(
     at: Option<&str>,
     explain: bool,
     limit: Option<usize>,
+    policy: &QueryPolicy<'_>,
+    tracking: &TrackingFlags,
     dirs: &FlureeDir,
 ) -> CliResult<()> {
     // The connection path returns JSON and doesn't plumb time travel or explain.
@@ -2343,21 +2565,36 @@ async fn run_connection_query(
     }
 
     let timer = Instant::now();
-    let result_json = match target {
+    let (result_json, tally) = match target {
         context::QueryTarget::Ledger(LedgerMode::Tracked {
             client,
             remote_name,
             ..
         }) => {
+            // Headers carry the policy flags (and, on a JSON-LD body, `opts`);
+            // the tracking headers ask the server for its tally envelope.
+            let client = client.with_policy(policy.flags.clone());
+            let tracking_headers = tracking.as_request_headers();
             let result = match query_format {
-                detect::QueryFormat::Sparql => client.query_connection_sparql(content).await?,
+                detect::QueryFormat::Sparql => {
+                    client
+                        .query_connection_sparql_with_headers(content, &tracking_headers)
+                        .await?
+                }
                 detect::QueryFormat::JsonLd => {
                     let json: serde_json::Value = serde_json::from_str(content)?;
-                    client.query_connection_jsonld(&json).await?
+                    client
+                        .query_connection_jsonld_with_headers(&json, &tracking_headers)
+                        .await?
                 }
             };
             context::persist_refreshed_tokens(&client, &remote_name, dirs).await;
-            result
+            if tracking.any() {
+                let (result, tally) = Tally::from_envelope(result);
+                (result, Some(tally))
+            } else {
+                (result, None)
+            }
         }
         context::QueryTarget::Ledger(LedgerMode::Local { fluree, .. })
         | context::QueryTarget::GraphSource { fluree, .. }
@@ -2370,48 +2607,72 @@ async fn run_connection_query(
                 content,
                 output_format,
                 normalize_arrays,
+                policy,
+                tracking,
             )
             .await?
         }
     };
     let elapsed = timer.elapsed();
-    render_json_path_result(&result_json, query_format, output_format, limit, elapsed)
+    render_json_path_result(
+        &result_json,
+        query_format,
+        output_format,
+        limit,
+        elapsed,
+        tally.as_ref().map(|t| (t, tracking.effective())),
+    )
 }
 
 /// Local connection query via `fluree.query_from()`. Under the `iceberg`
 /// feature this resolves R2RML/Iceberg graph sources referenced by `FROM`;
-/// without it, it still federates across native ledgers. Returns formatted JSON.
+/// without it, it still federates across native ledgers. Returns formatted JSON,
+/// with the tally when tracking was asked for.
+///
+/// Policy reaches the builder the way the server's connection route hands it
+/// over: a JSON-LD body names it in `opts`, and SPARQL, which has no `opts`,
+/// takes the settled policy (flags and `# PRAGMA` lines together) as
+/// connection options.
 async fn connection_query_local(
     fluree: &fluree_db_api::Fluree,
     query_format: detect::QueryFormat,
     content: &str,
     output_format: OutputFormatKind,
     normalize_arrays: bool,
-) -> CliResult<serde_json::Value> {
+    policy: &QueryPolicy<'_>,
+    tracking: &TrackingFlags,
+) -> CliResult<(serde_json::Value, Option<Tally>)> {
     let fmt = json_path_formatter_config(query_format, output_format, normalize_arrays);
-    let (result, advisories) = match query_format {
-        detect::QueryFormat::Sparql => {
-            fluree
-                .query_from()
-                .sparql(content)
-                .format(fmt)
-                .execute_formatted_with_advisories()
-                .await?
-        }
+    let json_body = match query_format {
+        detect::QueryFormat::Sparql => None,
         detect::QueryFormat::JsonLd => {
-            let json: serde_json::Value = serde_json::from_str(content)?;
-            fluree
-                .query_from()
-                .jsonld(&json)
-                .format(fmt)
-                .execute_formatted_with_advisories()
-                .await?
+            let mut json: serde_json::Value = serde_json::from_str(content)?;
+            policy.merge_into_json(&mut json)?;
+            Some(json)
         }
     };
+    let builder = fluree.query_from().format(fmt);
+    let builder = match &json_body {
+        Some(json) => builder.jsonld(json),
+        None if policy.engaged() => builder
+            .sparql(content)
+            .connection_opts(policy.effective.clone()),
+        None => builder.sparql(content),
+    };
+    if let Some(opts) = tracking.as_options() {
+        let response = builder
+            .tracking(opts)
+            .execute_tracked()
+            .await
+            .map_err(tracked_error)?;
+        let (result, tally) = Tally::from_response(response);
+        return Ok((result, Some(tally)));
+    }
+    let (result, advisories) = builder.execute_formatted_with_advisories().await?;
     for advisory in advisories {
         eprintln!("warning: {}", advisory.message());
     }
-    Ok(result)
+    Ok((result, None))
 }
 
 #[cfg(test)]
@@ -2921,5 +3182,46 @@ mod tests {
             json_path_display_format(QueryFormat::JsonLd, OutputFormatKind::TypedJson),
             OutputFormatKind::TypedJson
         );
+    }
+
+    /// A query engages a request policy locally exactly when a server's routes
+    /// would: on `GovernanceOptions::has_any_policy_inputs`. An empty
+    /// `policy-values` map and a null `policy` select nothing there, so they
+    /// must not wrap the local view in a request policy either.
+    #[test]
+    fn a_query_engages_a_policy_as_a_server_would() {
+        use crate::cli::RequestPolicy;
+        let settle = |flags: &RequestPolicy, body: &str| {
+            super::QueryPolicy::settle(flags, false, QueryFormat::JsonLd, body)
+                .expect("settles")
+                .engaged()
+        };
+        let none = RequestPolicy::default();
+        for (body, engaged) in [
+            (r#"{"select":["?s"],"where":{"@id":"?s"}}"#, false),
+            (r#"{"opts":{"policy-values":{}}}"#, false),
+            (r#"{"opts":{"default-allow":false}}"#, true),
+            (r#"{"opts":{"policy-values":{"?$d":"x"}}}"#, true),
+            (r#"{"opts":{"policy-class":[]}}"#, true),
+        ] {
+            assert_eq!(settle(&none, body), engaged, "{body}");
+        }
+
+        let flags = |args: &[&str]| {
+            use clap::Parser;
+            #[derive(Parser)]
+            struct Flags {
+                #[command(flatten)]
+                policy: crate::cli::PolicyArgs,
+            }
+            Flags::try_parse_from(std::iter::once("fluree").chain(args.iter().copied()))
+                .expect("parses")
+                .policy
+                .resolve()
+                .expect("resolves")
+        };
+        assert!(!settle(&flags(&["--policy", "null"]), "{}"));
+        assert!(!settle(&flags(&["--policy-values", "{}"]), "{}"));
+        assert!(settle(&flags(&["--no-default-allow"]), "{}"));
     }
 }

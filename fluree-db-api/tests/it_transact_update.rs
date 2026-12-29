@@ -1570,8 +1570,8 @@ async fn sparql_update_writes_an_iri_in_an_unseen_namespace() {
         !ledger
             .snapshot
             .namespaces()
-            .values()
-            .any(|prefix| prefix.contains("never.example")),
+            .iter()
+            .any(|(_, prefix)| prefix.contains("never.example")),
         "the delete registers no namespace"
     );
 }

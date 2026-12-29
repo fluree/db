@@ -1,5 +1,7 @@
 #[path = "admin_auth_layering.rs"]
 mod admin_auth_layering;
+#[path = "api_source_http_integration.rs"]
+mod api_source_http_integration;
 #[path = "cross_ledger_http_integration.rs"]
 mod cross_ledger_http_integration;
 #[path = "encryption_rotation_http.rs"]

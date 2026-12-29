@@ -270,9 +270,8 @@ impl<'a> ExportBuilder<'a> {
             None => {
                 let mut store = BinaryIndexStore::empty();
                 store
-                    .augment_namespace_codes(&ledger.snapshot.shared_namespaces())
+                    .adopt_namespaces(ledger.snapshot.shared_namespaces())
                     .map_err(io_err)?;
-                store.set_ns_split_mode(ledger.snapshot.ns_split_mode());
                 Arc::new(store)
             }
         };

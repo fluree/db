@@ -66,19 +66,14 @@ async fn query_bound_iri_in_new_namespace_after_index_returns_row() {
 
     // Sanity: snapshot namespace codes now include the new prefix.
     let b_prefix = "http://example.org/b/";
-    let Some((&b_code, _)) = ledger2
-        .snapshot
-        .namespaces()
-        .iter()
-        .find(|(_, p)| p.as_str() == b_prefix)
-    else {
+    let Some(b_code) = ledger2.snapshot.namespaces().code(b_prefix) else {
         panic!("expected snapshot to contain namespace prefix {b_prefix}");
     };
 
     // Sanity: the attached binary store is still based on the index root and does NOT know code B.
     let store = extract_binary_store_ref(&ledger2.binary_store).expect("downcast binary store");
     assert!(
-        !store.namespace_codes().contains_key(&b_code),
+        !store.namespaces().contains_code(b_code),
         "expected binary store to be missing newly introduced namespace code; code={b_code}"
     );
 
@@ -384,11 +379,8 @@ async fn cached_handle_query_after_new_namespace_commit_still_works() {
     let cached = handle.snapshot().await.to_ledger_state();
     let store = extract_binary_store_ref(&cached.binary_store).expect("cached binary store");
     assert!(
-        store
-            .namespace_codes()
-            .values()
-            .all(|p| p != "http://example.org/b/"),
-        "namespace-only commit should not reload/augment the binary store itself"
+        store.namespaces().code("http://example.org/b/").is_none(),
+        "namespace-only commit should not reload the binary store itself"
     );
     assert_eq!(
         store.store_id(),

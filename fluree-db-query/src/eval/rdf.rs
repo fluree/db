@@ -123,7 +123,7 @@ fn datatype_of_binding(
             ..
         } if *o_kind == ObjKind::NUM_BIG.as_u8() => {
             let decoded = ctx.and_then(|c| {
-                let store = c.binary_store.as_deref()?;
+                let store = c.binary_store().map(Arc::as_ref)?;
                 let val =
                     c.decode_encoded_value(*o_kind, *o_key, *p_id, *dt_id, *lang_id, *arena_g_id)?;
                 Some((store, val))
@@ -153,7 +153,7 @@ fn datatype_of_binding(
                 return Ok(Some(ComparableValue::Sid(sid)));
             }
 
-            let Some(store) = ctx.and_then(|c| c.binary_store.as_deref()) else {
+            let Some(store) = ctx.and_then(|c| c.binary_store().map(Arc::as_ref)) else {
                 return Err(QueryError::InvalidExpression(
                     "DATATYPE requires a literal or IRI argument".to_string(),
                 ));
@@ -581,10 +581,10 @@ fn encoded_term<'c, R: RowAccess>(
     let Some(ctx) = ctx else {
         return Ok(None);
     };
-    let Some(store) = ctx.binary_store.as_deref() else {
+    let Some(store) = ctx.binary_store().map(Arc::as_ref) else {
         return Ok(None);
     };
-    let key = crate::binary_scan::term_key_for_handle(*o_key, store, ctx.dict_novelty.as_ref())
+    let key = crate::binary_scan::term_key_for_handle(*o_key, store, ctx.dict_novelty())
         .map_err(|e| QueryError::from_io("resolve_term_key", e))?;
     // A provisional handle whose components no dictionary encodes takes the
     // value path through its novelty term.
@@ -623,8 +623,8 @@ pub(crate) fn term_object_binding(
         }
     }
     let store = ctx
-        .binary_store
-        .as_deref()
+        .binary_store()
+        .map(Arc::as_ref)
         .ok_or_else(|| QueryError::Internal("term object decode without a store".into()))?;
     let val = store
         .decode_term_object(key)
@@ -676,7 +676,7 @@ pub(crate) fn term_component_binding<R: RowAccess>(
                 if *o_kind == fluree_db_core::value_id::ObjKind::TRIPLE_TERM.as_u8() =>
             {
                 match fluree_db_core::triple_term::novelty_term_index(*o_key)
-                    .zip(ctx.and_then(|c| c.dict_novelty.as_ref()))
+                    .zip(ctx.and_then(|c| c.dict_novelty()))
                     .and_then(|(index, dn)| dn.terms.resolve(index))
                 {
                     Some(term) => term.clone(),
