@@ -544,7 +544,8 @@ async fn forward_request(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
+            // A connection that timed out never carried the request.
+            if e.is_timeout() && !e.is_connect() {
                 ForwardError::Timeout
             } else {
                 ForwardError::Send(e)
@@ -697,10 +698,10 @@ mod tests {
         assert_eq!(result.unwrap().response, "applied");
     }
 
-    #[tokio::test]
-    async fn propose_connect_timeout_is_retryable() {
-        // A listener that never accepts drops SYNs once its backlog is full,
-        // so the next connect hangs like one to a hard-killed host.
+    /// An address whose connections hang, as those to a host without power do,
+    /// and what keeps it so. The listener never accepts, and a full backlog
+    /// drops SYNs.
+    async fn silent_host() -> (String, impl Sized) {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(1).unwrap();
@@ -726,10 +727,16 @@ mod tests {
             "backlog never filled after {} connects",
             backlog.len()
         );
+        (format!("http://{addr}"), (listener, backlog))
+    }
+
+    #[tokio::test]
+    async fn propose_connect_timeout_is_retryable() {
+        let (host, _held) = silent_host().await;
 
         let started = std::time::Instant::now();
         let result = relay_propose::<RelayTestConfig>(
-            &format!("http://{addr}"),
+            &host,
             &"command".to_owned(),
             RELAY_CONNECT_TIMEOUT * 3,
         )
@@ -854,6 +861,16 @@ mod tests {
         server.abort();
         let answered = waits(LEADER_RECHECK * 3).await;
         assert_eq!(answered.expect("nothing is left to wait for").unwrap(), 503);
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_cannot_be_connected_to_is_no_gateway_timeout() {
+        let (host, _held) = silent_host().await;
+        let client = forwarder(None, &[]).client;
+        let request = Request::post("/write").body(Body::empty()).unwrap();
+        let answer = forward_request(&client, &host, request, 1, 1024).await;
+        let answer = answer.unwrap_or_else(IntoResponse::into_response);
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
