@@ -653,6 +653,13 @@ pub trait R2rmlTableProvider: Debug + Send + Sync {
         let _ = (graph_source_id, caller);
     }
 
+    /// Limit the query to the graph sources in `readable`: every lookup of
+    /// another name answers that no source has it. Called before the query is
+    /// planned. The default ignores it, for a provider that looks no name up.
+    fn limit_sources(&self, readable: Arc<std::collections::HashSet<fluree_db_core::LedgerId>>) {
+        let _ = readable;
+    }
+
     /// Warm the per-query catalog session + caches for a known set of tables
     /// CONCURRENTLY, so a following *serial* scan loop (which resolves one table
     /// per `scan_table`) overlaps the per-table `loadTable` GETs instead of

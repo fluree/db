@@ -4,7 +4,7 @@
 //! trait with tools for SPARQL query execution and data model retrieval.
 
 use crate::mcp::auth::McpPrincipal;
-use crate::query_control::run_query_task;
+use crate::query_control::{run_query_task, QueryCaller};
 use crate::state::AppState;
 use fluree_db_api::{LedgerId, LedgerRef};
 use fluree_db_core::VerifiedIdentity;
@@ -14,6 +14,7 @@ use rmcp::model::*;
 use rmcp::{tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::format::format_data_model_markdown;
@@ -229,6 +230,7 @@ impl FlureeToolService {
                     &load_address(&address),
                     &req.query,
                     identity,
+                    principal.readable_ledgers(),
                     req.t,
                     max_bytes,
                 )
@@ -288,17 +290,19 @@ impl FlureeToolService {
         max_bytes: usize,
     ) -> Result<serde_json::Value, fluree_db_api::ApiError> {
         screen_agent_sparql(fluree_db_sparql::parse_sparql(query).ast.as_ref())?;
-        self.run_sparql_agent_json(ledger, query, identity, t, max_bytes)
+        self.run_sparql_agent_json(ledger, query, identity, None, t, max_bytes)
             .await
     }
 
     /// [`Self::execute_sparql_agent_json`] for a query already screened
-    /// ([`screen_agent_sparql`]).
+    /// ([`screen_agent_sparql`]), reading among `readable_ledgers` when the
+    /// principal is limited to some.
     async fn run_sparql_agent_json(
         &self,
         ledger: &str,
         query: &str,
         identity: Option<&str>,
+        readable_ledgers: Option<Arc<HashSet<LedgerId>>>,
         t: Option<i64>,
         max_bytes: usize,
     ) -> Result<serde_json::Value, fluree_db_api::ApiError> {
@@ -315,8 +319,11 @@ impl FlureeToolService {
 
         // The identity comes from the authenticated MCP principal, so it is
         // auth-layer verified: it gates `f:overrideControl` as well as policy.
-        let server_identity = identity.clone().map(VerifiedIdentity::new);
-        let mut envelope = run_query_task(timeout_ms, server_identity, move || async move {
+        let caller = QueryCaller {
+            identity: identity.clone().map(VerifiedIdentity::new),
+            readable_ledgers,
+        };
+        let mut envelope = run_query_task(timeout_ms, caller, move || async move {
             let view = match identity.as_deref() {
                 Some(id) => {
                     let opts = fluree_db_api::GovernanceOptions {
@@ -332,10 +339,12 @@ impl FlureeToolService {
                 // No identity is an anonymous read: the ledger's configured
                 // policy defaults govern it, as on `/query`.
                 None => {
-                    let view = match t {
-                        Some(t) => state.fluree.db_at_t(&ledger, t).await?,
-                        None => state.fluree.db(&ledger).await?,
-                    };
+                    // The id may name a graph source, as on `/query`.
+                    let spec = t.map_or(
+                        fluree_db_api::TimeSpec::Latest,
+                        fluree_db_api::TimeSpec::AtT,
+                    );
+                    let view = state.fluree.db_or_graph_source_at(&ledger, spec).await?;
                     state.fluree.wrap_policy_defaults(view).await?
                 }
             };

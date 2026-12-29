@@ -143,7 +143,8 @@ pub use binding::{
 };
 pub use context::{ExecutionContext, WellKnownDatatypes};
 pub use dataset::{
-    ActiveGraph, ActiveGraphs, DataSet, GraphRef, HomeLedger, LedgerOrder, MemberKind, MemberPolicy,
+    ActiveGraph, ActiveGraphs, DataSet, GraphRef, HomeLedger, LedgerOrder, MemberKind,
+    MemberPolicy, PolicySource,
 };
 pub use dataset_operator::{DatasetBuilder, DatasetOperator, ScanDatasetBuilder};
 pub use distinct::DistinctOperator;

@@ -129,16 +129,17 @@ pub(crate) fn source_time_for(
             let dt = crate::time_resolve::parse_time_travel_iso(iso)?;
             Ok(Some(SourceTime::AsOfTimestampMs(dt.timestamp_millis())))
         }
-        crate::TimeSpec::AtT(_) | crate::TimeSpec::AtCommit(_) => Err(
-            crate::ApiError::invalid_query(GRAPH_SOURCE_LEDGER_TIME_UNSUPPORTED),
-        ),
+        crate::TimeSpec::AtT(_) | crate::TimeSpec::AtCommit(_) => {
+            Err(crate::ApiError::graph_source_ledger_time())
+        }
     }
 }
 
-/// Tell the query's R2RML table provider, before execution, what each
-/// graph-source view of the query says about its source: the time it is pinned
-/// to, and who it is read for. One call site per execution route, so a route
-/// cannot run a pinned view against the source's current state.
+/// Tell the query's R2RML table provider, before the query is planned, which
+/// sources the request reads among, and what each graph-source view of the
+/// query says about its source: the time it is pinned to, and who it is read
+/// for. One call site per execution route, so a route cannot run a pinned view
+/// against the source's current state.
 ///
 /// A pin is per source for the whole query, so one source read at two states
 /// — including pinned in one view and unpinned in another — is refused rather
@@ -146,8 +147,12 @@ pub(crate) fn source_time_for(
 pub(crate) fn prepare_graph_sources<'v>(
     views: impl IntoIterator<Item = &'v crate::view::GraphDb>,
     table_provider: &dyn fluree_db_query::r2rml::R2rmlTableProvider,
+    options: &crate::QueryExecutionOptions,
 ) -> fluree_db_query::error::Result<()> {
     use fluree_db_query::r2rml::SourceTime;
+    if let Some(readable) = options.readable_ledgers() {
+        table_provider.limit_sources(std::sync::Arc::clone(readable));
+    }
     let mut times: std::collections::HashMap<&str, Option<SourceTime>> =
         std::collections::HashMap::new();
     #[cfg(feature = "http")]

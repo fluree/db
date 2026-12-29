@@ -393,6 +393,23 @@ pub(crate) fn guard_dataset_graph_source_patterns(
 // Query Execution
 // ============================================================================
 
+/// What every dataset query is checked against before it is planned, however
+/// its dataset was built: a default graph a graph source shares
+/// ([`DataSetDb::refuse_shared_default_graph`]), its graph sources' names
+/// ([`DataSetDb::refuse_misnamed_graph_sources`]), then the patterns a default
+/// graph of graph sources cannot evaluate
+/// ([`guard_dataset_graph_source_patterns`]). Decided from the dataset alone,
+/// with no lookup.
+pub(crate) fn guard_dataset(
+    dataset: &DataSetDb,
+    parsed: &fluree_db_query::ir::Query,
+    syntax: QuerySyntax,
+) -> Result<()> {
+    dataset.refuse_shared_default_graph()?;
+    dataset.refuse_misnamed_graph_sources()?;
+    guard_dataset_graph_source_patterns(dataset, parsed, syntax)
+}
+
 impl Fluree {
     /// Execute a query against a GraphDb.
     ///
@@ -860,13 +877,16 @@ impl Fluree {
         let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
         let exec_start = fluree_db_core::clock::Instant::now();
-        let noop = crate::NoOpR2rmlProvider::new();
-        let r2rml = crate::R2rmlProviders {
-            provider: &noop,
-            table_provider: &noop,
-        };
+        let graph_sources = crate::r2rml_provider!(self);
         let (batches, reasoned_overlay) = self
-            .execute_view_read(db, &vars, &executable, tracker, r2rml, options)
+            .execute_view_read(
+                db,
+                &vars,
+                &executable,
+                tracker,
+                crate::R2rmlProviders::of(&graph_sources),
+                options,
+            )
             .await?;
         let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1028,7 +1048,6 @@ impl Fluree {
             db.binary_graph(),
         );
         result = result.with_read_view(db, read);
-        mark_graph_source_result(&mut result, db);
         Ok(result)
     }
 
@@ -1054,7 +1073,16 @@ impl Fluree {
     /// Explain may show query structure, but a scoped caller must not learn
     /// unrestricted cardinalities.
     /// Keep the normal snapshot on the root path; only governed explains clone.
+    ///
+    /// A graph source's view is refused: its snapshot is an empty genesis
+    /// standing in for a source read in its own engine, so a plan over it
+    /// would describe an empty graph. Every plan-only explain prepares its
+    /// view here, however the view was resolved (a ledger route, a `FROM`, a
+    /// JSON-LD `from`).
     async fn prepare_explain_view(&self, db: &GraphDb) -> Result<GraphDb> {
+        if let Some(gs_id) = db.graph_source_id.as_deref() {
+            return Err(ApiError::explain_graph_source(gs_id));
+        }
         let mut view = self.wrap_policy_defaults(db.clone()).await?;
         if !self.ledger_is_unrestricted(&view).await? {
             let snapshot = std::sync::Arc::make_mut(&mut view.snapshot);
@@ -1180,7 +1208,6 @@ impl Fluree {
         options: QueryExecutionOptions,
     ) -> crate::query::TrackedOutcome {
         let input = q.into();
-
         // #1473: parse SPARQL once. Within-ledger SPARQL dataset (see
         // `query_with_options`) on the tracked path: delegate (threading the
         // already-parsed AST) before charging the floor (the dataset method
@@ -1481,7 +1508,6 @@ impl Fluree {
             db.binary_graph(),
         );
         query_result = query_result.with_read_view(db, read);
-        mark_graph_source_result(&mut query_result, db);
 
         let result = query_result
             .render_for_view_tracked(
@@ -1567,7 +1593,6 @@ impl Fluree {
             return Err(history_range_dataset_error());
         }
 
-        let mut dataset = DataSetDb::new();
         // A default graph named more than once (e.g. `FROM <g> FROM <g>`, or two
         // aliases of the same graph) contributes a single member: the default
         // union is a set (SPARQL §13.2). All within-ledger graphs share the one
@@ -1577,16 +1602,24 @@ impl Fluree {
         // distinct members that happen to share triples are still deduplicated at
         // scan time by the `DatasetOperator`.
         let mut seen_default_g_ids = std::collections::HashSet::new();
+        let mut defaults = Vec::with_capacity(clause.default_graphs.len());
         for iri in &clause.default_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
             if seen_default_g_ids.insert(graph.graph_id) {
-                dataset = dataset.with_default(graph);
+                defaults.push(graph);
             }
         }
+        // The default graph's members, as a connection query's `from` makes
+        // them: a graph source's view in `FROM` is also its named graph.
+        let mut dataset = defaults
+            .into_iter()
+            .fold(DataSetDb::new(), DataSetDb::with_default);
         // Two names of one graph (`FROM NAMED <g> FROM NAMED <L#g>`) are one
         // member, named as the first is written, so `GRAPH ?g` binds each
-        // solution once, as for one IRI written twice.
-        let mut seen_named_g_ids = std::collections::HashSet::new();
+        // solution once, as for one IRI written twice. A graph source named by
+        // the default graph is that first name.
+        let mut seen_named_g_ids: std::collections::HashSet<_> =
+            dataset.named.values().map(|graph| graph.graph_id).collect();
         for iri in &clause.named_graphs {
             let graph = self.resolve_within_ledger_graph(db, iri)?;
             if seen_named_g_ids.insert(graph.graph_id) {
@@ -1773,17 +1806,14 @@ impl Fluree {
 
         let exec_start = fluree_db_core::clock::Instant::now();
         let db = served.as_ref().unwrap_or(db);
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         let (batches, read) = self
             .execute_view_read(
                 db,
                 vars,
                 &executable,
                 tracker,
-                crate::R2rmlProviders {
-                    provider: &noop,
-                    table_provider: &noop,
-                },
+                crate::R2rmlProviders::of(&graph_sources),
                 options,
             )
             .await?;
@@ -2748,16 +2778,13 @@ impl Fluree {
         tracker: &Tracker,
         options: &QueryExecutionOptions,
     ) -> Result<Vec<crate::Batch>> {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_view_internal_with_r2rml(
             db,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -2796,6 +2823,10 @@ impl Fluree {
         Vec<crate::Batch>,
         Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
     )> {
+        // A time-pinned graph-source view reads that table state, never current.
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)
+            .map_err(query_error_to_api_error)?;
+
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2818,10 +2849,6 @@ impl Fluree {
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
-
-        // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)
-            .map_err(query_error_to_api_error)?;
 
         view_context_config!(
             config,
@@ -2863,16 +2890,13 @@ impl Fluree {
         ),
         fluree_db_query::QueryError,
     > {
-        let noop = crate::NoOpR2rmlProvider::new();
+        let graph_sources = crate::r2rml_provider!(self);
         self.execute_view_tracked_with_r2rml(
             db,
             vars,
             executable,
             tracker,
-            crate::R2rmlProviders {
-                provider: &noop,
-                table_provider: &noop,
-            },
+            crate::R2rmlProviders::of(&graph_sources),
             options,
         )
         .await
@@ -2901,6 +2925,8 @@ impl Fluree {
             executable.graph_policies.as_deref(),
         ));
 
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)?;
+
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2923,8 +2949,6 @@ impl Fluree {
             .map_err(|e| e.name_variables(vars))?;
         // A tracked lane: its tally reaches the caller.
         name_reasoned_data_commit(db, &mut prepared, tracker).await;
-
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)?;
 
         view_context_config!(
             config,
@@ -3121,20 +3145,6 @@ fn quoted_list(items: &[&str]) -> String {
 // ============================================================================
 // Error Conversion Helpers
 // ============================================================================
-
-/// Mark a result produced on the R2RML / graph-source execution path, tracked or
-/// not. The resolved view of a genuine graph source carries `graph_source_id =
-/// Some` (set by `load_view`); a native ledger reached with `.with_r2rml()`
-/// attached but no mapping stays `None` → unchanged.
-///
-/// A virtual source has no `t`: the genesis view's 0 is a placeholder, and
-/// advertising it would have a client (the MCP pagination protocol) pin the
-/// next page to `@t:0`, which a graph source refuses.
-fn mark_graph_source_result(result: &mut QueryResult, db: &GraphDb) {
-    if db.graph_source_id.is_some() {
-        result.t = None;
-    }
-}
 
 fn query_error_to_api_error(err: fluree_db_query::QueryError) -> ApiError {
     ApiError::Query(err)

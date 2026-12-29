@@ -511,6 +511,16 @@ pub(crate) fn build_query_result(
 /// When the `iceberg` feature is enabled, creates a `FlureeR2rmlProvider` using the given
 /// Fluree instance. Otherwise, creates a `NoOpR2rmlProvider`.
 ///
+/// This is the one place a query that was handed no provider gets one: every
+/// view and dataset execution path builds its provider here. A graph source
+/// is read only through the real provider, so a query run with the no-op one
+/// in an `iceberg` build answers a graph source's patterns with no rows and no
+/// error. Do not construct `NoOpR2rmlProvider` on an execution path.
+///
+/// Building the provider costs nothing until the query first asks it
+/// something: its per-query state is built on first use, so a query that
+/// names no graph source pays for none.
+///
 /// # Usage
 ///
 /// ```ignore
@@ -834,11 +844,6 @@ pub(crate) fn input_fuel_limit(
         }
         QueryInput::Sparql(sparql) => sparql_tracking_options(sparql, sparql_ast).max_fuel,
     }
-}
-
-pub(crate) fn tracker_for_limits(query_json: &JsonValue) -> Tracker {
-    let opts = query_json.as_object().and_then(|o| o.get("opts"));
-    limits_tracker(TrackingOptions::from_opts_value(opts).max_fuel)
 }
 
 pub(crate) fn limits_tracker(max_fuel: Option<u64>) -> Tracker {

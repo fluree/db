@@ -71,8 +71,8 @@ pub async fn graphql_ledger_tail(
     // client disconnect cancels the whole fan-out, not one field of it.
     let timeout_ms = state.config.query_timeout_ms;
     let limits = graphql_limits(&state);
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || {
+    let caller = headers.query_caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || {
         async move {
             authorize_read(&state, &ledger, &bearer, &credential)?;
             let request = parse_request(&params, &credential, limits)?;
@@ -266,7 +266,18 @@ async fn policy_view(
     ledger: &str,
     headers: &FlureeHeaders,
 ) -> Result<fluree_db_api::GraphDb> {
-    let view = state.fluree.db_with_default_context(ledger).await?;
+    let view = match state.fluree.db_with_default_context(ledger).await {
+        Ok(view) => view,
+        // GraphQL derives its schema from a ledger's data, which a graph
+        // source does not hold: refuse it by name, not as a missing ledger.
+        Err(e) if e.is_not_found() && state.fluree.is_graph_source(ledger).await? => {
+            return Err(crate::error::ServerError::bad_request(format!(
+                "GraphQL is not supported for graph sources: '{ledger}' is a graph source; \
+                 query it with SPARQL, JSON-LD or Cypher"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
     crate::routes::policy_auth::wrap_authorized_view(state, view, headers).await
 }
 

@@ -21,7 +21,7 @@ use fluree_db_core::LedgerSnapshot;
 use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 use fluree_vocab::rdf;
 
-use crate::dataset::{DataSet, MemberKind};
+use crate::dataset::{addressed_source, DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::pattern::OrderRole;
 use crate::ir::triple::Ref;
@@ -289,20 +289,26 @@ impl Sources {
         let Some(dataset) = dataset else {
             // A query on a graph source alone, which the caller scoped to it.
             // Any other source a `GRAPH` reaches here is outside the query's
-            // dataset, and its own reader refuses it.
-            let own = names
-                .iter()
-                .find(|name| target == MemberKind::GraphSource && ***name == *snapshot.ledger_id);
-            if let Some(name) = own {
-                if let Some(description) = provider.lookup_source(name).await? {
-                    add(name, name, description);
+            // dataset, and its own reader refuses it. So is one pinned to a time,
+            // which only a dataset member is read at.
+            if target == MemberKind::GraphSource {
+                let own: Arc<str> = Arc::from(snapshot.ledger_id.as_str());
+                let spells_own = |name: &&Arc<str>| {
+                    **name == own
+                        || matches!(addressed_source(name), Some((id, false)) if id.as_str() == &*own)
+                };
+                for name in names.iter().filter(spells_own) {
+                    if let Some(description) = provider.lookup_source(&own).await? {
+                        add(name, &own, description);
+                    }
                 }
             }
             return Ok(Self { named });
         };
         for name in &names {
             match dataset.named_graph(name) {
-                Some(graph) if graph.kind == MemberKind::Native => {}
+                // A ledger's graph, or one a source keeps beside its data.
+                Some(graph) if !graph.may_be_mapped() => {}
                 Some(graph) => {
                     if let Some(description) = provider.lookup_source(&graph.ledger_id).await? {
                         add(name, &graph.ledger_id, description);
@@ -311,20 +317,21 @@ impl Sources {
                 // A graph outside the dataset matches nothing, which here
                 // would read as "the source has no answer". Whether it is one
                 // only decides the message, so failing to learn it is no error.
-                None if matches!(provider.lookup_source(name).await, Ok(Some(_))) => {
-                    return Err(QueryError::InvalidQuery(format!(
-                        "GRAPH <{name}> names a graph source that is not in the query's dataset. \
-                         Add it with FROM NAMED <{name}> (JSON-LD: \"fromNamed\")"
-                    )));
+                None => {
+                    let Some((id, _)) = addressed_source(name) else {
+                        continue;
+                    };
+                    if matches!(provider.lookup_source(id.as_str()).await, Ok(Some(_))) {
+                        return Err(crate::r2rml::policy::outside_dataset(name));
+                    }
                 }
-                None => {}
             }
         }
         // A SERVICE reads its body from the member's own index, and a source has
         // none there: it would match nothing.
         for id in services {
             let member = dataset.service_member(&id).ok().flatten();
-            let Some(graph) = member.filter(|graph| graph.kind != MemberKind::Native) else {
+            let Some(graph) = member.filter(|graph| graph.may_be_mapped()) else {
                 continue;
             };
             if provider.lookup_source(&graph.ledger_id).await?.is_some() {
@@ -336,7 +343,7 @@ impl Sources {
         }
         if ranges {
             for (name, graph) in dataset.named_graphs_iter() {
-                if graph.kind != MemberKind::Native {
+                if graph.may_be_mapped() {
                     if let Some(description) = provider.lookup_source(&graph.ledger_id).await? {
                         add(name, &graph.ledger_id, description);
                     }

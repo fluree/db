@@ -973,3 +973,67 @@ async fn bolt_reified_edge_gate_reopens_for_novelty_annotations() {
         "novelty annotation must bind through the reopened gate: {props:?}"
     );
 }
+
+/// A Bolt database may name a graph source: Cypher reads its rows, as on the
+/// HTTP Cypher route. The session's database was resolved as a ledger only,
+/// so a graph source answered "database not found". Reads the five-row local
+/// Iceberg fixture, so the answer is the source's rows, not merely some
+/// answer other than not-found.
+#[cfg(feature = "iceberg")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bolt_reads_a_graph_source_named_as_the_database() {
+    let fixtures = format!(
+        "{}/../fluree-db-api/tests/fixtures/iceberg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    // SAFETY: set before any Iceberg storage is built in this binary; no other
+    // test here reads a local table, so every reader sees this one value.
+    std::env::set_var("FLUREE_ICEBERG_LOCAL_ROOTS", &fixtures);
+    let (_tmp, state) = server_state().await;
+    let mapping = r#"
+        @prefix rr: <http://www.w3.org/ns/r2rml#> .
+        @prefix ex: <http://example.org/> .
+        <http://example.org/mapping#PeopleMapping> a rr:TriplesMap ;
+            rr:logicalTable [ rr:tableName "silver.people" ] ;
+            rr:subjectMap [ rr:template "http://example.org/person/{id}" ; rr:class ex:Person ] ;
+            rr:predicateObjectMap [ rr:predicate ex:name ; rr:objectMap [ rr:column "name" ] ] .
+    "#;
+    state
+        .fluree
+        .create_r2rml_graph_source(
+            fluree_db_api::R2rmlCreateConfig::new_direct(
+                "bolt-people",
+                format!("file://{fixtures}/silver/people"),
+                mapping,
+            )
+            .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("register graph source");
+    let (addr, _task) =
+        fluree_db_server::bolt::spawn_listener(Arc::clone(&state), "127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bolt listener");
+    let (mut client, _) = BoltClient::connect(addr, [0, 0, 4, 5]).await;
+    client.ready(true).await;
+    let run = client
+        .run(
+            "MATCH (p:`http://example.org/Person`) RETURN p.`http://example.org/name` AS name",
+            MapValue::new(),
+            "bolt-people:main",
+        )
+        .await;
+    run.assert_success();
+    let (records, summary) = client.pull(-1).await;
+    summary.assert_success();
+    let mut names: Vec<String> = records
+        .into_iter()
+        .flatten()
+        .map(|v| match v {
+            Value::String(s) => s.to_string(),
+            other => panic!("a name, not {other:?}"),
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["alice", "bob", "carol", "dave", "erin"]);
+}

@@ -5,6 +5,7 @@
 //!
 //! Key types:
 //! - [`GraphRef`]: A borrowed reference to a single graph (db + overlay + time bounds)
+//! - [`PolicySource`]: The graph a view policy was built for
 //! - [`MemberKind`]: Whether a graph reads a ledger's index or a graph source
 //! - [`DataSet`]: An immutable collection of default and named graphs
 //! - [`ActiveGraph`]: Enum indicating which graph(s) are currently active for scanning
@@ -23,7 +24,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use fluree_db_core::ids::GraphId;
-use fluree_db_core::{LedgerSnapshot, OverlayProvider};
+use fluree_db_core::{LedgerId, LedgerSnapshot, OverlayProvider, DEFAULT_GRAPH_ID};
 
 use crate::policy::QueryPolicyEnforcer;
 
@@ -44,8 +45,68 @@ pub enum MemberKind {
     /// A ledger graph, read from its snapshot and novelty. Never looked up as
     /// a graph source.
     Native,
-    /// A graph source. The executor asks the provider whether it is mapped.
+    /// A graph source's own data. The executor asks the provider whether it is
+    /// mapped.
     GraphSource,
+    /// A system graph a graph source keeps beside its data. It is read from
+    /// the source's own snapshot, never through the provider, and shares the
+    /// source's id without being the source.
+    SourceSystemGraph,
+}
+
+impl MemberKind {
+    /// Whether a graph of this kind may be read through the R2RML provider,
+    /// so the provider is asked whether it is mapped.
+    pub fn may_be_mapped(self) -> bool {
+        match self {
+            Self::Unclassified | Self::GraphSource => true,
+            Self::Native | Self::SourceSystemGraph => false,
+        }
+    }
+}
+
+/// The graph source a graph name spells the address of, as the source's id,
+/// and whether the name pins a time. `None` for a name that is no ledger
+/// address (an `http` IRI), or that selects a graph other than a ledger's
+/// default one. One parse for every reader that turns a written graph name
+/// into a source id, so each spelling of a source's address (`gs`, `gs:main`,
+/// `urn:fluree:gs:main`, `gs@snapshot:…`) names the same source.
+pub fn addressed_source(name: &str) -> Option<(LedgerId, bool)> {
+    let address = fluree_db_core::LedgerRef::parse(name).ok()?;
+    if !address.graph().is_default() {
+        return None;
+    }
+    let pinned = address.at().is_some();
+    Some((address.into_id(), pinned))
+}
+
+/// The graph a view policy was built for, named by what that graph reads.
+///
+/// An id alone does not say it: a graph source and the system graphs beside it
+/// share one. So the name is made from a graph's kind and id together
+/// ([`GraphRef::policy_source`], and the view's own for the query it runs), and
+/// a reader of a graph source asks [`Self::is_graph_source`] whether the policy
+/// in force is that source's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySource {
+    kind: MemberKind,
+    id: Arc<str>,
+}
+
+impl PolicySource {
+    /// The policy of the graph of kind `kind` whose id is `id`.
+    pub fn new(kind: MemberKind, id: Arc<str>) -> Self {
+        Self { kind, id }
+    }
+
+    /// Whether this is the policy of graph source `id`'s own data. `id` may
+    /// be spelled as a query spells it: the provider reads `gs` and `gs:main`
+    /// as one source.
+    pub fn is_graph_source(&self, id: &str) -> bool {
+        self.kind.may_be_mapped()
+            && (self.id.as_ref() == id
+                || LedgerId::parse(id).is_ok_and(|id| id.as_str() == self.id.as_ref()))
+    }
 }
 
 /// The view policy a dataset member is read under.
@@ -218,6 +279,25 @@ impl<'a> GraphRef<'a> {
     pub fn with_member_policy(mut self, policy: MemberPolicy) -> Self {
         self.policy = policy;
         self
+    }
+
+    /// The graph a policy built for this graph governs (see [`PolicySource`]).
+    pub fn policy_source(&self) -> PolicySource {
+        // Only a source's default graph is its data, whatever kind the caller
+        // gave another of its graphs.
+        let kind = if self.may_be_mapped() || !self.kind.may_be_mapped() {
+            self.kind
+        } else {
+            MemberKind::SourceSystemGraph
+        };
+        PolicySource::new(kind, Arc::clone(&self.ledger_id))
+    }
+
+    /// Whether this graph may be read through the R2RML provider: a graph of
+    /// a kind that may be mapped, and the default one, which is the only graph
+    /// a mapping fills.
+    pub fn may_be_mapped(&self) -> bool {
+        self.kind.may_be_mapped() && self.g_id == DEFAULT_GRAPH_ID
     }
 
     /// Whether this graph carries a non-root view policy of its own. A member

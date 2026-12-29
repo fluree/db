@@ -148,8 +148,10 @@ WHERE {
 }
 ```
 
-Without the `FROM NAMED`, the `GRAPH` block resolves to nothing and the join is
-empty — the same dataset rule that applies to Iceberg sources.
+Without the `FROM NAMED`, the source is not in the query's dataset, and the
+`GRAPH` block naming it is refused with `400` `err:db/InvalidQuery` and the
+remedy (name it in `FROM NAMED`), the same dataset rule that applies to
+Iceberg sources.
 
 ### What is pushed to SQL
 

@@ -47,6 +47,11 @@ impl McpPrincipal {
         }
     }
 
+    /// The ledgers and graph sources this token reads; `None` for all of them.
+    pub fn readable_ledgers(&self) -> Option<Arc<HashSet<LedgerId>>> {
+        (!self.read_all).then(|| Arc::new(self.read_ledgers.clone()))
+    }
+
     /// Whether this token may read `ledger_id`. Issuer trust admits a token;
     /// its ledger claims decide what it reaches.
     pub fn can_read(&self, ledger_id: &LedgerId) -> bool {

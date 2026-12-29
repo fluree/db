@@ -117,6 +117,7 @@ impl Fluree {
             .map_or(db_ref.overlay, |o| o as &dyn OverlayProvider);
         let base = GraphDbRef::new(db_ref.snapshot, db_ref.g_id, overlay, db_ref.t);
         let graph_sources = crate::r2rml_provider!(self);
+        crate::graph_source::prepare_graph_sources([db], &graph_sources, options)?;
         let union = super::union_default_dataset(db, &executable);
         let inputs = RuleInputScope {
             default_graph: PlanningContext::current()
