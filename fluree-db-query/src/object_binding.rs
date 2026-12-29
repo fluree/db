@@ -101,6 +101,7 @@ pub(crate) fn late_materialized_object_binding(
             sid: Sid::new(0, format!("_:b{o_key}")),
             t: Some(t),
             op,
+            home: None,
         }),
         // Every string-dictionary datatype shares one `o_key` — the interned
         // lexical form — so the datatype is the whole of a string literal's
@@ -241,6 +242,10 @@ pub(crate) fn late_materialized_object_binding(
 /// nodes follow the same rule: the index stores a blank node as a subject,
 /// so its decoded `Sid` resolves to the id its encoded form carries.
 ///
+/// An `Iri` or `IriMatch` neither dictionary holds has no id, and takes the
+/// `Sid` the ledger codes it by: the form a decoded producer (VALUES, a block
+/// over another ledger) binds the same IRI in.
+///
 /// Returns `None` when the binding is already canonical or has no encoded
 /// equivalent: neither of [`TermDicts`]' dictionaries holds the value, or its
 /// datatype stays materialized on every lane. That is sound because every
@@ -255,7 +260,11 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
     match binding {
         Binding::Sid { t, op, .. } => Some(canonical_iri_id(binding, dicts)?.into_binding(*t, *op)),
         Binding::Iri(_) | Binding::IriMatch { .. } => {
-            Some(canonical_iri_id(binding, dicts)?.into_binding(None, None))
+            let sid = coded_iri(binding, dicts)?;
+            Some(match dicts.decoded_iri_id(&sid) {
+                Some(id) => id.into_binding(None, None),
+                None => Binding::sid(sid),
+            })
         }
         Binding::EncodedPid { .. } => encoded_iri_canonical(binding, dicts).flatten(),
         Binding::Lit {
@@ -645,9 +654,20 @@ pub(crate) fn canonical_iri_id(binding: &Binding, dicts: TermDicts<'_>) -> Optio
         Binding::EncodedSid { s_id, .. } => Some(IriId::Subject(*s_id)),
         Binding::EncodedPid { p_id } => Some(dicts.predicate_iri_id(*p_id)),
         Binding::Sid { sid, .. } => dicts.decoded_iri_id(sid),
-        Binding::Iri(iri) | Binding::IriMatch { iri, .. } => {
-            dicts.decoded_iri_id(&dicts.store.encode_iri(iri.as_ref()))
+        Binding::Iri(_) | Binding::IriMatch { .. } => {
+            dicts.decoded_iri_id(&coded_iri(binding, dicts)?)
         }
+        _ => None,
+    }
+}
+
+/// The `Sid` the ledger codes a binding's IRI by, for one that carries the
+/// IRI (`Iri`, `IriMatch`). An IRI no dictionary holds keys by it, so that it
+/// meets the same IRI bound as a `Sid`.
+#[inline]
+pub(crate) fn coded_iri(binding: &Binding, dicts: TermDicts<'_>) -> Option<Sid> {
+    match binding {
+        Binding::Iri(iri) | Binding::IriMatch { iri, .. } => Some(dicts.store.encode_iri(iri)),
         _ => None,
     }
 }
@@ -922,12 +942,16 @@ pub(crate) fn is_arena_encoded(binding: &Binding) -> bool {
 /// What crosses between a context and a scope derived from it (a `GRAPH`
 /// scope, a `SERVICE` body) that the receiving side could not decode.
 ///
-/// An encoded binding names a term of its store, and an arena literal carries
-/// the graph it was read from, so scopes over one store pass bindings on
-/// encoded, both ways. Only a side with no [`term_view`] gets them decoded,
-/// through the other side's view: a cross-ledger body, which runs with no
-/// store, on the way in; an outer default graph whose members are not
-/// certified to one store (they decode as they scan) on the way out.
+/// An encoded binding names a term of its store and dictionary novelty, and an
+/// arena literal carries the graph it was read from, so scopes over one store
+/// and novelty pass bindings on encoded, both ways. A side that could not
+/// decode them gets them decoded, through the other side's view:
+///
+/// - a side with no [`term_view`]: a cross-ledger body, which runs with no
+///   store, on the way in; an outer default graph whose members are not
+///   certified to one store (they decode as they scan) on the way out;
+/// - both sides, when each reads a store or novelty of its own (the ledger at
+///   another time): an id of one names another term in the other.
 ///
 /// [`term_view`]: crate::context::ExecutionContext::term_view
 pub(crate) struct ScopeCrossing {
@@ -944,6 +968,15 @@ impl ScopeCrossing {
         scope: &crate::context::ExecutionContext<'_>,
     ) -> Self {
         let (outer_view, scope_view) = (outer.term_view(), scope.term_view());
+        if outer_view.is_some()
+            && scope_view.is_some()
+            && !outer.terms().shares_ids_with(scope.terms())
+        {
+            return Self {
+                enter: outer_view,
+                leave: scope_view,
+            };
+        }
         let (enter, leave) = match (outer_view, scope_view) {
             (Some(outer_view), None) => (Some(outer_view), None),
             (None, Some(scope_view)) => (None, Some(scope_view)),
@@ -1133,7 +1166,12 @@ pub(crate) fn materialized_object_binding(
     op: Option<bool>,
 ) -> Binding {
     match val {
-        FlakeValue::Ref(sid) => Binding::Sid { sid, t, op },
+        FlakeValue::Ref(sid) => Binding::Sid {
+            sid,
+            t,
+            op,
+            home: None,
+        },
         other => {
             let dtc = match store.resolve_lang_tag(o_type).map(Arc::from) {
                 Some(lang) => DatatypeConstraint::LangTag(lang),

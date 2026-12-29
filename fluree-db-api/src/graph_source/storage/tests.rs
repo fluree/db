@@ -503,25 +503,27 @@ async fn two_sources_naming_one_gs_path_never_share_cached_metadata_or_manifests
             "default-sort-order-id": 0, "sort-orders": [], "properties": {},
         }))
         .unwrap();
+    let key = crate::graph_source::content_key::MetadataKey::for_test(GS_META);
+    let files = crate::graph_source::content_key::SnapshotFilesKey::new(&key, None);
     cache
-        .put_metadata(alice.scope(), GS_META, Arc::new(metadata))
+        .put_metadata(alice.scope(), &key, Arc::new(metadata))
         .await;
     assert_eq!(
         cache
             .put_scan_files(
                 alice.scope(),
-                GS_META,
+                &files,
                 Arc::new(CachedScanFiles::new(Vec::new(), false)),
             )
             .await,
         crate::graph_source::cache::ScanFilesKept::Budgeted
     );
-    assert!(cache.get_metadata(alice.scope(), GS_META).await.is_some());
-    assert!(cache.get_scan_files(alice.scope(), GS_META).await.is_some());
-    assert!(cache.get_metadata(bob.scope(), GS_META).await.is_none());
-    assert!(cache.get_scan_files(bob.scope(), GS_META).await.is_none());
+    assert!(cache.get_metadata(alice.scope(), &key).await.is_some());
+    assert!(cache.get_scan_files(alice.scope(), &files).await.is_some());
+    assert!(cache.get_metadata(bob.scope(), &key).await.is_none());
+    assert!(cache.get_scan_files(bob.scope(), &files).await.is_none());
     assert!(cache
-        .get_metadata(&StorageScope::shared(), GS_META)
+        .get_metadata(&StorageScope::shared(), &key)
         .await
         .is_none());
 }

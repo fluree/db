@@ -5872,11 +5872,114 @@ mod tests {
         );
     }
 
+    /// On a single ledger a `GRAPH` scope over a graph governed apart from
+    /// the view carries that graph's own policy, a graph with none of its own
+    /// is read unfiltered, and every other graph keeps the view's.
+    #[test]
+    fn a_ledger_graph_scope_classifies_by_the_policy_that_governs_the_graph() {
+        use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::LedgerSnapshot;
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        const GOVERNED: &str = "http://example.org/governed";
+        const UNGOVERNED: &str = "http://example.org/ungoverned";
+        const SHARED: &str = "http://example.org/shared";
+        let mut snapshot = LedgerSnapshot::genesis("test:main");
+        let graphs = snapshot
+            .graph_registry
+            .apply_delta([GOVERNED, UNGOVERNED, SHARED]);
+        let g_id = |iri: &str| {
+            let (g_id, _) = graphs.iter().find(|(_, g)| &**g == iri).expect("graph");
+            *g_id
+        };
+        let (governed, ungoverned) = (g_id(GOVERNED), g_id(UNGOVERNED));
+        let vars = VarRegistry::new();
+        let ssn = Sid::new(100, "ssn");
+        let name = Sid::new(100, "name");
+        let covering = |predicate: &Sid| {
+            let mut set = PolicySet::default();
+            set.by_property
+                .entry(predicate.clone())
+                .or_default()
+                .push(PropertyPolicyEntry {
+                    idx: 0,
+                    class_check_needed: false,
+                });
+            Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+                PolicyWrapper::new(set, PolicySet::default(), false, true, HashMap::new()),
+                None,
+            ))))
+        };
+        let view_policy = covering(&name);
+        let graph_policy = covering(&ssn);
+
+        let mut ctx = ExecutionContext::new(&snapshot, &vars);
+        ctx.policy_enforcer = Some(Arc::clone(&view_policy));
+        ctx.graph_policies = Some(Arc::new(
+            GraphPolicies::of_view(Some(Arc::clone(&view_policy)))
+                .with_graph(governed, Some(Arc::clone(&graph_policy)))
+                .with_graph(ungoverned, None),
+        ));
+
+        let scope = ctx.with_active_graph(Arc::from(GOVERNED));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &graph_policy)),
+            "the scope carries the graph's own enforcer"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &ssn),
+            PredicateFastPath::Decline,
+            "a predicate the graph's policy covers"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow,
+            "a predicate only the view's policy covers"
+        );
+        assert!(
+            !scope.allow_unfiltered(),
+            "no lane reads the whole scope unfiltered"
+        );
+
+        let scope = ctx.with_active_graph(Arc::from(UNGOVERNED));
+        assert!(
+            scope.policy_enforcer.is_none(),
+            "a graph governed apart with no policy of its own"
+        );
+        assert_eq!(
+            cursor_fast_path_for_predicate(&scope, &name),
+            PredicateFastPath::Allow
+        );
+
+        let scope = ctx.with_active_graph(Arc::from(SHARED));
+        assert!(
+            scope
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &view_policy)),
+            "any other graph keeps the view's policy"
+        );
+        let nested = ctx
+            .with_active_graph(Arc::from(GOVERNED))
+            .with_active_graph(Arc::from(SHARED));
+        assert!(
+            nested
+                .policy_enforcer
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &view_policy)),
+            "a scope nested in a governed one resolves its own graph"
+        );
+    }
+
     /// A member reads under the same policy at any `GRAPH` depth. Inside
     /// `GRAPH <a> { GRAPH <b> { … } }` a member that inherits reads under the
     /// query's policy, not `a`'s, and so does the per-member scan built
-    /// inside it; an unrestricted member reads unfiltered under both; and
-    /// leaving the scopes restores the query's policy.
+    /// inside it; and an unrestricted member reads unfiltered under both.
     #[test]
     fn a_member_reads_under_the_same_policy_at_any_scope_depth() {
         use crate::dataset::{DataSet, GraphRef, MemberKind, MemberPolicy, PolicySource};
@@ -5967,11 +6070,6 @@ mod tests {
             cursor_fast_path_for_predicate(&open, &ssn),
             PredicateFastPath::Allow,
             "neither the query's nor `a`'s policy decides it"
-        );
-
-        assert!(
-            is(&nested.with_default_graph(), &query_policy),
-            "leaving the scopes restores the query's policy"
         );
 
         // An unrestricted member of a dataset spanning ledgers has no policy
@@ -6145,6 +6243,102 @@ mod tests {
         let clean = ExecutionContext::new(&snapshot, &vars).with_eager_materialization();
         for output in [LaneOutput::Encoded, LaneOutput::DecodesForEager] {
             assert!(matches!(admit(&clean, output), Some(ProbeLanePlan::Clean)));
+        }
+    }
+
+    /// The memos a join keeps for a dataset member hold nothing a view policy
+    /// decided, so they serve one graph under any policy: a context under a
+    /// policy that covers the predicate and one under none share the
+    /// translated ops, whichever filled them, and the ops are the overlay's
+    /// every fact. What a policy decides stays each context's own: only the
+    /// governed one declines the raw-row lanes.
+    #[test]
+    fn kept_member_caches_hold_nothing_a_policy_decided() {
+        use crate::policy::QueryPolicyEnforcer;
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::dict_novelty::DictNovelty;
+        use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot};
+        use fluree_db_novelty::Novelty;
+        use fluree_db_policy::{PolicyContext, PolicySet, PolicyWrapper, PropertyPolicyEntry};
+        use std::collections::HashMap;
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let store = Arc::new(BinaryIndexStore::empty());
+        let pred = Sid::new(100, "ssn");
+        let flakes: Vec<Flake> = ["a", "b", "c"]
+            .iter()
+            .map(|s| Flake {
+                g: None,
+                s: Sid::new(100, *s),
+                p: pred.clone(),
+                o: FlakeValue::Ref(Sid::new(100, "o")),
+                dt: Sid::new(fluree_vocab::namespaces::JSON_LD, "id"),
+                t: 1,
+                op: true,
+                m: None,
+            })
+            .collect();
+        let mut dict = DictNovelty::with_watermarks(vec![], 0);
+        dict.populate_from_flakes(&flakes);
+        let dict = Arc::new(dict);
+        let mut novelty = Novelty::new(0);
+        novelty
+            .apply_commit(flakes, 1, &Default::default())
+            .unwrap();
+
+        // A default-allow view policy that covers `ssn`.
+        let mut view = PolicySet::default();
+        view.by_property
+            .entry(pred.clone())
+            .or_default()
+            .push(PropertyPolicyEntry {
+                idx: 0,
+                class_check_needed: false,
+            });
+        let governed = Arc::new(QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(
+            PolicyWrapper::new(view, PolicySet::default(), false, true, HashMap::new()),
+            None,
+        ))));
+        // The member's context, as an eager scope derives it, under `policy`.
+        let member = |policy: Option<&Arc<QueryPolicyEnforcer>>| {
+            let ctx = ExecutionContext::with_time_and_overlay(&snapshot, &vars, 1, None, &novelty)
+                .with_binary_store(Arc::clone(&store), 0)
+                .with_dict_novelty(Arc::clone(&dict))
+                .with_eager_materialization();
+            match policy {
+                Some(enforcer) => ctx.with_policy_enforcer(Arc::clone(enforcer)),
+                None => ctx,
+            }
+        };
+        let ops = |ctx: &ExecutionContext<'_>| {
+            cached_overlay_ops(ctx, &store, 0, RunSortOrder::Psot, &pred)
+                .expect("translate")
+                .expect("every fact translates")
+        };
+        let declines = |ctx: &ExecutionContext<'_>| {
+            match probe_lane_admission(ctx, &[&pred], LaneOutput::DecodesForEager) {
+                Some(ProbeLanePlan::Decline) => true,
+                // Planned against the overlay: the lane may run.
+                None => false,
+                Some(_) => panic!("the graph has an overlay to plan against"),
+            }
+        };
+
+        for (first, later) in [(Some(&governed), None), (None, Some(&governed))] {
+            let mut kept = None;
+            let filler = member(first).keeping_caches(&mut kept);
+            let filled = ops(&filler);
+            assert_eq!(filled.len(), 3, "every fact of the overlay, hidden or not");
+
+            let reader = member(later).keeping_caches(&mut kept);
+            assert!(
+                overlay_ops_cached(&reader, &store, 0, RunSortOrder::Psot, &pred),
+                "one graph's memos, whatever policy it is read under"
+            );
+            assert!(Arc::ptr_eq(&ops(&reader), &filled));
+            assert_eq!(declines(&filler), first.is_some());
+            assert_eq!(declines(&reader), later.is_some());
         }
     }
 

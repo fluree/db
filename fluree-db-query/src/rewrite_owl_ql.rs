@@ -550,6 +550,7 @@ fn rewrite_owl_ql_single_pattern(
         | Pattern::Exists(_)
         | Pattern::NotExists(_)
         | Pattern::Graph { .. }
+        | Pattern::Lookup(_)
         | Pattern::Service(_)
         | Pattern::EdgeAnnotation { .. }
         | Pattern::DefaultGraphSource { .. } => {

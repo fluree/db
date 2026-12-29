@@ -134,12 +134,6 @@ impl NamespaceTable {
         }
     }
 
-    /// This table, shared, where a write staged on `snapshot` registered a
-    /// namespace; `None` while it is still the snapshot's own.
-    pub fn staged_over(&self, snapshot: &NamespaceTable) -> Option<Arc<NamespaceTable>> {
-        (self.id() != snapshot.id()).then(|| Arc::new(self.clone()))
-    }
-
     /// Register each built-in namespace this table lacks, as every registry
     /// layered over it would. A built-in that contradicts an entry is left
     /// out.

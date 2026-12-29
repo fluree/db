@@ -93,6 +93,9 @@ mod span_capture;
 // Top-k cases over `silver.versions`, in a module of their own.
 mod iceberg_local_fs_top_k;
 
+// A path-based table deleted and written again at its location (#2638).
+mod iceberg_local_fs_reused_location;
+
 const PEOPLE_R2RML: &str = r#"
     @prefix rr: <http://www.w3.org/ns/r2rml#> .
     @prefix ex: <http://example.org/> .
@@ -2081,6 +2084,7 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
 async fn every_spelling_of_a_sources_address_reads_it() {
     const GS: &str = "spelled-people:main";
     const NATIVE: &str = "spelled-crm:main";
+    const OTHER: &str = "spelled-other:main";
     let location = table_location();
     allow_fixture_roots();
     let fluree = FlureeBuilder::memory().build_memory();
@@ -2099,6 +2103,7 @@ async fn every_spelling_of_a_sources_address_reads_it() {
         )
         .await
         .expect("insert");
+    fluree.create_ledger(OTHER).await.expect("ledger");
     // The fixture's first snapshot, which holds 3 of its 5 rows.
     let first = {
         use fluree_db_iceberg::catalog::{SendCatalogClient, TableIdentifier};
@@ -2192,6 +2197,19 @@ async fn every_spelling_of_a_sources_address_reads_it() {
             "pinned outside the dataset",
             format!("FROM <{NATIVE}>"),
             in_graph(&format!("<{pinned}>")),
+            remedy,
+        ),
+        // Such a block over several ledgers runs once per batch of rows.
+        (
+            "outside a dataset of two ledgers",
+            format!("FROM <{NATIVE}> FROM NAMED <{OTHER}>"),
+            in_graph(&format!("<{GS}>")),
+            remedy,
+        ),
+        (
+            "urn outside a dataset of two ledgers",
+            format!("FROM <{NATIVE}> FROM NAMED <{OTHER}>"),
+            in_graph(&format!("<{urn}>")),
             remedy,
         ),
     ];

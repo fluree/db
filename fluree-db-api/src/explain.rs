@@ -197,6 +197,10 @@ fn logical_node(
                 JsonValue::Array(branches.iter().map(|b| children(b)).collect()),
             );
         }
+        Pattern::Lookup(block) => {
+            node.insert("kind".into(), json!("lookup"));
+            node.insert("patterns".into(), children(&block.patterns));
+        }
         Pattern::Subquery(sq) => {
             node.insert("kind".into(), json!("subquery"));
             node.insert(
@@ -449,7 +453,8 @@ impl ExplainScope<'_> {
         if !self.reads_union(requested_union) {
             return None;
         }
-        self.union_view.map(crate::view::union_default_graph_of)
+        self.union_view
+            .map(|view| crate::view::union_default_graph_of(view, None))
     }
 }
 

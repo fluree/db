@@ -753,6 +753,13 @@ pub enum Commands {
         action: ClusterAction,
     },
 
+    /// Back up a Raft cluster to a repository, and restore one from it
+    #[cfg(feature = "server")]
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+
     /// Drop a ledger or graph source. A dropped ledger's data is kept until
     /// purged, so it can be restored; `--hard` deletes it now.
     Drop {
@@ -1848,6 +1855,12 @@ pub enum Commands {
         action: SqlAction,
     },
 
+    /// Manage API graph sources (properties read from a JSON API as a query runs)
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
+
     /// Manage Delta Lake graph sources (R2RML over Delta tables)
     Delta {
         #[command(subcommand)]
@@ -2676,6 +2689,224 @@ pub enum EncryptionAction {
 
     /// Print a fresh base64 AES-256 key for AES256Key / AES256Keys
     GenerateKey,
+}
+
+/// Where a backup repository is, and the key it is encrypted under.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Clone)]
+pub struct BackupRepoArgs {
+    /// The repository: a folder, or `s3://bucket/prefix`
+    #[arg(long, value_name = "LOCATION", required_unless_present = "repo_config")]
+    pub repo: Option<String>,
+
+    /// Endpoint of an S3-compatible service holding the repository
+    #[arg(long, value_name = "URL")]
+    pub repo_endpoint: Option<String>,
+
+    /// Key everything in the repository is encrypted under: 32 bytes in
+    /// base64, as `fluree encryption generate-key` prints. Give the same
+    /// one to every command, here or in FLUREE_BACKUP_KEY
+    #[arg(long, value_name = "KEY")]
+    pub repo_key: Option<String>,
+
+    /// The repository as a connection config (JSON-LD), in place of --repo
+    /// and --repo-key: for a set of keys, or other S3 settings
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["repo", "repo_endpoint", "repo_key"]
+    )]
+    pub repo_config: Option<PathBuf>,
+}
+
+#[cfg(feature = "server")]
+impl std::fmt::Debug for BackupRepoArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupRepoArgs")
+            .field("repo", &self.repo)
+            .field("repo_endpoint", &self.repo_endpoint)
+            .field("repo_key", &self.repo_key.as_ref().map(|_| "<redacted>"))
+            .field("repo_config", &self.repo_config)
+            .finish()
+    }
+}
+
+/// The store a cluster's nodes keep their ledgers in, as the server is
+/// configured with it.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct BackupStoreArgs {
+    /// The cluster's storage folder (the server's --storage-path)
+    #[arg(
+        long,
+        value_name = "DIR",
+        required_unless_present = "connection_config"
+    )]
+    pub storage_path: Option<PathBuf>,
+
+    /// The server's connection config (JSON-LD), for S3 storage
+    #[arg(long, value_name = "PATH", conflicts_with = "storage_path")]
+    pub connection_config: Option<PathBuf>,
+}
+
+/// How to reach a cluster's admin routes.
+#[cfg(feature = "server")]
+#[derive(clap::Args, Debug, Clone)]
+pub struct BackupClusterArgs {
+    /// Admin URL of a cluster member's private listener
+    /// (e.g. http://node-1:9090). Repeat for each member; the leader
+    /// answers.
+    #[arg(long = "cluster", value_name = "URL", required = true)]
+    pub members: Vec<String>,
+
+    /// Bearer token for the admin routes, when the server requires one
+    #[arg(long, env = "FLUREE_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
+}
+
+/// `backup` subcommands.
+#[cfg(feature = "server")]
+#[derive(Subcommand, Debug)]
+pub enum BackupAction {
+    /// Create an empty repository
+    Init {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this (the newest is always
+        /// kept). Default: keep every checkpoint.
+        #[arg(long)]
+        keep_days: Option<u32>,
+    },
+
+    /// Change how long the repository keeps checkpoints
+    Policy {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// How many days back a restore can reach: a checkpoint expires
+        /// once the one after it is older than this
+        #[arg(long, required_unless_present = "keep_all")]
+        keep_days: Option<u32>,
+
+        /// Keep every checkpoint
+        #[arg(long, conflicts_with = "keep_days")]
+        keep_all: bool,
+    },
+
+    /// Back up the cluster: take a checkpoint, copy what changed, publish it,
+    /// then expire and collect by the repository's policy
+    Run {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        #[command(flatten)]
+        cluster: BackupClusterArgs,
+
+        /// Publish without expiring or collecting
+        #[arg(long)]
+        no_collect: bool,
+
+        /// Stop copying after this long (e.g. 14m, 2h) and exit with code
+        /// 5. The next run continues where this one stopped.
+        #[arg(long, value_name = "DURATION")]
+        time_limit: Option<String>,
+
+        /// Back up a cluster whose storage is encrypted into a repository
+        /// that is not
+        #[arg(long)]
+        allow_plaintext: bool,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Bring the repository's permanent erasures and removals up to date,
+    /// without a backup. Every run does this; between runs it shortens how
+    /// long an erasure is known to the cluster alone
+    SyncErasures {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        /// Sync from a cluster whose storage is encrypted into a repository
+        /// that is not
+        #[arg(long)]
+        allow_plaintext: bool,
+
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the repository's checkpoints and jobs
+    List {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// Print the repository state as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore a checkpoint into a new cluster whose store is empty
+    Restore {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// The new cluster's store
+        #[command(flatten)]
+        store: BackupStoreArgs,
+
+        #[command(flatten)]
+        cluster: BackupClusterArgs,
+
+        /// The checkpoint to restore. Default: the newest.
+        #[arg(long)]
+        checkpoint: Option<String>,
+
+        /// Restore an encrypted repository into a cluster whose storage is
+        /// not encrypted
+        #[arg(long)]
+        allow_plaintext: bool,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Drop a job whose run stopped and that no later run should finish,
+    /// such as a restore you are giving up. Refuses a job whose lease is
+    /// live. A restore is aborted in its cluster first, which drops what the
+    /// restore staged; one the cluster already installed is not aborted
+    Abort {
+        #[command(flatten)]
+        repo: BackupRepoArgs,
+
+        /// The job's id, as `fluree backup list` shows it
+        job: String,
+
+        /// For a restore: admin URL of a member of the cluster it restores
+        /// into. Repeat for each member; the leader answers.
+        #[arg(long = "cluster", value_name = "URL")]
+        members: Vec<String>,
+
+        /// Bearer token for the admin routes, when the server requires one
+        #[arg(long, env = "FLUREE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+
+        /// For a restore into a cluster you are discarding: drop the job
+        /// without asking the cluster, so whether it installed stays unknown
+        #[arg(long, conflicts_with = "members")]
+        repository_only: bool,
+    },
 }
 
 /// `cluster` subcommands.
@@ -4208,6 +4439,141 @@ pub enum IcebergAction {
         #[arg(long)]
         remote: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ApiAction {
+    /// Check a mapping, and show the request it makes and the triples it reads
+    ///
+    /// Reads files only: no project, no ledger, and no call is made. Without
+    /// --input it checks the mapping and lists the values its request needs.
+    ///
+    /// Examples:
+    ///   fluree api test payees.json
+    ///   fluree api test payees.json --input payeeId=8f2 --response sample.json
+    #[command(verbatim_doc_comment)]
+    Test(ApiTestArgs),
+
+    /// Print the JSON Schema of the mapping format, for an editor
+    Schema,
+
+    /// Map a JSON API as a graph source
+    ///
+    /// Queries then read its properties for the subjects they have found, one
+    /// request each, through GRAPH <name:main>. Registering makes no request.
+    ///
+    /// Examples:
+    ///   fluree api map payee-api --base-url https://api.example.com/v1 --mapping payees.json --ledger payments:main --auth-bearer-env PAYEE_API_TOKEN
+    ///   fluree api map crm --base-url http://localhost:9000 --mapping people.json --mapping firms.json --header-env X-Api-Key=CRM_KEY
+    #[command(verbatim_doc_comment)]
+    Map(Box<ApiMapArgs>),
+
+    /// List mapped graph sources (API, SQL, Iceberg, Delta and R2RML)
+    List {
+        /// List graph sources on a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Show details for a mapped graph source
+    Info {
+        /// Graph source name
+        name: String,
+
+        /// Query a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+
+    /// Drop a mapped graph source
+    Drop {
+        /// Graph source name
+        name: String,
+
+        /// Required flag to confirm deletion
+        #[arg(long)]
+        force: bool,
+
+        /// Execute against a remote server (by remote name, e.g., "origin")
+        #[arg(long)]
+        remote: Option<String>,
+    },
+}
+
+/// Arguments for mapping a JSON API as a graph source.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ApiMapArgs {
+    /// Graph source name (e.g., "payee-api")
+    pub name: String,
+
+    /// Execute against a remote server (by remote name, e.g., "origin")
+    #[arg(long)]
+    pub remote: Option<String>,
+
+    /// What every request's path is under (e.g., "https://api.example.com/v1")
+    #[arg(long, value_name = "URL")]
+    pub base_url: String,
+
+    /// Mapping file, as `fluree api test` checks it (repeatable). Its file name
+    /// is what messages call the mapping
+    #[arg(long, value_name = "FILE", required = true)]
+    pub mapping: Vec<PathBuf>,
+
+    /// Ledger (name:branch) that a mapping's `subject` shape is checked in,
+    /// before a subject is asked about
+    #[arg(long, value_name = "LEDGER")]
+    pub ledger: Option<String>,
+
+    /// Branch name (defaults to "main")
+    #[arg(long)]
+    pub branch: Option<String>,
+
+    #[command(flatten)]
+    pub auth: CatalogAuthArgs,
+
+    /// Header sent with every request (repeatable). Stored with the graph
+    /// source; for a secret, prefer --header-env
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
+
+    /// Header whose value an environment variable holds (repeatable), read by
+    /// the process that makes the requests. The value is not stored. With
+    /// --remote, the server must list the variable in
+    /// FLUREE_GRAPH_SOURCE_SECRET_ENV_VARS
+    #[arg(long, value_name = "NAME=VAR")]
+    pub header_env: Vec<String>,
+
+    /// A limit on what one query may ask of the API (repeatable):
+    /// calls_per_query, in_flight_per_query, in_flight, timeout_secs,
+    /// retry_secs, response_bytes, kept_bytes
+    #[arg(long, value_name = "NAME=NUMBER")]
+    pub limit: Vec<String>,
+
+    /// Model ledger (name:branch) governing this source: its default graph
+    /// supplies the view policies (`fluree model access enable <model> ...`)
+    /// and the class/property hierarchy they entail over.
+    #[arg(long, value_name = "LEDGER")]
+    pub model: Option<String>,
+
+    /// Fallback for governed requests that match no policy: `true` keeps the
+    /// source readable under authentication without a model (unset: deny).
+    #[arg(long, value_name = "BOOL")]
+    pub default_allow: Option<bool>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ApiTestArgs {
+    /// The mapping file (JSON)
+    pub mapping: PathBuf,
+
+    /// A saved response to read triples from (JSON)
+    #[arg(long, value_name = "FILE")]
+    pub response: Option<PathBuf>,
+
+    /// A value for one of the mapping's inputs, by the name in its placeholder,
+    /// such as payeeId=8f2 or session.customerId=42 (repeatable)
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub input: Vec<String>,
 }
 
 #[derive(Debug, Clone, Subcommand)]

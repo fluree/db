@@ -261,6 +261,190 @@ async fn a_graph_source_the_server_holds_wins_over_a_tracked_remote_of_its_name(
         .stderr(predicate::str::contains("routing through local server"));
 }
 
+/// Four people, three of whom a stored datalog rule derives as
+/// `ex:HighEarner`, so a budget of one fact caps the run.
+const EARNERS: &str = r#"@prefix ex: <http://example.org/> .
+@prefix f: <https://ns.flur.ee/db#> .
+ex:p0 ex:name "P0" ; ex:salary 150000 .
+ex:p1 ex:name "P1" ; ex:salary 250000 .
+ex:p2 ex:name "P2" ; ex:salary 300000 .
+ex:p3 ex:name "P3" ; ex:salary 400000 .
+ex:highEarnerRule f:rule "PREFIX ex: <http://example.org/> CONSTRUCT { ?p a ex:HighEarner } WHERE { ?p ex:salary ?s FILTER(?s > 200000) }"^^f:sparql ."#;
+
+/// `--track` with `--format csv` / `tsv` against a server: the CLI sends the
+/// tracking headers with `Accept: text/csv`, writes the body as the untracked
+/// query writes it, and prints the tally the server put in the `x-fdb-*`
+/// headers on its stderr footer, a capped reasoning run included. The CLI
+/// refused the combination before the server could answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_csv_query_through_the_server_prints_the_tally() {
+    let dir = project();
+    let _server = ProjectServer::start(dir.path(), &[]).await;
+    fluree(dir.path())
+        .args(["create", "earners"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args(["insert", "-e", EARNERS])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("routing through local server"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let select = "SELECT ?n ?s WHERE { ?p <http://example.org/name> ?n ; \
+                  <http://example.org/salary> ?s } ORDER BY ?n";
+    for format in ["csv", "tsv"] {
+        let (untracked, _) = run(&["query", "--sparql", "--format", format, "-e", select]);
+        let (tracked, footer) = run(&[
+            "query", "--sparql", "--format", format, "--track", "-e", select,
+        ]);
+        assert_eq!(
+            tracked, untracked,
+            "{format}: stdout is the untracked output"
+        );
+        assert!(untracked.contains("P3"), "{format}: {untracked}");
+        assert!(
+            footer.contains("fuel ") && footer.contains("time "),
+            "{format}: {footer}"
+        );
+    }
+
+    let names = "PREFIX ex: <http://example.org/>\n\
+                 SELECT ?n WHERE { ?p a ex:HighEarner ; ex:name ?n } ORDER BY ?n";
+    let capped = format!("# PRAGMA reasoning: datalog\n# PRAGMA reasoning-max-facts: 1\n{names}");
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &capped,
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let complete = format!("# PRAGMA reasoning: datalog\n{names}");
+    let (_, footer) = run(&[
+        "query", "--sparql", "--format", "csv", "--track", "-e", &complete,
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+}
+
+/// A JSON-LD query through the server in `--format csv` / `tsv`: the CLI
+/// asks the ledger route for the text (which serves JSON-LD CSV and TSV as
+/// it does SPARQL's), tracked or not, and a tracked run's footer carries the
+/// tally from the `x-fdb-*` headers, a capped reasoning run included. The
+/// CLI refused JSON-LD there as SPARQL-only. With `--at` it still refuses,
+/// saying why: the server answers a time-pinned JSON-LD query in JSON only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_jsonld_csv_query_through_the_server_is_answered_in_csv() {
+    let dir = project();
+    let _server = ProjectServer::start(dir.path(), &[]).await;
+    fluree(dir.path())
+        .args(["create", "jsonld-csv"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args(["insert", "-e", EARNERS])
+        .assert()
+        .success();
+
+    let run = |args: &[&str]| {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("routing through local server"), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let select = r#"{"@context": {"ex": "http://example.org/"}, "select": ["?n", "?s"],
+                     "where": {"@id": "?p", "ex:name": "?n", "ex:salary": "?s"}, "orderBy": "?n"}"#;
+    for (format, header) in [("csv", "n,s"), ("tsv", "n\ts")] {
+        let (untracked, footer) = run(&["query", "--jsonld", "--format", format, "-e", select]);
+        assert_eq!(
+            untracked.lines().next(),
+            Some(header),
+            "{format}: {untracked}"
+        );
+        assert_eq!(untracked.lines().count(), 5, "{format}: {untracked}");
+        assert!(untracked.contains("P3"), "{format}: {untracked}");
+        assert!(!footer.contains("fuel "), "{format}: untracked: {footer}");
+        let (tracked, footer) = run(&[
+            "query", "--jsonld", "--format", format, "--track", "-e", select,
+        ]);
+        assert_eq!(
+            tracked, untracked,
+            "{format}: stdout is the untracked output"
+        );
+        assert!(
+            footer.contains("fuel ") && footer.contains("time "),
+            "{format}: {footer}"
+        );
+    }
+
+    let names = |budget: &str| {
+        format!(
+            r#"{{"@context": {{"ex": "http://example.org/"}}, "select": ["?n"],
+                "where": {{"@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n"}},
+                "reasoning": "datalog"{budget}}}"#
+        )
+    };
+    let (_, footer) = run(&[
+        "query",
+        "--jsonld",
+        "--format",
+        "csv",
+        "--track",
+        "-e",
+        &names(r#", "reasoningBudget": {"maxFacts": 1}"#),
+    ]);
+    assert!(
+        footer.contains("reasoning capped (facts): results may be incomplete"),
+        "{footer}"
+    );
+    let (rows, footer) = run(&[
+        "query",
+        "--jsonld",
+        "--format",
+        "csv",
+        "--track",
+        "-e",
+        &names(""),
+    ]);
+    assert!(!footer.contains("reasoning capped"), "{footer}");
+    assert_eq!(
+        rows.lines().count(),
+        4,
+        "the header and three earners: {rows}"
+    );
+
+    // No route answers a query pinned to a time in CSV or TSV, in either
+    // language, so both are refused before a request is sent.
+    let sparql = "PREFIX ex: <http://example.org/> SELECT ?n WHERE { ?p ex:name ?n }";
+    for (what, args) in [
+        (
+            "jsonld",
+            [
+                "query", "--jsonld", "--format", "csv", "--at", "1", "-e", select,
+            ],
+        ),
+        (
+            "sparql",
+            [
+                "query", "--sparql", "--format", "csv", "--at", "1", "-e", sparql,
+            ],
+        ),
+    ] {
+        let out = fluree(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{what}: {stderr}");
+        assert!(
+            stderr.contains("--at is not supported on remote ledgers"),
+            "{what}: {stderr}"
+        );
+    }
+}
+
 /// #1833's ledger: `ex:secret` is hidden by a required view policy only an
 /// `ex:Admin` identity passes, everything else is allowed, and
 /// `ex:userIdentity` selects both policies through `f:policyClass`.
@@ -459,4 +643,225 @@ async fn policy_and_tracking_flags_reach_the_server_on_every_query_route() {
         stderr.contains("--no-default-allow") && stderr.contains("null"),
         "{stderr}"
     );
+}
+
+/// Who has a secret, in both languages, for the CSV / TSV tests below.
+const SECRETS: [(&str, &str); 2] = [
+    (
+        "--sparql",
+        "PREFIX ex: <http://example.org/> SELECT ?name ?secret \
+         WHERE { ?s ex:name ?name . OPTIONAL { ?s ex:secret ?secret } }",
+    ),
+    (
+        "--jsonld",
+        r#"{"@context":{"ex":"http://example.org/"},"select":["?name","?secret"],
+            "where":[{"@id":"?s","ex:name":"?name"},["optional",{"@id":"?s","ex:secret":"?secret"}]]}"#,
+    ),
+];
+
+/// The JSON-LD query of [`SECRETS`] with a null the policy flags disagree
+/// with, and the flags and the flag its refusal names.
+fn nulled_secrets() -> [(String, &'static [&'static str], &'static str); 3] {
+    let with = |opts: &str| {
+        let query = SECRETS[1].1.strip_suffix('}').unwrap();
+        format!(r#"{query},"opts":{opts}}}"#)
+    };
+    [
+        (with("null"), &AS_USER, "--as"),
+        (with(r#"{"identity":null}"#), &AS_USER, "--as"),
+        (
+            with(r#"{"default-allow":null}"#),
+            &["--no-default-allow"],
+            "--no-default-allow",
+        ),
+    ]
+}
+
+/// The policy flags hold when a query is asked for in CSV or TSV through a
+/// server. The ledger route serves neither under a policy, so each such
+/// request is refused; none is answered without the policy. A null in the
+/// query's `opts` cannot clear a flag there either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_flags_hold_on_a_csv_or_tsv_query_through_the_server() {
+    let dir = project();
+    let _server = ProjectServer::start(dir.path(), &[]).await;
+    fluree(dir.path())
+        .args(["create", "bug-repro"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args(["insert", "-e", BUG_REPRO])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("routing through local server"));
+
+    let run = |language: &str, format: &str, query: &str, flags: &[&str]| {
+        let out = fluree(dir.path())
+            .args(["query", language, "--format", format, "-e", query])
+            .args(flags)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    for format in ["csv", "tsv"] {
+        for (language, query) in SECRETS {
+            for track in [&[][..], &["--track"]] {
+                let what = format!("{language} {format} {track:?}");
+                let (ok, stdout, stderr) = run(language, format, query, track);
+                assert!(ok && stdout.contains("ssn-"), "{what}: control: {stderr}");
+
+                for flags in [&AS_USER[..], &["--no-default-allow"]] {
+                    let flags = [flags, track].concat();
+                    let (ok, stdout, stderr) = run(language, format, query, &flags);
+                    assert!(!ok, "{what} {flags:?}: {stdout}");
+                    assert!(!stdout.contains("ssn-"), "{what} {flags:?}: {stdout}");
+                    assert!(
+                        stderr.contains("not supported for identity-scoped"),
+                        "{what} {flags:?}: {stderr}"
+                    );
+                }
+            }
+        }
+        for (query, flags, named) in nulled_secrets() {
+            let (ok, stdout, stderr) = run("--jsonld", format, &query, flags);
+            assert!(
+                !ok && !stdout.contains("ssn-"),
+                "{format} {query}: {stdout}"
+            );
+            assert!(
+                stderr.contains(named) && stderr.contains("null"),
+                "{format} {query}: {stderr}"
+            );
+        }
+    }
+}
+
+/// The same locally, where CSV and TSV are answered under a policy: the rows
+/// the policy shows, tracked or not, and a null cannot clear a flag.
+#[test]
+fn policy_flags_hold_on_a_local_csv_or_tsv_query() {
+    let dir = project();
+    fluree(dir.path())
+        .args(["create", "bug-repro"])
+        .assert()
+        .success();
+    fluree(dir.path())
+        .args(["insert", "-e", BUG_REPRO])
+        .assert()
+        .success();
+
+    let run = |language: &str, format: &str, query: &str, flags: &[&str]| {
+        let out = fluree(dir.path())
+            .args(["query", language, "--format", format, "-e", query])
+            .args(flags)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    for format in ["csv", "tsv"] {
+        for (language, query) in SECRETS {
+            for track in [&[][..], &["--track"]] {
+                let what = format!("{language} {format} {track:?}");
+                let (ok, stdout, stderr) = run(language, format, query, track);
+                assert!(ok && stdout.contains("ssn-"), "{what}: control: {stderr}");
+
+                let flags = [&AS_USER[..], track].concat();
+                let (ok, stdout, stderr) = run(language, format, query, &flags);
+                assert!(ok, "{what}: {stderr}");
+                assert!(
+                    stdout.contains("Alice") && !stdout.contains("ssn-"),
+                    "{what}: {stdout}"
+                );
+            }
+        }
+        for (query, flags, named) in nulled_secrets() {
+            let (ok, stdout, stderr) = run("--jsonld", format, &query, flags);
+            assert!(
+                !ok && !stdout.contains("ssn-"),
+                "{format} {query}: {stdout}"
+            );
+            assert!(
+                stderr.contains(named) && stderr.contains("null"),
+                "{format} {query}: {stderr}"
+            );
+        }
+    }
+}
+
+/// A tracked query on the connection route says when a reasoning budget cut
+/// the run short, through a server and locally, as the ledger route does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_connection_query_says_when_reasoning_was_capped() {
+    for served in [true, false] {
+        let dir = project();
+        let _server = if served {
+            Some(ProjectServer::start(dir.path(), &[]).await)
+        } else {
+            None
+        };
+        fluree(dir.path())
+            .args(["create", "earners"])
+            .assert()
+            .success();
+        fluree(dir.path())
+            .args(["insert", "-e", EARNERS])
+            .assert()
+            .success();
+
+        let sparql = |budget: &str| {
+            format!(
+                "# PRAGMA reasoning: datalog\n{budget}PREFIX ex: <http://example.org/>\n\
+                 SELECT ?n FROM <earners:main> WHERE {{ ?p a ex:HighEarner ; ex:name ?n }}"
+            )
+        };
+        let jsonld = |budget: &str| {
+            format!(
+                r#"{{"@context": {{"ex": "http://example.org/"}}, "from": "earners:main",
+                    "select": ["?n"], "where": {{"@id": "?p", "@type": "ex:HighEarner", "ex:name": "?n"}},
+                    "reasoning": "datalog"{budget}}}"#
+            )
+        };
+        for (language, capped, complete) in [
+            (
+                "--sparql",
+                sparql("# PRAGMA reasoning-max-facts: 1\n"),
+                sparql(""),
+            ),
+            (
+                "--jsonld",
+                jsonld(r#", "reasoningBudget": {"maxFacts": 1}"#),
+                jsonld(""),
+            ),
+        ] {
+            for (query, is_capped) in [(capped, true), (complete, false)] {
+                let what = format!("served {served}, {language}, capped {is_capped}");
+                let out = fluree(dir.path())
+                    .args(["query", "--connection", language, "--format", "json"])
+                    .args(["--track", "-e", &query])
+                    .output()
+                    .unwrap();
+                let footer = String::from_utf8(out.stderr).unwrap();
+                assert!(out.status.success(), "{what}: {footer}");
+                assert_eq!(
+                    footer.contains("routing through local server"),
+                    served,
+                    "{what}: {footer}"
+                );
+                assert!(footer.contains("fuel "), "{what}: {footer}");
+                assert_eq!(
+                    footer.contains("reasoning capped (facts): results may be incomplete"),
+                    is_capped,
+                    "{what}: {footer}"
+                );
+            }
+        }
+    }
 }

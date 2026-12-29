@@ -20,14 +20,16 @@ path = "src/lib.rs"
 # reuses the dist binary) can use S3 storage + DynamoDB nameservice via
 # connection config. Dormant unless configured; ~+2 MB over the AWS SDK that
 # `iceberg` already pulls in.
-default = ["server", "iceberg", "sql", "delta", "shacl", "aws", "graphql", "mimalloc"]
-server = ["dep:fluree-db-server"]
+default = ["server", "iceberg", "sql", "delta", "http", "shacl", "aws", "graphql", "mimalloc"]
+server = ["dep:fluree-db-server", "dep:fluree-db-backup"]
 iceberg = ["fluree-db-api/iceberg"]
 # SQL graph sources (R2RML over a Trino-protocol endpoint)
 sql = ["iceberg", "fluree-db-api/sql", "fluree-db-server?/sql"]
+# API graph sources (a mapping over a JSON API)
+http = ["iceberg", "fluree-db-api/http", "fluree-db-server?/http"]
 # Delta Lake graph sources (R2RML over Delta tables)
 delta = ["iceberg", "fluree-db-api/delta", "fluree-db-server?/delta"]
-aws = ["fluree-db-server/aws", "fluree-db-nameservice-sync/aws"]
+aws = ["fluree-db-server/aws", "fluree-db-nameservice-sync/aws", "fluree-db-backup?/aws"]
 # SHACL constraint validation at transaction time
 shacl = ["fluree-db-api/shacl"]
 # GraphQL over the schema derived from a ledger's data
@@ -67,6 +69,8 @@ fluree-db-binary-index = { path = "../fluree-db-binary-index" }
 # Shared R2RML media-type resolver (MappingFormat) so the CLI infers the same
 # ext→format table the server uses, instead of a divergent local copy (#1397).
 fluree-db-r2rml = { path = "../fluree-db-r2rml" }
+# Mappings from JSON APIs (`fluree api`)
+fluree-db-http = { path = "../fluree-db-http" }
 
 # Developer memory layer (store + CLI subcommands)
 fluree-db-memory = { path = "../fluree-db-memory" }
@@ -85,9 +89,12 @@ fluree-db-mcp = { path = "../fluree-db-mcp" }
 
 # Server embedding (optional — enables `fluree server` subcommands)
 fluree-db-server = { path = "../fluree-db-server", optional = true }
+# Backup and restore of a Raft cluster (behind `server`, with `cluster`)
+fluree-db-backup = { path = "../fluree-db-backup", optional = true }
 
 clap = { workspace = true }
 chrono.workspace = true
+uuid = { version = "1", features = ["v4"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

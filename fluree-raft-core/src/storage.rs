@@ -146,6 +146,21 @@ impl StorageError {
     }
 }
 
+/// How many of `sizes`, from the front, total at most `max_bytes`: at
+/// least one when there is one.
+pub(crate) fn fitting_prefix(sizes: impl IntoIterator<Item = u64>, max_bytes: u64) -> usize {
+    let mut total = 0u64;
+    let mut count = 0;
+    for size in sizes {
+        total = total.saturating_add(size);
+        if count > 0 && total > max_bytes {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Persistence for the Raft log, vote, and committed watermark.
 ///
 /// See the module-level docs for the durability contract.
@@ -160,6 +175,22 @@ pub trait RaftLogStore: Send + Sync + 'static {
     /// return fewer entries than the range implies when the range
     /// extends past the end of the log; never returns more.
     async fn read_range(&self, range: Range<u64>) -> Result<Vec<LogEntry>, StorageError>;
+
+    /// Read entries of `range` from its start, as many as fit `max_bytes`
+    /// of payload, and always the first one the range holds.
+    ///
+    /// The default reads the whole range and keeps that prefix; a backend
+    /// that knows its entries' sizes can read only the prefix.
+    async fn read_range_within(
+        &self,
+        range: Range<u64>,
+        max_bytes: u64,
+    ) -> Result<Vec<LogEntry>, StorageError> {
+        let mut entries = self.read_range(range).await?;
+        let keep = fitting_prefix(entries.iter().map(|e| e.payload.len() as u64), max_bytes);
+        entries.truncate(keep);
+        Ok(entries)
+    }
 
     /// Remove all entries with index `>= from_index`. Idempotent —
     /// no-op when the log already ends below `from_index`.

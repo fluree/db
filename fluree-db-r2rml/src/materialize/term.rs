@@ -19,8 +19,8 @@ use fluree_vocab::UnresolvedDatatypeConstraint;
 
 use crate::error::{R2rmlError, R2rmlResult};
 use crate::mapping::{
-    template_parts, ConstantValue, GraphMap, ObjectMap, PredicateMap, SubjectMap, TemplateError,
-    TemplatePart, TermType,
+    template_parts, ConstantValue, GraphMap, IriEscape, ObjectMap, PredicateMap, SubjectMap,
+    TemplateError, TemplatePart, TermType,
 };
 use crate::vocab::R2RML;
 
@@ -117,7 +117,7 @@ fn object_map_dtc(
 /// Expand a template by substituting column placeholders with values
 ///
 /// Template placeholders are in the form `{column_name}`. Values are
-/// IRI-escaped according to R2RML rules.
+/// IRI-escaped as R2RML sources write them ([`IriEscape::Ascii`]).
 ///
 /// # Arguments
 ///
@@ -131,9 +131,18 @@ pub fn expand_template(
     template: &str,
     values: &HashMap<String, Option<String>>,
 ) -> R2rmlResult<String> {
+    expand_template_as(template, IriEscape::Ascii, values)
+}
+
+/// [`expand_template`], with the values written as `escape` says.
+pub fn expand_template_as(
+    template: &str,
+    escape: IriEscape,
+    values: &HashMap<String, Option<String>>,
+) -> R2rmlResult<String> {
     expand_with(template, |out, column| match values.get(column) {
         Some(Some(value)) => {
-            push_iri_escaped(out, value);
+            push_iri_escaped(out, value, escape);
             Ok(())
         }
         Some(None) | None => Err(R2rmlError::Materialization(format!(
@@ -162,77 +171,45 @@ fn invalid_template(template: &str, error: &TemplateError) -> R2rmlError {
     R2rmlError::InvalidTemplate(format!("{template:?}: {error}"))
 }
 
-/// Append `value` to `out`, IRI-escaped for use in a template: characters
-/// not allowed in IRIs according to RFC 3987 are percent-encoded.
-fn push_iri_escaped(out: &mut String, value: &str) {
+/// Append `value` to `out`, IRI-escaped for use in a template: what `escape`
+/// does not keep is percent-encoded.
+fn push_iri_escaped(out: &mut String, value: &str, escape: IriEscape) {
     for c in value.chars() {
-        match c {
-            // Safe characters that don't need escaping
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~' => {
-                out.push(c);
-            }
-            // Sub-delims that are often allowed
-            '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' => {
-                out.push(c);
-            }
-            // Colon and @ are allowed in path segments
-            ':' | '@' => {
-                out.push(c);
-            }
-            // Percent-encode other characters (a space as %20)
-            _ => {
-                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
-                    // Writing to a `String` cannot fail.
-                    let _ = write!(out, "%{byte:02X}");
-                }
-            }
+        if escape.keeps(c) {
+            out.push(c);
+            continue;
+        }
+        for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "%{byte:02X}");
         }
     }
 }
 
-/// Whether [`push_iri_escaped`] always percent-encodes `c` (i.e. `c` can never
-/// appear literally inside an escaped template value). This is exactly the
-/// complement of its "safe" set — keep the two in sync.
-///
-/// A "hard" delimiter (every char always-escaped) between placeholders is what
-/// makes [`reverse_subject_template`] unambiguous.
-fn is_always_escaped(c: char) -> bool {
-    !matches!(c,
-        'A'..='Z' | 'a'..='z' | '0'..='9'
-        | '-' | '.' | '_' | '~'
-        | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '='
-        | ':' | '@')
-}
-
-/// Whether `c` never appears in the output of [`push_iri_escaped`]: it is always
-/// percent-encoded, and it is not `%`, which starts every encoding the escape
-/// writes. A template's literal text holding one between two placeholders
-/// marks exactly where the first value's encoding ends.
-fn is_hard_separator(c: char) -> bool {
-    is_always_escaped(c) && c != '%'
-}
-
 /// Whether distinct values of a template's columns always expand to distinct
-/// strings ([`expand_template`], [`expand_template_from_batch`]).
+/// strings, written as `escape` says ([`expand_template_as`]).
 ///
 /// The escape is injective on each value, so the template is injective when
 /// every value's encoding can be delimited: the literal text between each
 /// pair of adjacent placeholders holds at least one character the escape
-/// never writes ([`is_hard_separator`]). The first such character after a
+/// never writes ([`IriEscape::separates`]). The first such character after a
 /// value's start then lies in that literal text, which fixes the value's
 /// length. Adjacent placeholders (`{a}{b}`) and separators the escape can
 /// also write inside a value (`-`, `.`, `_`, `~`, the sub-delimiters, `:`,
-/// `@`, and `%`) are not injective: `{a}-{b}` expands `("x-y", "z")` and
+/// `@`, `%`, and with [`IriEscape::Unicode`] a letter such as `é`) are not
+/// injective: `{a}-{b}` expands `("x-y", "z")` and
 /// `("x", "y-z")` alike. A template with at most one placeholder is
 /// injective; an invalid one, which mints nothing, is not.
-pub fn template_is_injective(template: &str) -> bool {
+pub fn template_is_injective(template: &str, escape: IriEscape) -> bool {
     // Whether the literal text since the last placeholder holds a hard
     // separator (vacuously, before the first).
     let mut separated = true;
     for part in template_parts(template) {
         match part {
             Err(_) => return false,
-            Ok(TemplatePart::Literal(text)) => separated |= text.chars().any(is_hard_separator),
+            Ok(TemplatePart::Literal(text)) => {
+                separated |= text.chars().any(|c| escape.separates(c));
+            }
             Ok(TemplatePart::Column(_)) if !separated => return false,
             Ok(TemplatePart::Column(_)) => separated = false,
         }
@@ -265,8 +242,8 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// Reverse a subject template against a concrete IRI, recovering the raw column
-/// value for each `{placeholder}`. This is the inverse of [`expand_template`] +
-/// [`push_iri_escaped`]: `("http://ex/store/{store_key}", "http://ex/store/5")` yields
+/// value for each `{placeholder}`. This is the inverse of [`expand_template`]:
+/// `("http://ex/store/{store_key}", "http://ex/store/5")` yields
 /// `[("store_key", "5")]`.
 ///
 /// Returns `None` — and the caller falls back to a full scan, which is always
@@ -274,16 +251,16 @@ fn percent_decode(s: &str) -> Option<String> {
 /// is not *unambiguously* reversible (see [`TemplateReverser`]). A caller that
 /// needs to tell those two apart builds a [`TemplateReverser`].
 pub fn reverse_subject_template(template: &str, iri: &str) -> Option<Vec<(String, String)>> {
-    TemplateReverser::new(template)?.reverse(iri)
+    TemplateReverser::new(template, IriEscape::Ascii)?.reverse(iri)
 }
 
-/// The inverse of a template's expansion ([`expand_template`] +
-/// [`push_iri_escaped`]), for a template whose shape is *unambiguously* reversible.
+/// The inverse of a template's expansion ([`expand_template_as`]), for a
+/// template whose shape is *unambiguously* reversible.
 ///
 /// Reversal is unambiguous only when every placeholder is either the final
 /// token at end-of-template, or is followed by a literal separator whose first
-/// character is always percent-encoded by `push_iri_escaped` (a "hard"
-/// delimiter that can never appear literally inside an encoded value). This
+/// character the escape always percent-encodes ([`IriEscape::separates`]: a
+/// "hard" delimiter that can never appear literally inside an encoded value). This
 /// admits the common `.../{key}` and `.../{a}/{b}` shapes and rejects ambiguous
 /// ones like `.../{a};{b}` (`;` is not escaped) or `.../{a}{b}` (adjacent
 /// placeholders).
@@ -305,9 +282,10 @@ pub struct TemplateReverser {
 }
 
 impl TemplateReverser {
-    /// The reverser of `template`, or `None` when it has no placeholder or its
-    /// shape is not unambiguously reversible.
-    pub fn new(template: &str) -> Option<Self> {
+    /// The reverser of `template`, whose values are written as `escape` says,
+    /// or `None` when it has no placeholder or its shape is not unambiguously
+    /// reversible.
+    pub fn new(template: &str, escape: IriEscape) -> Option<Self> {
         // The literal text before the first placeholder, then each
         // placeholder's column with the literal text after it.
         let mut prefix = String::new();
@@ -332,17 +310,13 @@ impl TemplateReverser {
                 if i < last {
                     return None;
                 }
-            } else if !sep
-                .chars()
-                .next()
-                .is_some_and(|c| is_always_escaped(c) && c != '%')
-            {
+            } else if !sep.chars().next().is_some_and(|c| escape.separates(c)) {
                 // The separator must begin with a hard (always-escaped) char so
                 // the value's right boundary is unambiguous — EXCEPT `%`, which
                 // is always-escaped yet also introduces every `%XX` byte
                 // *inside* an encoded value, so a `%`-led separator (e.g. `%20`)
                 // can match a false boundary within a value. `%` is the only
-                // always-escaped char in `push_iri_escaped`'s output, so
+                // always-escaped char in the escape's output, so
                 // excluding it fully closes the hole (such templates fall back
                 // to a full scan — correct, just unpruned).
                 return None;
@@ -421,7 +395,7 @@ pub fn materialize_subject(
 
     // Check for template-based subject
     if let Some(ref template) = subject_map.template {
-        match expand_template(template, values) {
+        match expand_template_as(template, subject_map.iri_escape, values) {
             Ok(expanded) => {
                 return match subject_map.term_type {
                     TermType::Iri => Ok(Some(RdfTerm::iri(expanded))),
@@ -499,9 +473,10 @@ pub fn materialize_object(
             term_type,
             datatype,
             language,
+            iri_escape,
             ..
         } => {
-            match expand_template(template, values) {
+            match expand_template_as(template, *iri_escape, values) {
                 Ok(expanded) => match term_type {
                     TermType::Iri => Ok(Some(RdfTerm::iri(expanded))),
                     TermType::BlankNode => Ok(Some(RdfTerm::blank_node(expanded))),
@@ -813,11 +788,21 @@ pub fn expand_template_from_batch(
     batch: &ColumnBatch,
     row_idx: usize,
 ) -> R2rmlResult<String> {
+    expand_from_batch_as(template, IriEscape::Ascii, batch, row_idx)
+}
+
+/// [`expand_template_from_batch`], with the values written as `escape` says.
+fn expand_from_batch_as(
+    template: &str,
+    escape: IriEscape,
+    batch: &ColumnBatch,
+    row_idx: usize,
+) -> R2rmlResult<String> {
     // One pass over the template's pieces into one reserved String: each
     // placeholder expands positionally, so a value holding another
     // placeholder's text is never expanded again.
     expand_with(template, |out, column| {
-        if push_column_escaped(out, batch, column, row_idx) {
+        if push_column_escaped(out, batch, column, row_idx, escape) {
             Ok(())
         } else {
             Err(R2rmlError::Materialization(format!(
@@ -835,6 +820,7 @@ fn push_column_escaped(
     batch: &ColumnBatch,
     column: &str,
     row_idx: usize,
+    escape: IriEscape,
 ) -> bool {
     let Some(col) = batch.column_by_name(column) else {
         return false;
@@ -851,10 +837,11 @@ fn push_column_escaped(
         }
         Column::String(v) => {
             let cell = v.get(row_idx).and_then(Option::as_deref);
-            cell.map(|value| push_iri_escaped(out, value)).is_some()
+            cell.map(|value| push_iri_escaped(out, value, escape))
+                .is_some()
         }
         _ => column_to_string(col, row_idx)
-            .map(|value| push_iri_escaped(out, &value))
+            .map(|value| push_iri_escaped(out, &value, escape))
             .is_some(),
     }
 }
@@ -901,7 +888,7 @@ pub fn materialize_subject_from_batch(
 
     // Check for template-based subject
     if let Some(ref template) = subject_map.template {
-        match expand_template_from_batch(template, batch, row_idx) {
+        match expand_from_batch_as(template, subject_map.iri_escape, batch, row_idx) {
             Ok(expanded) => {
                 return match subject_map.term_type {
                     TermType::Iri => Ok(Some(RdfTerm::iri(expanded))),
@@ -1008,8 +995,9 @@ pub fn materialize_object_from_batch(
             term_type,
             datatype,
             language,
+            iri_escape,
             ..
-        } => match expand_template_from_batch(template, batch, row_idx) {
+        } => match expand_from_batch_as(template, *iri_escape, batch, row_idx) {
             Ok(expanded) => match term_type {
                 TermType::Iri => Ok(Some(RdfTerm::iri(expanded))),
                 TermType::BlankNode => Ok(Some(RdfTerm::blank_node(expanded))),
@@ -1106,7 +1094,7 @@ mod tests {
     /// [`push_iri_escaped`] into a new string.
     fn iri_escape(value: &str) -> String {
         let mut out = String::with_capacity(value.len());
-        push_iri_escaped(&mut out, value);
+        push_iri_escaped(&mut out, value, IriEscape::Ascii);
         out
     }
 
@@ -1156,6 +1144,44 @@ mod tests {
 
         let result = expand_template("http://example.org/{name}", &values).unwrap();
         assert_eq!(result, "http://example.org/hello%20world");
+    }
+
+    /// The two escapes agree on ASCII. White space and what cannot be seen is
+    /// encoded by both.
+    #[test]
+    fn only_the_unicode_escape_keeps_letters_of_other_scripts() {
+        for (value, ascii, unicode) in [
+            ("José", "Jos%C3%A9", "José"),
+            ("東京", "%E6%9D%B1%E4%BA%AC", "東京"),
+            ("A/B", "A%2FB", "A%2FB"),
+            ("50% <x>", "50%25%20%3Cx%3E", "50%25%20%3Cx%3E"),
+            ("ann@x.com", "ann@x.com", "ann@x.com"),
+            ("O'Neil (2);a:b", "O'Neil%20(2);a:b", "O'Neil%20(2);a:b"),
+            ("a\u{a0}b", "a%C2%A0b", "a%C2%A0b"),
+            ("a\u{200b}b", "a%E2%80%8Bb", "a%E2%80%8Bb"),
+            ("a\u{85}b", "a%C2%85b", "a%C2%85b"),
+            // No path of an IRI can hold these: private use, a special, and a
+            // code point that is no character.
+            ("\u{e000}", "%EE%80%80", "%EE%80%80"),
+            ("\u{fffd}", "%EF%BF%BD", "%EF%BF%BD"),
+            ("\u{fdd0}", "%EF%B7%90", "%EF%B7%90"),
+            ("\u{1fffe}", "%F0%9F%BF%BE", "%F0%9F%BF%BE"),
+            ("\u{10fffd}", "%F4%8F%BF%BD", "%F4%8F%BF%BD"),
+            // The last of each range that can.
+            ("\u{ffef}", "%EF%BF%AF", "\u{ffef}"),
+            ("😀", "%F0%9F%98%80", "😀"),
+            ("𠮷", "%F0%A0%AE%B7", "𠮷"),
+        ] {
+            let row = HashMap::from([("v".to_string(), Some(value.to_string()))]);
+            for (escape, want) in [(IriEscape::Ascii, ascii), (IriEscape::Unicode, unicode)] {
+                let expanded = expand_template_as("x/{v}", escape, &row).unwrap();
+                assert_eq!(expanded, format!("x/{want}"), "{escape:?}");
+            }
+            assert_eq!(
+                expand_template("x/{v}", &row).unwrap(),
+                format!("x/{ascii}")
+            );
+        }
     }
 
     #[test]
@@ -1645,15 +1671,17 @@ mod tests {
             r"http://ex/{a}\{{b}\}",
             r"http://ex/{a}\\{b}",
         ] {
-            let reverser = TemplateReverser::new(template).expect("reversible");
-            for row in 0..batch.num_rows {
-                let iri = expand_template_from_batch(template, &batch, row).unwrap();
-                let reversed = reverser
-                    .reverse(&iri)
-                    .unwrap_or_else(|| panic!("{template}: {iri} does not reverse"));
-                for (column, raw) in reversed {
-                    let want = if column == "a" { a[row] } else { b[row] };
-                    assert_eq!(raw, want, "{template}: {iri}");
+            for escape in [IriEscape::Ascii, IriEscape::Unicode] {
+                let reverser = TemplateReverser::new(template, escape).expect("reversible");
+                for row in 0..batch.num_rows {
+                    let iri = expand_from_batch_as(template, escape, &batch, row).unwrap();
+                    let reversed = reverser
+                        .reverse(&iri)
+                        .unwrap_or_else(|| panic!("{template}: {iri} does not reverse"));
+                    for (column, raw) in reversed {
+                        let want = if column == "a" { a[row] } else { b[row] };
+                        assert_eq!(raw, want, "{template}: {iri}");
+                    }
                 }
             }
         }
@@ -1665,9 +1693,18 @@ mod tests {
             r"http://ex/\{static\}",
             "http://ex/{a",
         ] {
-            assert!(TemplateReverser::new(template).is_none(), "{template}");
+            for escape in [IriEscape::Ascii, IriEscape::Unicode] {
+                assert!(
+                    TemplateReverser::new(template, escape).is_none(),
+                    "{template}"
+                );
+            }
         }
-        let reverser = TemplateReverser::new("http://ex/{a}/{b}").unwrap();
+        // A letter a value may hold ends none.
+        let by_letter = "http://ex/{a}\u{e9}{b}";
+        assert!(TemplateReverser::new(by_letter, IriEscape::Ascii).is_some());
+        assert!(TemplateReverser::new(by_letter, IriEscape::Unicode).is_none());
+        let reverser = TemplateReverser::new("http://ex/{a}/{b}", IriEscape::Ascii).unwrap();
         assert_eq!(reverser.columns().collect::<Vec<_>>(), ["a", "b"]);
         assert!(reverser.reverse("http://ex/only-one").is_none());
     }
@@ -1812,18 +1849,18 @@ mod tests {
                 values.push(format!("{c}{d}"));
             }
         }
-        let expand = |template: &str, a: &str, b: &str| {
+        let expand = |template: &str, escape: IriEscape, a: &str, b: &str| {
             let row: HashMap<String, Option<String>> = [
                 ("a".to_string(), Some(a.to_string())),
                 ("b".to_string(), Some(b.to_string())),
             ]
             .into_iter()
             .collect();
-            expand_template(template, &row).expect("both columns bound")
+            expand_template_as(template, escape, &row).expect("both columns bound")
         };
         // Values for `b` only when the template reads it: a column the
         // template does not read would "collide" with itself.
-        let collides = |template: &str| {
+        let collides = |template: &str, escape: IriEscape| {
             let bs: &[String] = if template.contains("{b}") {
                 &values
             } else {
@@ -1832,7 +1869,7 @@ mod tests {
             let mut seen: HashMap<String, (&str, &str)> = HashMap::new();
             for a in &values {
                 for b in bs {
-                    let out = expand(template, a, b);
+                    let out = expand(template, escape, a, b);
                     if let Some(prev) = seen.insert(out, (a, b)) {
                         if prev != (a.as_str(), b.as_str()) {
                             return true;
@@ -1847,16 +1884,29 @@ mod tests {
             "http://ex/{a}-/{b}",
             "http://ex/{a}#{b}",
             "http://ex/{a} {b}",
-            "http://ex/{a}\u{e9}{b}",
             "http://ex/{a}",
             "http://ex/{a}/x",
             r"http://ex/{a}\{{b}",
             r"http://ex/{a}-\\{b}",
             r"http://ex/\{x\}{a}/{b}",
         ];
-        for t in injective {
-            assert!(template_is_injective(t), "{t}");
-            assert!(!collides(t), "{t} called injective but two pairs collide");
+        let by_letter = "http://ex/{a}\u{e9}{b}";
+        let both = [IriEscape::Ascii, IriEscape::Unicode];
+        let pairs = |templates: &[&'static str]| {
+            let each = templates
+                .iter()
+                .flat_map(|t| both.map(|escape| (*t, escape)));
+            each.collect::<Vec<_>>()
+        };
+        for (t, escape) in pairs(&injective)
+            .into_iter()
+            .chain([(by_letter, IriEscape::Ascii)])
+        {
+            assert!(template_is_injective(t, escape), "{t}");
+            assert!(
+                !collides(t, escape),
+                "{t} called injective but two pairs collide"
+            );
         }
         let merging = [
             "http://ex/{a}{b}",
@@ -1868,12 +1918,15 @@ mod tests {
             "http://ex/{a}a{b}",
             r"\{{a}-{b}\}",
         ];
-        for t in merging {
-            assert!(!template_is_injective(t), "{t}");
-            assert!(collides(t), "{t} refused, and two pairs do collide");
+        for (t, escape) in pairs(&merging)
+            .into_iter()
+            .chain([(by_letter, IriEscape::Unicode)])
+        {
+            assert!(!template_is_injective(t, escape), "{t}");
+            assert!(collides(t, escape), "{t} refused, and two pairs do collide");
         }
         // An invalid template mints nothing, and is not called injective.
-        assert!(!template_is_injective("http://ex/{a}/{b"));
+        assert!(!template_is_injective("http://ex/{a}/{b", IriEscape::Ascii));
     }
 
     /// `\{`, `\}` and `\\` write the character they escape, in literal text

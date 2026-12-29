@@ -9,6 +9,8 @@ mod it_bounded_overlay_translation;
 mod it_buffered_json_bytes;
 #[path = "it_cross_ledger_term_encoding.rs"]
 mod it_cross_ledger_term_encoding;
+#[path = "it_dataset_index_lanes.rs"]
+mod it_dataset_index_lanes;
 #[path = "it_dataset_scope_statistics.rs"]
 mod it_dataset_scope_statistics;
 #[path = "it_differential_fastpath.rs"]
@@ -97,6 +99,8 @@ mod it_response_size_limit;
 mod it_seed_lookahead;
 #[path = "it_service_cross_ledger_iri.rs"]
 mod it_service_cross_ledger_iri;
+#[path = "it_tracked_text.rs"]
+mod it_tracked_text;
 #[path = "it_union_fact_identity.rs"]
 mod it_union_fact_identity;
 #[path = "it_unordered_output_order.rs"]

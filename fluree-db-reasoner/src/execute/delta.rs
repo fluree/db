@@ -59,12 +59,12 @@ impl DeltaSet {
     }
 
     /// Add a flake to the delta set. A flake already in this delta (same
-    /// subject, predicate and object) is dropped.
+    /// subject, predicate and object term) is dropped.
     pub fn push(&mut self, flake: Flake) {
         let key = (
             flake.s.clone(),
             flake.p.clone(),
-            super::derived::DerivedSet::object_hash(&flake.o),
+            super::derived::DerivedSet::term_hash(&flake),
         );
         if !self.seen.insert(key) {
             return;

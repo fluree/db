@@ -1772,7 +1772,7 @@ async fn attach_binary_store_only(
             tracing::debug!("loaded stats from FIR6 root");
         }
         if root.schema.is_some() && snap.schema.is_none() {
-            snap.schema = root.schema;
+            snap.schema = root.schema.map(Arc::new);
             tracing::debug!("loaded schema from FIR6 root");
         }
     }
@@ -4011,6 +4011,30 @@ impl LedgerManager {
         self.get_loaded_handle(ledger_id)
             .await
             .map_or(Line::UNCACHED, |handle| handle.line())
+    }
+
+    /// Wait for a load of `ledger_id` in flight, if any, however it ends: it
+    /// may have read the nameservice before a commit that has since returned.
+    /// Never loads the ledger itself, and reports no error of the load's: the
+    /// caller decides what to do from what is cached once it returns.
+    pub(crate) async fn join_load(&self, ledger_id: &LedgerId) {
+        while matches!(
+            self.entries.read().await.get(ledger_id),
+            Some(LoadState::Loading { .. })
+        ) {
+            let load = match self.entries.write().await.get_mut(ledger_id) {
+                Some(LoadState::Loading { waiters, .. }) => {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.push(tx);
+                    rx
+                }
+                _ => return,
+            };
+            // No answer means its leader went away; another may lead the next.
+            if load.await.is_ok() {
+                return;
+            }
+        }
     }
 
     /// Returns the cached ledger's current `t`, or `None` if not cached.

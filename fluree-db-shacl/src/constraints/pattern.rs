@@ -96,7 +96,7 @@ pub fn validate_pattern(
 /// Validate sh:minLength constraint
 ///
 /// Applies to the value's lexical form (per SPARQL `STR()`); non-literals
-/// (blank nodes, undecodable IRIs) violate per spec.
+/// (blank nodes) violate per spec. IRIs arrive as their full IRI string.
 pub fn validate_min_length(value: &FlakeValue, min: usize) -> Option<ConstraintViolation> {
     let Some(len) = lexical_length(value) else {
         return Some(ConstraintViolation {
@@ -122,7 +122,7 @@ pub fn validate_min_length(value: &FlakeValue, min: usize) -> Option<ConstraintV
 /// Validate sh:maxLength constraint
 ///
 /// Applies to the value's lexical form (per SPARQL `STR()`); non-literals
-/// (blank nodes, undecodable IRIs) violate per spec.
+/// (blank nodes) violate per spec. IRIs arrive as their full IRI string.
 pub fn validate_max_length(value: &FlakeValue, max: usize) -> Option<ConstraintViolation> {
     let Some(len) = lexical_length(value) else {
         return Some(ConstraintViolation {

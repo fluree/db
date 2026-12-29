@@ -24,7 +24,9 @@ pub use graph::{
 };
 
 // HashMap-based API (for testing and simple use)
-pub use term::{expand_template, materialize_object, materialize_subject, RdfTerm};
+pub use term::{
+    expand_template, expand_template_as, materialize_object, materialize_subject, RdfTerm,
+};
 
 // Subject-template reversal (constant IRI → raw column values), for pushing a
 // bound-subject predicate down to the Iceberg scan.

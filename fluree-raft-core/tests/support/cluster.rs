@@ -34,9 +34,8 @@ impl<A: AppStateMachine> Node<A> {
 
 /// Bring up one node: storage in a temp dir, a group, and an axum
 /// server exposing its two routers under the group prefix.
-/// `tune` adjusts the group config before bootstrap — the way an
-/// application declares `max_command_bytes`. Pass `|_| {}` for the
-/// defaults.
+/// `tune` adjusts the group config before bootstrap. Pass `|_| {}` for
+/// the defaults.
 pub async fn start_node<A: AppStateMachine>(
     id: NodeId,
     group_id: &GroupId,

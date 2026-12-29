@@ -2359,10 +2359,11 @@ impl crate::Fluree {
         #[cfg(feature = "iceberg")]
         if matches!(mode, DropMode::Hard) {
             if let Some(ref record) = record {
-                // Try to delete the CAS-stored mapping blob (Iceberg, R2RML or SQL record)
-                {
-                    if let Some(mapping) = &crate::graph_source::mapping_source_of(record) {
-                        if let Ok(cid) = mapping.source.parse::<fluree_db_core::ContentId>() {
+                // Try to delete the CAS-stored mapping blobs (an API record may
+                // have several, any other family has one)
+                for source in crate::graph_source::mapping_sources_of(record) {
+                    {
+                        if let Ok(cid) = source.parse::<fluree_db_core::ContentId>() {
                             // Resolve CID to storage path and delete
                             let path = fluree_db_core::content_path(
                                 fluree_db_core::ContentKind::GraphSourceMapping,
@@ -2372,8 +2373,7 @@ impl crate::Fluree {
                             if let Some(storage) = self.admin_storage() {
                                 if let Err(e) = storage.delete(&path).await {
                                     report.warnings.push(format!(
-                                        "Failed to delete mapping blob {}: {}",
-                                        mapping.source, e
+                                        "Failed to delete mapping blob {source}: {e}"
                                     ));
                                 } else {
                                     report.files_deleted += 1;

@@ -56,8 +56,10 @@ the four in more depth.
   an erased one.
 - **File storage only.** A single node, or a cluster whose members share file storage. Memory and S3
   storage cannot hold an erasure (see [Scope](#scope)).
-- **Only this node's storage is purged.** Backups, other clones, exports already made, and the memory
-  of processes that have not refreshed keep what they hold.
+- **Only this node's storage is purged.** Other clones, exports already made, copies of the data
+  directory, and the memory of processes that have not refreshed keep what they hold. A
+  [`fluree backup`](../cli/backup.md#permanent-erasures-and-removals) repository follows the erasure at
+  its next run.
 - **Deleting is not sanitizing.** A purge unlinks files. The filesystem, an SSD's wear levelling or a
   snapshotting volume can keep the old blocks until they are overwritten.
 
@@ -187,6 +189,10 @@ Replacements, receipts, the published mappings and each published request's auth
 control commit and the occurrences its manifest named, which [archives](#archives) carry) are kept
 under `@retention/erasure/` in storage. That is outside every ledger's folder, so ledger drops and
 backup restores do not touch them.
+
+A [`fluree backup`](../cli/backup.md#permanent-erasures-and-removals) of a cluster keeps its own copy of
+them. A restore of any checkpoint applies every erasure the repository knows, and the repository deletes
+the originals it holds once the cluster has purged its own.
 
 ## Purge
 
@@ -548,7 +554,8 @@ the full measurements.
   erased history (see [Archives](#archives)); so do clone and pull through the pack protocol (see
   [Clones and pulls](#clones-and-pulls)), an origin-based clone's object walk, and push (see
   [Pushes](#pushes)), each to a receiver that takes erasures from that source.
-- **Not covered:** copies outside this node's storage (backups, other clones, exports already made), the
+- **Not covered:** copies outside this node's storage (other clones, exports already made, copies of the
+  data directory; a [backup repository](../cli/backup.md#permanent-erasures-and-removals) follows), the
   memory of other processes that follow no refresh until they restart, and values in the original CID
   itself (see
   [Signatures](#signatures)). Neither the proof nor the purge shows that copies elsewhere are gone.

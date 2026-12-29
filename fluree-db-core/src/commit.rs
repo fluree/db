@@ -648,6 +648,21 @@ pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
     head_id: &ContentId,
     names_graph: impl Fn(&str) -> bool,
 ) -> Result<GraphRegistrationProbe> {
+    first_t_where_graph_registered_after(store, head_id, names_graph, 0).await
+}
+
+/// [`first_t_where_graph_registered`] over only the commits with
+/// `t > after_t`: a commit at or below `after_t` is neither inspected nor
+/// walked past. An index at `after_t` already records the graphs its
+/// commits registered (`IndexRoot::graph_iris`), so a caller holding one
+/// probes just the commits since — one envelope read per new commit,
+/// not one per commit since genesis.
+pub async fn first_t_where_graph_registered_after<C: ContentStore + ?Sized>(
+    store: &C,
+    head_id: &ContentId,
+    names_graph: impl Fn(&str) -> bool,
+    after_t: i64,
+) -> Result<GraphRegistrationProbe> {
     let mut earliest: Option<i64> = None;
     let mut frontier = vec![head_id.clone()];
     let mut visited = std::collections::HashSet::new();
@@ -657,6 +672,9 @@ pub async fn first_t_where_graph_registered<C: ContentStore + ?Sized>(
             continue;
         }
         let (envelope, version) = load_commit_envelope_with_version(store, &cid).await?;
+        if envelope.t <= after_t {
+            continue;
+        }
         // V3 envelopes (and any pre-v4 format that did not encode
         // `graph_delta`) leave `envelope.graph_delta` empty regardless of
         // what the underlying commit actually registered, so we cannot
@@ -735,6 +753,7 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
     let mut split_mode = crate::ns_encoding::NsSplitMode::default();
     let mut lifecycles = Vec::new();
     let mut last_by_value_t = None;
+    let mut namespace_codes = HashMap::new();
     let mut next = Some(head_id.clone());
 
     while let Some(cid) = next {
@@ -760,6 +779,14 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
         if envelope.num_big_typing == crate::NumBigTyping::ByValue {
             last_by_value_t.get_or_insert(envelope.t);
         }
+        // Newest first, so an older commit's definition of a code replaces a
+        // newer one's: the oldest wins, as when the deltas apply in order.
+        namespace_codes.extend(
+            envelope
+                .namespace_delta
+                .iter()
+                .map(|(c, p)| (*c, p.clone())),
+        );
         if !envelope.graph_drops.is_empty() || !envelope.graph_delta.is_empty() {
             lifecycles.push(CommitGraphLifecycle {
                 t: envelope.t,
@@ -783,6 +810,7 @@ async fn walk_first_parent<C: ContentStore + ?Sized>(
         split_mode,
         lifecycles,
         last_by_value_t,
+        namespace_codes,
     })
 }
 
@@ -800,6 +828,12 @@ pub struct FirstParentWalk {
     /// The `t` of the newest commit staged by value
     /// ([`Commit::num_big_typing`]), if any.
     pub last_by_value_t: Option<i64>,
+    /// Every namespace code the walked commits' `namespace_delta`s define,
+    /// with the prefix its oldest definition gives it. A commit can use a
+    /// code that only a later commit publishes (a parallel bulk import
+    /// publishes in commit order whichever chunk allocated it), so a build
+    /// that resolves commits in order needs these before the first.
+    pub namespace_codes: HashMap<u16, String>,
 }
 
 /// One commit's graph lifecycle, as the first-parent walk reads it from the
@@ -841,7 +875,8 @@ pub async fn collect_first_parent_cids<C: ContentStore + ?Sized>(
 /// Like [`collect_first_parent_cids`], and also return the authoritative
 /// `NsSplitMode` for the lineage, newest first the graph lifecycle of every
 /// commit that drops or registers a graph (what a rebuild needs to leave out
-/// what the drops took), and the newest commit staged by value.
+/// what the drops took), the newest commit staged by value, and every
+/// namespace code the lineage's commits publish.
 pub async fn collect_first_parent_cids_with_split_mode<C: ContentStore + ?Sized>(
     store: &C,
     head_id: &ContentId,

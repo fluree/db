@@ -11,7 +11,12 @@ default = []
 # Enables the Raft-replicated `Committer` implementation. Off by default
 # so that monolithic users don't compile (or link) openraft and its
 # transitive dependencies.
-raft = ["fluree-raft-core/raft", "dep:openraft", "dep:postcard", "dep:reqwest", "dep:axum", "dep:http-body-util", "dep:futures", "dep:tokio-util", "dep:ulid"]
+raft = ["checkpoint", "fluree-raft-core/raft", "dep:openraft", "dep:reqwest", "dep:axum", "dep:http-body-util", "dep:futures", "dep:tokio-util", "dep:ulid"]
+
+# The replicated nameservice's state and its checkpoint file format,
+# without openraft: for tools that read or write checkpoints outside a
+# cluster, such as backup.
+checkpoint = ["dep:postcard", "dep:serde_bytes"]
 
 # Runs the bespoke nameservice adapter through `fluree-raft-core`'s
 # shared adapter-conformance fixture. Test-only: it pulls the fixture
@@ -46,10 +51,13 @@ openraft = { version = "0.9", optional = true, features = [
     "single-term-leader",
 ] }
 
-# Used by Raft storage backends for compact serialization of log
-# entries, vote, and snapshot metadata. Gated behind `raft` because
-# only the storage impls reach for it.
+# Compact serialization of the state machine's snapshots, and of log
+# entries, vote and snapshot metadata in the Raft storage backends.
+# Gated behind `checkpoint`, which `raft` implies.
 postcard = { workspace = true, optional = true }
+# Restore parts carry raw bytes; without it serde moves them one at a
+# time. Gated behind `checkpoint`.
+serde_bytes = { workspace = true, optional = true }
 
 # HTTP client for the inter-node Raft RPC layer. Gated behind `raft`
 # because only the network impl reaches for it.

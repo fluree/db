@@ -2345,7 +2345,7 @@ impl FusedR2rmlAggregateOperator {
             return None;
         }
         let template = sm.template.as_deref()?;
-        if !fluree_db_r2rml::materialize::template_is_injective(template) {
+        if !fluree_db_r2rml::materialize::template_is_injective(template, sm.iri_escape) {
             return None;
         }
         let mut columns: Vec<(String, RawTerm)> = extract_template_columns(template)

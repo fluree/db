@@ -113,7 +113,10 @@ pub use mor_guard::{
 };
 
 // Re-export Phase 2 types for convenience
-pub use io::{BatchSchema, Column, ColumnBatch, FieldInfo, FieldType, IcebergStorage};
+pub use io::{
+    name_is_unique, BatchSchema, Column, ColumnBatch, FieldInfo, FieldType, IcebergStorage,
+    TableFileKey,
+};
 pub use manifest::{DataFile, ManifestContent, ManifestEntry, ManifestListEntry, TypedValue};
 pub use scan::{
     ComparisonOp, Expression, FileScanTask, LiteralValue, ScanConfig, ScanPlan, ScanPlanner,

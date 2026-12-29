@@ -9,7 +9,7 @@ use crate::dataset::{
 };
 use crate::error::QueryError;
 use crate::index_scope::{IndexMember, IndexScope, MemberSet, ScopeKind};
-use crate::policy::QueryPolicyEnforcer;
+use crate::policy::{GraphPolicies, QueryPolicyEnforcer};
 use crate::r2rml::{R2rmlProvider, R2rmlTableProvider};
 use crate::remote_service::RemoteServiceExecutor;
 use crate::var_registry::VarRegistry;
@@ -315,8 +315,75 @@ pub type TranslatedOverlayCache = Arc<
     >,
 >;
 
+/// The memos of one read state a `GRAPH` scope takes from a dataset member
+/// ([`ExecutionContext::scope_reading`]).
+#[derive(Clone, Default)]
+struct StateMemos {
+    const_sid_cache: ConstSidCache,
+    lang_tag_cache: LangTagCache,
+    subject_iri_cache: SubjectIriCache,
+    overlay_ops_cache: SharedOverlayOpsCache,
+    translated_overlay_cache: TranslatedOverlayCache,
+}
+
+/// Per-query: the memos of each member state a `GRAPH` scope reads, by the
+/// addresses of its snapshot and overlay and by its `t`, which together fix
+/// the store, dictionary novelty and runtime dictionaries the memos' keys
+/// leave out. Shared by every context derived for the query, so a scope
+/// derived again for each parent row or batch keeps what it resolved.
+type MemberStateMemos = Arc<Mutex<FxHashMap<(usize, usize, i64), StateMemos>>>;
+
 /// The store and dictionary novelty a [`TermView`] was built from, by address.
 type TermViewKey = (Option<usize>, Option<usize>);
+
+/// The memo caches of a context over one graph, which an operator keeps across
+/// the contexts it derives for that graph per call
+/// ([`ExecutionContext::keeping_caches`]). Each memo is keyed by what it
+/// resolves within its store, so it is shared only between contexts over the
+/// same snapshot, overlay, store, graph and `t`.
+///
+/// The view policy a graph is read under ([`MemberPolicy`]) is not part of
+/// that identity, because no memo holds anything a policy decided. Three are
+/// dictionary lookups (a constant's id, an id's IRI, a language id's tag). The
+/// other two hold the overlay's own facts, translated: every assertion and
+/// retraction of the graph, whoever reads it, as the caches that share those
+/// translations across queries hold them. A context's policy is its own,
+/// never taken from here, and it is applied after the memos, each time: a lane
+/// that emits unfiltered rows clears its predicates per call
+/// (`fast_path_common::probe_lane_admission`), and every other read filters
+/// the facts it returns. A memo whose contents a policy shapes may join these
+/// only with that policy in the key.
+pub(crate) struct MemberCaches {
+    key: MemberKey,
+    const_sid: ConstSidCache,
+    lang_tag: LangTagCache,
+    subject_iri: SubjectIriCache,
+    overlay_ops: SharedOverlayOpsCache,
+    translated_overlay: TranslatedOverlayCache,
+}
+
+/// The snapshot, overlay, store and dictionary novelty (by address), graph and
+/// `t` a context's memos were filled over.
+type MemberKey = (
+    usize,
+    Option<usize>,
+    (Option<usize>, Option<usize>),
+    GraphId,
+    i64,
+);
+
+impl MemberCaches {
+    fn key_of(ctx: &ExecutionContext<'_>) -> MemberKey {
+        (
+            std::ptr::from_ref(ctx.active_snapshot) as usize,
+            ctx.overlay
+                .map(|overlay| std::ptr::from_ref(overlay).cast::<()>() as usize),
+            ctx.terms.id_key(),
+            ctx.binary_g_id,
+            ctx.to_t,
+        )
+    }
+}
 
 /// The memo behind [`ExecutionContext::term_view_once`]. A clone starts it
 /// empty, as a builder that changes the view's inputs does: a clone whose
@@ -346,8 +413,10 @@ pub struct ExecutionContext<'a> {
     /// The snapshot used for data access in the current execution scope.
     ///
     /// In single-graph mode this is the primary db snapshot. In per-graph
-    /// contexts (created by [`with_graph_ref`](Self::with_graph_ref)) it is
-    /// replaced with the per-graph snapshot. See [`original_snapshot`](Self::original_snapshot)
+    /// contexts (created by [`with_graph_ref`](Self::with_graph_ref)), and in a
+    /// `GRAPH` scope over a member read at another state
+    /// ([`with_active_graph`](Self::with_active_graph)), it is replaced with
+    /// the per-graph snapshot. See [`original_snapshot`](Self::original_snapshot)
     /// for the stable primary reference used for pattern SID decoding.
     pub active_snapshot: &'a LedgerSnapshot,
     /// Variable registry for this query
@@ -371,6 +440,10 @@ pub struct ExecutionContext<'a> {
     /// a dataset reads this context's policy only when it is that source's
     /// own.
     pub policy_source: Option<PolicySource>,
+    /// The policy of each graph of the ledger this context reads, where its
+    /// config governs some apart from the view's own ([`GraphPolicies`]).
+    /// `None` when one policy governs them all, which is `policy_enforcer`.
+    pub graph_policies: Option<Arc<GraphPolicies>>,
     /// In a dataset, the view policy the query itself runs under, and the
     /// graph it is: what a member that inherits its policy
     /// ([`MemberPolicy::Inherit`]) reads under, at any scope depth. Taken
@@ -516,8 +589,8 @@ pub struct ExecutionContext<'a> {
     ///
     /// `true` when the active query scope spans more than one distinct ledger ID.
     /// Computed once at construction time (and recomputed when `active_graph` changes
-    /// via `with_active_graph` / `with_default_graph`). This avoids re-iterating
-    /// active graphs on every per-row call site.
+    /// via `with_active_graph`). This avoids re-iterating active graphs on every
+    /// per-row call site.
     multi_ledger: bool,
     /// When true, `BinaryScanOperator` always returns resolved
     /// `Binding::Sid`/`Lit` instead of late-materialized `EncodedSid`/`EncodedLit`.
@@ -545,8 +618,9 @@ pub struct ExecutionContext<'a> {
     /// The snapshot this context was originally constructed from.
     ///
     /// Equal to `active_snapshot` in the common single-graph case. In per-graph
-    /// contexts (created by [`with_graph_ref`](Self::with_graph_ref)),
-    /// `active_snapshot` is replaced with the per-graph snapshot for data access
+    /// contexts (created by [`with_graph_ref`](Self::with_graph_ref), or by
+    /// [`with_active_graph`](Self::with_active_graph) for a member read at
+    /// another state), `active_snapshot` is replaced with the per-graph snapshot for data access
     /// while this field preserves the parent's snapshot so that pattern
     /// SIDs — encoded in the original namespace space — can be decoded
     /// correctly (see `reencode_sid` in `build_match_val_for_snapshot`).
@@ -604,6 +678,8 @@ pub struct ExecutionContext<'a> {
     /// [`TranslatedOverlayCache`]). Complements `overlay_ops_cache`, which
     /// memoizes per-predicate subsets for the fast-path/probe lanes.
     pub translated_overlay_cache: TranslatedOverlayCache,
+    /// Memos of the member states `GRAPH` scopes read ([`MemberStateMemos`]).
+    member_state_memos: MemberStateMemos,
 }
 
 /// One graph a path traversal reads; see [`ExecutionContext::path_graphs`].
@@ -638,6 +714,18 @@ struct QueryPolicy {
     source: Option<PolicySource>,
 }
 
+/// What a graph is read through: its ledger's snapshot, the novelty over it,
+/// the `t`, and the ids and runtime dictionaries its index binds terms by.
+/// Built only by [`ExecutionContext::graph_state`], so a derived context takes
+/// the five together.
+struct GraphState<'a> {
+    snapshot: &'a LedgerSnapshot,
+    overlay: &'a dyn OverlayProvider,
+    to_t: i64,
+    terms: TermSource,
+    runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
+}
+
 /// Re-encode a `Sid` from the primary/lowering snapshot into `target`'s
 /// namespace table.
 ///
@@ -659,6 +747,50 @@ pub(crate) fn reencode_sid(
     ctx.original_snapshot
         .decode_sid(sid)
         .and_then(|iri| target.encode_iri(&iri))
+}
+
+/// Whether `target` codes every constant of `pattern` (and of `bounds`) as
+/// the query's patterns are coded, in [`ExecutionContext::original_snapshot`]:
+/// a reader of `target`'s store takes a pattern's `Sid`s as `target`'s own,
+/// so it may read `pattern` there only when this holds. The range scan
+/// re-codes each constant itself ([`reencode_sid`]) and needs no such check.
+///
+/// Always within the primary's ledger, whose namespace codes are the same
+/// at every time. A triple-term restriction in `bounds` is never counted
+/// alike.
+pub(crate) fn constants_coded_alike(
+    ctx: &ExecutionContext<'_>,
+    target: &LedgerSnapshot,
+    pattern: &crate::ir::triple::TriplePattern,
+    bounds: Option<&fluree_db_core::ObjectBounds>,
+) -> bool {
+    use crate::ir::triple::{Ref, Term};
+    if target.ledger_id == ctx.original_snapshot.ledger_id {
+        return true;
+    }
+    let alike = |sid: &fluree_db_core::Sid| {
+        namespace_code_is_shared(sid.namespace_code)
+            || reencode_sid(ctx, target, sid).as_ref() == Some(sid)
+    };
+    let s = match &pattern.s {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let p = match &pattern.p {
+        Ref::Sid(sid) => alike(sid),
+        _ => true,
+    };
+    let o = match &pattern.o {
+        Term::Sid(sid) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::Ref(sid)) => alike(sid),
+        Term::Value(fluree_db_core::FlakeValue::TripleTerm(_)) => false,
+        _ => true,
+    };
+    let dt = pattern.dtc.as_ref().is_none_or(|dtc| alike(dtc.datatype()));
+    let bounds = bounds.is_none_or(|b| {
+        b.term_predicate.is_none() && b.term_subject.is_none() && b.term_object.is_none()
+    });
+    s && p && o && dt && bounds
 }
 
 /// Whether a SID in namespace `ns_code` names the same IRI, coded the same
@@ -775,6 +907,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000, // Default batch size
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -816,6 +949,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -838,6 +972,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -879,6 +1014,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -905,6 +1041,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -946,6 +1083,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -965,6 +1103,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -1006,6 +1145,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1024,6 +1164,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -1065,6 +1206,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1085,6 +1227,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: 1000,
             policy_enforcer: None,
             policy_source: None,
+            graph_policies: None,
             query_policy: None,
             bm25_provider: None,
             bm25_search_provider: None,
@@ -1126,6 +1269,7 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: MemberStateMemos::default(),
         }
     }
 
@@ -1359,8 +1503,10 @@ impl<'a> ExecutionContext<'a> {
     /// Accounts for dataset mode: the scope's context may carry no enforcer
     /// while another graph of the dataset is filtered, by its own policy
     /// ([`MemberPolicy::Own`]) or by the query's, which a member that
-    /// inherits reads under. Reporting policy here whenever *any* graph of
-    /// the dataset is filtered keeps `allow_unfiltered` sound as the single
+    /// inherits reads under. Likewise outside a dataset, where the ledger
+    /// governs some graph apart from the view's own (`graph_policies`).
+    /// Reporting policy here whenever *any* graph the query can read is
+    /// filtered keeps `allow_unfiltered` sound as the single
     /// canonical view-policy gate, even for callers that do not also fold to a
     /// per-graph context first. Which policy governs the one graph a scope
     /// reads is [`scope_policy`](Self::scope_policy).
@@ -1375,6 +1521,7 @@ impl<'a> ExecutionContext<'a> {
                     .is_some_and(|query| restricts(query.enforcer.as_ref()))
                     || ds.has_any_policy()
             })
+            || self.graph_policies.is_some()
     }
 
     /// True when no view-policy filtering is required for this context — the
@@ -1442,6 +1589,21 @@ impl<'a> ExecutionContext<'a> {
                 None => self.policy_source.clone(),
             },
         }
+    }
+
+    /// The view policy that governs a read of graph `g_id` of this context's
+    /// own ledger, which no dataset member names: the graph's own where the
+    /// ledger governs it apart from the view's ([`GraphPolicies`]), else this
+    /// context's, which then governs every graph alike.
+    fn ledger_graph_policy(
+        &self,
+        g_id: GraphId,
+    ) -> (Option<Arc<QueryPolicyEnforcer>>, Option<PolicySource>) {
+        let enforcer = match &self.graph_policies {
+            Some(policies) => policies.of(g_id).cloned(),
+            None => self.policy_enforcer.clone(),
+        };
+        (enforcer, self.policy_source.clone())
     }
 
     /// The view policy that governs the one graph this scope reads, for a
@@ -1520,19 +1682,12 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The namespace table this context's `Sid`s are read through: the
-    /// active snapshot's, unless the context reads a write in flight
-    /// ([`Self::with_namespaces`]).
+    /// active snapshot's. A context reading a write in flight reads it
+    /// through the snapshot as the write sees it
+    /// ([`LedgerSnapshot::with_uncommitted_namespaces`]).
     #[inline]
     pub fn namespaces(&self) -> &fluree_db_core::NamespaceTable {
         self.terms.namespaces()
-    }
-
-    /// Read `Sid`s through `namespaces`, the table a write in flight staged
-    /// on, instead of the active snapshot's.
-    pub fn with_namespaces(mut self, namespaces: Arc<fluree_db_core::NamespaceTable>) -> Self {
-        self.terms = self.terms.with_namespaces(namespaces);
-        self.term_view_once = TermViewMemo::default();
-        self
     }
 
     /// Encode an IRI to a SID using this context's namespace table
@@ -1567,6 +1722,19 @@ impl<'a> ExecutionContext<'a> {
         } else {
             Binding::sid(self.namespaces().encode_iri(iri))
         }
+    }
+
+    /// Whether an IRI the query itself writes (a `VALUES` cell, a `BIND`) must
+    /// carry its ledger as scanned ones do: a `Sid` never equals an `IriMatch`,
+    /// so one left plain meets no scanned row, and is a second group beside it.
+    /// Scans stamp inside a body over another ledger
+    /// ([`Self::scan_provenance_ledger`]), and in every scope of a dataset that
+    /// spans ledgers but one that holds the primary ledger's own terms
+    /// ([`Self::holds_primary_terms`]), where a written IRI is a `Sid` as a
+    /// scanned one is.
+    #[inline]
+    pub(crate) fn stamps_written_iris(&self) -> bool {
+        self.scan_provenance_ledger.is_some() || !self.holds_primary_terms()
     }
 
     /// Whether several ledgers answer the query, so no one table encodes an
@@ -1801,19 +1969,129 @@ impl<'a> ExecutionContext<'a> {
 
     /// Whether this scope reads exactly one graph through its binary index
     /// ([`ScopeKind::reads_one_graph_index`]: one graph, a store attached, and
-    /// a dataset that does not span ledgers), which the planner answers too.
+    /// bindings in the terms of the store's ledger,
+    /// [`Self::holds_primary_terms`]), which the planner answers too.
     /// Individual call sites may layer additional conditions (e.g.
     /// `to_t >= base_t`).
     pub fn has_binary_store(&self) -> bool {
         self.scope_kind().reads_one_graph_index(
             self.terms.store().is_some(),
-            self.dataset.is_some_and(DataSet::spans_multiple_ledgers),
+            crate::index_scope::ScopeTerms::of(self.holds_primary_terms()),
         )
     }
 
+    /// Whether a namespace-neutral term (an `IriMatch`) that reaches this
+    /// scope is brought into the primary ledger's terms
+    /// (`dataset_operator::ScopeEntry`): a scope that holds them
+    /// ([`Self::holds_primary_terms`]) in a dataset that spans ledgers. A
+    /// producer of such terms there (a search hit, a `GRAPH` or `SERVICE`
+    /// body over another ledger) hands them on that way.
+    pub fn takes_neutral_terms_home(&self) -> bool {
+        self.dataset.is_some_and(DataSet::spans_multiple_ledgers) && self.holds_primary_terms()
+    }
+
+    /// The context an index lane of this scope reads its one graph through,
+    /// when the scope is namespace-neutral (`scan_provenance_ledger`: a
+    /// `GRAPH` body over another ledger of a dataset that spans ledgers) and
+    /// that graph has a store of its own: the graph's own context, as its
+    /// scans read it (`with_graph_ref`), decoding what it reads. A lane that
+    /// reads through it keys a carried term by its IRI and stamps what it
+    /// binds with the scope's ledger before the scope sees it.
+    ///
+    /// `None` elsewhere, a history range included, so a lane there reads
+    /// through this context or not at all.
+    pub(crate) fn neutral_member_ctx(&self) -> Option<ExecutionContext<'a>> {
+        if self.scan_provenance_ledger.is_none()
+            || self.binary_store().is_some()
+            || self.is_history_range()
+        {
+            return None;
+        }
+        let ActiveGraphs::Many(graphs) = self.active_graphs() else {
+            return None;
+        };
+        let [graph] = graphs.as_slice() else {
+            return None;
+        };
+        crate::term_source::binary_range_provider(graph.snapshot)?;
+        let mut member = self.with_graph_ref(graph);
+        member.eager_materialization = true;
+        Some(member)
+    }
+
+    /// `self` reading through the memo caches `kept` holds, when they were
+    /// filled through a context over the same graph at the same `t`
+    /// ([`MemberCaches`]); otherwise `kept` takes `self`'s, empty as
+    /// [`Self::with_graph_ref`] starts them. An operator that derives a
+    /// member's context per call ([`Self::neutral_member_ctx`]) keeps them,
+    /// so the member's constants resolve, and its overlay translates, once
+    /// rather than once per call.
+    pub(crate) fn keeping_caches(mut self, kept: &mut Option<MemberCaches>) -> Self {
+        let key = MemberCaches::key_of(&self);
+        match kept {
+            Some(caches) if caches.key == key => {
+                self.const_sid_cache = Arc::clone(&caches.const_sid);
+                self.lang_tag_cache = Arc::clone(&caches.lang_tag);
+                self.subject_iri_cache = Arc::clone(&caches.subject_iri);
+                self.overlay_ops_cache = Arc::clone(&caches.overlay_ops);
+                self.translated_overlay_cache = Arc::clone(&caches.translated_overlay);
+            }
+            _ => {
+                *kept = Some(MemberCaches {
+                    key,
+                    const_sid: Arc::clone(&self.const_sid_cache),
+                    lang_tag: Arc::clone(&self.lang_tag_cache),
+                    subject_iri: Arc::clone(&self.subject_iri_cache),
+                    overlay_ops: Arc::clone(&self.overlay_ops_cache),
+                    translated_overlay: Arc::clone(&self.translated_overlay_cache),
+                });
+            }
+        }
+        self
+    }
+
+    /// Whether this scope's bindings are the primary ledger's own terms: its
+    /// `Sid`s, and the ids of the store this context reads it through. The
+    /// other form is namespace-neutral: every reference an `IriMatch`, which
+    /// carries its IRI and the ledger it came from.
+    ///
+    /// Always outside a dataset that spans ledgers. Inside one, a scope holds
+    /// the primary's terms when it reads only graphs of the primary's ledger,
+    /// through the primary's store, and no enclosing scope made it neutral
+    /// (`scan_provenance_ledger`, armed by every `GRAPH` body of such a
+    /// dataset and by a `SERVICE` body over another ledger): the default
+    /// graph of such a dataset when it is the primary ledger's alone, which
+    /// the query path then gives the primary's store. Patterns and
+    /// expressions are coded in the primary's terms, so no other ledger's
+    /// scope can hold its own: a scope over another ledger is neutral, its
+    /// rows are stamped on the way in (`dataset_operator::stamp_seed_row`)
+    /// and brought back into these terms on the way out
+    /// (`dataset_operator::ScopeEntry`).
+    pub fn holds_primary_terms(&self) -> bool {
+        let Some(ds) = self.dataset else {
+            return true;
+        };
+        if !ds.spans_multiple_ledgers() {
+            return true;
+        }
+        if self.scan_provenance_ledger.is_some() || self.binary_store().is_none() {
+            return false;
+        }
+        let primary = self.original_snapshot.ledger_id.as_str();
+        let of_primary = |g: &crate::dataset::GraphRef<'_>| g.ledger_id.as_ref() == primary;
+        match &self.active_graph {
+            ActiveGraph::Default => {
+                let members = ds.default_graphs();
+                !members.is_empty() && members.iter().all(of_primary)
+            }
+            ActiveGraph::Named(iri) => ds.named_graph(iri).is_some_and(of_primary),
+        }
+    }
+
     /// What this scope reads through the ledger's binary index, or `None`
-    /// where no index lane may run: no store attached, a dataset that spans
-    /// ledgers, a history range, a view policy that filters, or a default
+    /// where no index lane may run: no store attached, a scope whose bindings
+    /// are not the store's ledger's terms ([`Self::holds_primary_terms`]: a
+    /// scope over another ledger of a dataset that spans ledgers), a history range, a view policy that filters, or a default
     /// graph whose members are not all read through this context's store and
     /// dictionary novelty, or not all in trees of their own (pooled).
     ///
@@ -1843,7 +2121,7 @@ impl<'a> ExecutionContext<'a> {
         }
         match self.scope_kind() {
             ScopeKind::One => {
-                if self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+                if !self.holds_primary_terms() {
                     return None;
                 }
                 Some(IndexScope::One(IndexMember::new(
@@ -2055,6 +2333,49 @@ impl<'a> ExecutionContext<'a> {
         memoize_subject_iri(&self.subject_iri_cache, (store_id, s_id), resolve)
     }
 
+    /// Whether this context reads the index store the query was given, whose
+    /// arenas the provider maps ([`Self::fulltext_providers`],
+    /// [`Self::spatial_providers`]) hold under that store's predicate ids. A
+    /// context derived for a graph read through another store (the ledger at
+    /// another time) does not.
+    pub(crate) fn reads_query_store(&self) -> bool {
+        std::ptr::eq(self.active_snapshot, self.original_snapshot)
+            || match (
+                self.terms.store(),
+                binary_range_provider(self.original_snapshot),
+            ) {
+                (Some(store), Some(provider)) => Arc::ptr_eq(store, provider.store()),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// The full-text arena of `(g_id, p_id, lang_id)` in the store this
+    /// context reads: the query's map for the store it was built from, else
+    /// the store's own.
+    pub(crate) fn fulltext_arena(
+        &self,
+        g_id: GraphId,
+        p_id: u32,
+        lang_id: u16,
+    ) -> Option<&Arc<FulltextArena>> {
+        if self.reads_query_store() {
+            self.fulltext_providers?.get(&(g_id, p_id, lang_id))
+        } else {
+            self.terms.store()?.fulltext_arena(g_id, p_id, lang_id)
+        }
+    }
+
+    /// The language id of `"en"` in the store this context reads
+    /// ([`Self::english_lang_id`] is the query's store's).
+    pub(crate) fn fulltext_english_lang_id(&self) -> Option<u16> {
+        if self.reads_query_store() {
+            self.english_lang_id
+        } else {
+            self.terms.store()?.resolve_lang_id("en")
+        }
+    }
+
     /// Resolve a subject ID to an IRI, using DictNovelty-aware routing.
     ///
     /// Thin wrapper around [`BinaryGraphView::resolve_subject_iri`] which
@@ -2211,14 +2532,76 @@ impl<'a> ExecutionContext<'a> {
     /// Used by `GraphOperator` to switch graph context during GRAPH pattern execution.
     ///
     /// A read inside the scope applies the policy that governs the graph it
-    /// names. A dataset member's is resolved here, once, by the resolver the
-    /// generic per-member scan uses (`member_policy`), so every reader
-    /// of this context sees it, at any scope depth. Any other graph keeps
-    /// this context's: the view's own outside a dataset, and in a dataset a
-    /// graph that is not a member, which no single-graph reader reads
+    /// names, resolved here, once, so every reader of this context sees it, at
+    /// any scope depth. A dataset member's comes from the resolver the generic
+    /// per-member scan uses (`member_policy`); a graph of the ledger outside a
+    /// dataset from `ledger_graph_policy`. In a dataset a graph that is not a
+    /// member keeps this context's, and no single-graph reader reads it
     /// ([`ScopeKind::None`]).
+    ///
+    /// A member is also read at its own `t`, through its own snapshot,
+    /// novelty and index, not the enclosing context's ([`Self::graph_state`]),
+    /// so a lane that reads this context's index and the generic per-member
+    /// scan read one state. The exception is a dataset that spans ledgers:
+    /// its scopes have no index and read every graph through per-member
+    /// contexts, and this one stays the context the query's terms are spelled
+    /// in, which is the primary ledger's.
     pub fn with_active_graph(&self, iri: Arc<str>) -> Self {
         let member = self.dataset.and_then(|ds| ds.named_graph(&iri));
+        if let Some(graph) = member {
+            if !self.reads_state_of(graph) {
+                return self.scope_reading(iri, graph);
+            }
+        }
+        self.scope_over(iri, member)
+    }
+
+    /// [`Self::with_active_graph`] over `graph`, a member read at another
+    /// state than this context's: its own, with memos of its own, since
+    /// theirs leave out the store, the novelty and the `t`. The query keeps
+    /// one set per member state ([`MemberStateMemos`]), so deriving the scope
+    /// again for each parent row or batch reuses them. Apart from the common
+    /// scope, so a scope over what this context already reads runs no more
+    /// than it did.
+    ///
+    /// In a dataset that spans ledgers the scope stays in the query's terms,
+    /// as its graphs are read through per-member contexts.
+    #[inline(never)]
+    fn scope_reading(&self, iri: Arc<str>, graph: &GraphRef<'a>) -> Self {
+        let mut scope = self.scope_over(iri, Some(graph));
+        if self.dataset.is_some_and(DataSet::spans_multiple_ledgers) {
+            return scope;
+        }
+        let state = Self::graph_state(graph);
+        scope.active_snapshot = state.snapshot;
+        scope.overlay = Some(state.overlay);
+        scope.to_t = state.to_t;
+        scope.terms = state.terms;
+        scope.runtime_small_dicts = state.runtime_small_dicts;
+        let key = (
+            std::ptr::from_ref(state.snapshot) as usize,
+            std::ptr::from_ref(state.overlay).cast::<()>() as usize,
+            state.to_t,
+        );
+        let memos = self
+            .member_state_memos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        scope.const_sid_cache = memos.const_sid_cache;
+        scope.lang_tag_cache = memos.lang_tag_cache;
+        scope.subject_iri_cache = memos.subject_iri_cache;
+        scope.overlay_ops_cache = memos.overlay_ops_cache;
+        scope.translated_overlay_cache = memos.translated_overlay_cache;
+        scope
+    }
+
+    /// The scope over `iri` (dataset member `member`, if it is one) that
+    /// reads through this context's own state.
+    #[inline(always)]
+    fn scope_over(&self, iri: Arc<str>, member: Option<&GraphRef<'a>>) -> Self {
         // Route binary scans to the active graph's g_id: an explicit FROM NAMED
         // entry, else a registered user graph (single-db), else inherit (the
         // ledger alias addresses the default graph).
@@ -2231,7 +2614,7 @@ impl<'a> ExecutionContext<'a> {
                 self.member_policy(graph).cloned(),
                 self.member_policy_source(graph),
             ),
-            None => (self.policy_enforcer.clone(), self.policy_source.clone()),
+            None => self.ledger_graph_policy(binary_g_id),
         };
         let active_graph = ActiveGraph::Named(iri);
         let multi_ledger = Self::compute_multi_ledger(self.dataset, &active_graph);
@@ -2244,6 +2627,7 @@ impl<'a> ExecutionContext<'a> {
             batch_size: self.batch_size,
             policy_enforcer,
             policy_source,
+            graph_policies: self.graph_policies.clone(),
             query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
@@ -2285,83 +2669,42 @@ impl<'a> ExecutionContext<'a> {
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
             translated_overlay_cache: self.translated_overlay_cache.clone(),
+            member_state_memos: self.member_state_memos.clone(),
         }
     }
 
-    /// Create a new context with the default graph(s) active
-    ///
-    /// Returns to querying the default graph(s) after a GRAPH pattern. In a
-    /// dataset that is under the query's own policy, not the policy of the
-    /// graph scope it leaves; a per-member context (no dataset) keeps its
-    /// member's.
-    pub fn with_default_graph(&self) -> Self {
-        let (policy_enforcer, policy_source) = match (&self.query_policy, self.dataset) {
-            (Some(query), Some(_)) => (query.enforcer.clone(), query.source.clone()),
-            _ => (self.policy_enforcer.clone(), self.policy_source.clone()),
-        };
-        // In dataset mode, ensure binary scans route back to the default graph's g_id.
-        // When multiple default graphs are active, binary scans can't represent a union;
-        // in those cases, operators should fall back to range scans (dataset-aware).
-        let binary_g_id = self
-            .dataset
-            .and_then(|ds| {
-                if ds.default_graphs().len() == 1 {
-                    ds.default_graphs().first().map(|g| g.g_id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(self.binary_g_id);
-        Self {
-            active_snapshot: self.active_snapshot,
-            vars: self.vars,
-            to_t: self.to_t,
-            from_t: self.from_t,
-            overlay: self.overlay,
-            batch_size: self.batch_size,
-            policy_enforcer,
-            policy_source,
-            query_policy: self.query_policy.clone(),
-            bm25_provider: self.bm25_provider,
-            bm25_search_provider: self.bm25_search_provider,
-            vector_provider: self.vector_provider,
-            r2rml_provider: self.r2rml_provider,
-            r2rml_table_provider: self.r2rml_table_provider,
-            dataset: self.dataset,
-            active_graph: ActiveGraph::Default,
-            tracker: self.tracker.clone(),
-            cancellation: self.cancellation.clone(),
-            key_read_errors: Arc::clone(&self.key_read_errors),
-            vector_shard_pins: Arc::clone(&self.vector_shard_pins),
-            strict_bind_errors: self.strict_bind_errors,
-            include_system_facts: self.include_system_facts,
-            cypher_vocab: self.cypher_vocab.clone(),
-            evaluation_time: self.evaluation_time.clone(),
-            trust_fk_refs: self.trust_fk_refs,
-            deterministic_scans: self.deterministic_scans,
-            path_pair_limit: self.path_pair_limit,
-            terms: self.terms.clone(),
-            binary_g_id,
-            runtime_small_dicts: self.runtime_small_dicts,
-            spatial_providers: self.spatial_providers,
-            fulltext_providers: self.fulltext_providers,
-            english_lang_id: self.english_lang_id,
-            remote_service: self.remote_service,
-            r2rml_graph_ids: self.r2rml_graph_ids.clone(),
-            primary_kind: self.primary_kind,
-            multi_ledger: Self::compute_multi_ledger(self.dataset, &ActiveGraph::Default),
-            eager_materialization: self.eager_materialization,
-            reasoning_active: self.reasoning_active,
-            reasoning_ops: self.reasoning_ops.clone(),
-            original_snapshot: self.original_snapshot,
-            scan_provenance_ledger: self.scan_provenance_ledger.clone(),
-            const_sid_cache: self.const_sid_cache.clone(),
-            lang_tag_cache: self.lang_tag_cache.clone(),
-            subject_iri_cache: self.subject_iri_cache.clone(),
-            term_view_once: TermViewMemo::default(),
-            r2rml_parent_memo: self.r2rml_parent_memo.clone(),
-            overlay_ops_cache: self.overlay_ops_cache.clone(),
-            translated_overlay_cache: self.translated_overlay_cache.clone(),
+    /// Whether this context already reads what `graph` is read through: the
+    /// ledger at one `t`, one novelty, and one set of ids. Two graphs of a
+    /// ledger loaded together do, though a named graph's view has its own copy
+    /// of the snapshot.
+    #[inline(always)]
+    fn reads_state_of(&self, graph: &GraphRef<'a>) -> bool {
+        self.to_t == graph.to_t
+            && self
+                .overlay
+                .is_some_and(|overlay| std::ptr::addr_eq(overlay, graph.overlay))
+            && (std::ptr::eq(self.active_snapshot, graph.snapshot)
+                || self.reads_copy_of(graph.snapshot))
+    }
+
+    /// Whether `snapshot`, a copy of a snapshot that is not this context's
+    /// own, reads the same ledger through the same ids.
+    #[inline(never)]
+    fn reads_copy_of(&self, snapshot: &LedgerSnapshot) -> bool {
+        self.active_snapshot.ledger_id == snapshot.ledger_id
+            && self.terms.shares_ids_with_snapshot(snapshot)
+    }
+
+    /// What `graph` is read through. The one place a derived context takes it
+    /// from, for a `GRAPH` scope ([`Self::with_active_graph`]) and a
+    /// per-member context ([`Self::with_graph_ref`]) alike.
+    fn graph_state(graph: &GraphRef<'a>) -> GraphState<'a> {
+        GraphState {
+            snapshot: graph.snapshot,
+            overlay: graph.overlay,
+            to_t: graph.to_t,
+            terms: TermSource::of(graph.snapshot),
+            runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
         }
     }
 
@@ -2370,7 +2713,13 @@ impl<'a> ExecutionContext<'a> {
     /// Used by SERVICE operator to execute patterns against a specific ledger.
     /// The new context uses the graph's db, overlay, and to_t settings.
     pub fn with_graph_ref(&self, graph: &GraphRef<'a>) -> Self {
-        let terms = TermSource::of(graph.snapshot);
+        let GraphState {
+            snapshot,
+            overlay,
+            to_t,
+            terms,
+            runtime_small_dicts,
+        } = Self::graph_state(graph);
         // An id names a term in one store and one dictionary novelty. A graph
         // read through others than this context's (the ledger at another
         // time) binds ids this context's readers cannot decode, so its scans
@@ -2384,14 +2733,15 @@ impl<'a> ExecutionContext<'a> {
         // stamping is the DatasetOperator's responsibility, not the inner
         // scan's.
         Self {
-            active_snapshot: graph.snapshot,
+            active_snapshot: snapshot,
             vars: self.vars,
-            to_t: graph.to_t,
+            to_t,
             from_t: self.from_t,
-            overlay: Some(graph.overlay),
+            overlay: Some(overlay),
             batch_size: self.batch_size,
             policy_enforcer,
             policy_source,
+            graph_policies: None,
             query_policy: self.query_policy.clone(),
             bm25_provider: self.bm25_provider,
             bm25_search_provider: self.bm25_search_provider,
@@ -2413,7 +2763,7 @@ impl<'a> ExecutionContext<'a> {
             path_pair_limit: self.path_pair_limit,
             terms,
             binary_g_id: graph.g_id,
-            runtime_small_dicts: Self::extract_runtime_small_dicts(graph.snapshot),
+            runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
             english_lang_id: self.english_lang_id,
@@ -2449,11 +2799,12 @@ impl<'a> ExecutionContext<'a> {
             // lets PR-8b's query-scoped memo survive a correlated inner-join
             // rebuilt across a `with_graph_ref` boundary (SERVICE / multi-source
             // default R2RML), the one path `with_active_graph`'s clone doesn't
-            // cover. (`with_active_graph`/`with_default_graph` keep the same store,
-            // so they share BOTH caches.)
+            // cover. (`with_active_graph` shares BOTH while it reads what this
+            // context does.)
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
             translated_overlay_cache: TranslatedOverlayCache::default(),
+            member_state_memos: self.member_state_memos.clone(),
         }
     }
 
@@ -2888,7 +3239,8 @@ mod dataset_scope_tests {
         let code = fluree_vocab::namespaces::USER_START + 7;
         let mut staged = snapshot.namespaces().clone();
         assert!(staged.insert(code, FRESH).unwrap());
-        let staged_ctx = ExecutionContext::new(&snapshot, &vars).with_namespaces(Arc::new(staged));
+        let staged = snapshot.with_uncommitted_namespaces(&staged).unwrap();
+        let staged_ctx = ExecutionContext::new(&staged, &vars);
         let graphs = agrees(&staged_ctx);
         assert!(
             graphs
@@ -3038,5 +3390,210 @@ mod term_view_once_tests {
         // A store dropped after it was built (the range fallback does).
         ctx.drop_binary_store();
         assert!(built(&ctx).is_none(), "no store, no decoder");
+    }
+}
+
+#[cfg(test)]
+mod graph_scope_state_tests {
+    use super::*;
+    use crate::binary_range::BinaryRangeProvider;
+    use crate::object_binding::ScopeCrossing;
+    use fluree_db_novelty::Novelty;
+
+    const SAME: &str = "http://example.org/same";
+    const PINNED: &str = "http://example.org/pinned";
+    const OTHER: &str = "http://example.org/other";
+
+    /// `ledger` read through a store, dictionary novelty and runtime
+    /// dictionaries of its own, as a load of it at one time is.
+    fn loaded(ledger: &str) -> LedgerSnapshot {
+        let mut snapshot = LedgerSnapshot::genesis(ledger);
+        snapshot.range_provider = Some(Arc::new(BinaryRangeProvider::new(
+            Arc::new(BinaryIndexStore::empty()),
+            Arc::new(DictNovelty::new_genesis()),
+            Arc::new(RuntimeSmallDicts::default()),
+            snapshot.shared_namespaces(),
+        )));
+        snapshot
+    }
+
+    /// The scope reads `snapshot` with `overlay` at `to_t`, and the index a
+    /// lane takes from it is the same graph's, at the same `t`.
+    fn assert_reads(
+        scope: &ExecutionContext<'_>,
+        snapshot: &LedgerSnapshot,
+        overlay: &dyn OverlayProvider,
+        to_t: i64,
+        what: &str,
+    ) {
+        let provider = binary_range_provider(snapshot).expect("provider");
+        assert!(
+            scope.terms.shares_ids_with_snapshot(snapshot),
+            "{what}: ids"
+        );
+        assert!(
+            std::ptr::addr_eq(scope.overlay(), overlay),
+            "{what}: novelty"
+        );
+        assert_eq!(scope.to_t, to_t, "{what}: t");
+        assert!(
+            scope
+                .runtime_small_dicts
+                .is_some_and(|dicts| std::ptr::eq(dicts, provider.runtime_small_dicts().as_ref())),
+            "{what}: runtime dictionaries"
+        );
+        let Some(IndexScope::One(member)) = scope.index_scope() else {
+            panic!("{what}: one graph's index");
+        };
+        assert!(Arc::ptr_eq(member.store(), provider.store()), "{what}");
+        assert!(std::ptr::addr_eq(member.overlay(), overlay), "{what}");
+        assert_eq!(member.to_t(), to_t, "{what}");
+    }
+
+    /// A `GRAPH` scope takes the whole read state of the member it names, as
+    /// the per-member context does, at any depth; a member read through what
+    /// the context already reads leaves it, memos included, as it is.
+    #[test]
+    fn a_graph_scope_takes_its_members_read_state() {
+        let (head, pinned) = (loaded("test:main"), loaded("test:main"));
+        // A named graph's view has its own copy of the snapshot it selects from.
+        let head_copy = head.clone();
+        let (head_novelty, pinned_novelty) = (Novelty::new(2), Novelty::new(1));
+        let vars = VarRegistry::new();
+        let dataset = DataSet::new()
+            .with_default_graph(GraphRef::new(&head, 0, &head_novelty, 2, "test:main"))
+            .with_named_graph(
+                SAME,
+                GraphRef::new(&head_copy, 3, &head_novelty, 2, "test:main"),
+            )
+            .with_named_graph(
+                PINNED,
+                GraphRef::new(&pinned, 0, &pinned_novelty, 1, "test:main"),
+            );
+        let ctx =
+            ExecutionContext::from_graph_db_ref(GraphDbRef::new(&head, 0, &head_novelty, 2), &vars)
+                .with_dataset(&dataset);
+        let memos = |a: &ExecutionContext<'_>, b: &ExecutionContext<'_>| {
+            [
+                Arc::ptr_eq(&a.const_sid_cache, &b.const_sid_cache),
+                Arc::ptr_eq(&a.lang_tag_cache, &b.lang_tag_cache),
+                Arc::ptr_eq(&a.subject_iri_cache, &b.subject_iri_cache),
+                Arc::ptr_eq(&a.overlay_ops_cache, &b.overlay_ops_cache),
+                Arc::ptr_eq(&a.translated_overlay_cache, &b.translated_overlay_cache),
+            ]
+        };
+
+        let same = ctx.with_active_graph(Arc::from(SAME));
+        assert_reads(&same, &head, &head_novelty, 2, "the same state");
+        assert!(
+            std::ptr::eq(same.active_snapshot, ctx.active_snapshot),
+            "the context's snapshot stands for the member's copy of it"
+        );
+        assert_eq!(same.binary_g_id, 3);
+        assert_eq!(memos(&same, &ctx), [true; 5], "its memos are kept");
+        assert!(
+            ctx.reads_query_store() && same.reads_query_store(),
+            "the query's arenas and spatial providers index this store"
+        );
+
+        let scope = ctx.with_active_graph(Arc::from(PINNED));
+        assert_reads(&scope, &pinned, &pinned_novelty, 1, "a pinned member");
+        assert!(std::ptr::eq(scope.active_snapshot, &pinned));
+        assert!(
+            !scope.reads_query_store(),
+            "the query's arenas and spatial providers index another store"
+        );
+        assert_eq!(
+            memos(&scope, &ctx),
+            [false; 5],
+            "what the context resolved at its own `t` is not read at the member's"
+        );
+        assert_eq!(
+            memos(&ctx.with_active_graph(Arc::from(PINNED)), &scope),
+            [true; 5],
+            "the scope derived again, as for the next parent row, keeps its memos"
+        );
+        assert_eq!(
+            memos(&same.with_active_graph(Arc::from(PINNED)), &scope),
+            [true; 5],
+            "so does the scope derived from another context of the query"
+        );
+        let member = dataset.named_graph(PINNED).expect("member");
+        let per_member = ctx.with_graph_ref(member);
+        assert_reads(&per_member, &pinned, &pinned_novelty, 1, "per member");
+        assert!(std::ptr::eq(per_member.active_snapshot, &pinned));
+
+        let nested = scope.with_active_graph(Arc::from(SAME));
+        assert_reads(&nested, &head, &head_novelty, 2, "nested in a pinned scope");
+        let nested = same.with_active_graph(Arc::from(PINNED));
+        assert_reads(
+            &nested,
+            &pinned,
+            &pinned_novelty,
+            1,
+            "a pinned scope nested",
+        );
+
+        // A name that is no member keeps the context, which reads no graph.
+        let absent = scope.with_active_graph(Arc::from(OTHER));
+        assert!(absent.index_scope().is_none());
+    }
+
+    /// Ids cross between a context and a scope only where both read them in
+    /// one store and dictionary novelty; otherwise they are decoded both ways.
+    #[test]
+    fn ids_do_not_cross_into_another_read_state() {
+        let (head, pinned) = (loaded("test:main"), loaded("test:main"));
+        let novelty = Novelty::new(2);
+        let vars = VarRegistry::new();
+        let dataset = DataSet::new()
+            .with_default_graph(GraphRef::new(&head, 0, &novelty, 2, "test:main"))
+            .with_named_graph(SAME, GraphRef::new(&head, 3, &novelty, 2, "test:main"))
+            .with_named_graph(PINNED, GraphRef::new(&pinned, 0, &novelty, 1, "test:main"));
+        let ctx =
+            ExecutionContext::from_graph_db_ref(GraphDbRef::new(&head, 0, &novelty, 2), &vars)
+                .with_dataset(&dataset);
+        let id = || crate::binding::Binding::encoded_sid(7);
+        // Over an empty store a decoder fails rather than passing the id on.
+        let passes = |outer: &ExecutionContext<'_>, scope: &ExecutionContext<'_>| {
+            let crossing = ScopeCrossing::between(outer, scope);
+            (
+                crossing.enter(&mut [id()]).is_ok(),
+                crossing.leave(id()).is_ok(),
+            )
+        };
+        let same = ctx.with_active_graph(Arc::from(SAME));
+        let scope = ctx.with_active_graph(Arc::from(PINNED));
+        assert_eq!(passes(&ctx, &same), (true, true));
+        assert_eq!(passes(&ctx, &scope), (false, false));
+        assert_eq!(
+            passes(&scope, &scope.with_active_graph(Arc::from(SAME))),
+            (false, false)
+        );
+    }
+
+    /// In a dataset spanning ledgers a scope reads no index and stays in the
+    /// primary's terms: its graphs are read through per-member contexts,
+    /// whose rows carry their ledger.
+    #[test]
+    fn a_scope_in_a_dataset_spanning_ledgers_keeps_the_querys_terms() {
+        let (head, other) = (loaded("test:main"), loaded("other:main"));
+        let (novelty, other_novelty) = (Novelty::new(2), Novelty::new(1));
+        let vars = VarRegistry::new();
+        let dataset = DataSet::new()
+            .with_default_graph(GraphRef::new(&head, 0, &novelty, 2, "test:main"))
+            .with_named_graph(
+                OTHER,
+                GraphRef::new(&other, 0, &other_novelty, 1, "other:main"),
+            );
+        let ctx =
+            ExecutionContext::from_graph_db_ref(GraphDbRef::new(&head, 0, &novelty, 2), &vars)
+                .with_dataset(&dataset);
+        let scope = ctx.with_active_graph(Arc::from(OTHER));
+        assert!(std::ptr::eq(scope.active_snapshot, &head));
+        assert!(!scope.has_binary_store() && scope.index_scope().is_none());
+        let member = ctx.with_graph_ref(dataset.named_graph(OTHER).expect("member"));
+        assert!(std::ptr::eq(member.active_snapshot, &other));
+        assert_eq!(member.to_t, 1);
     }
 }
