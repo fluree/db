@@ -393,37 +393,21 @@ pub(crate) fn guard_dataset_graph_source_patterns(
 // Query Execution
 // ============================================================================
 
-impl Fluree {
-    /// Refuse a dataset member whose name and data disagree about a graph
-    /// source ([`DataSetDb::misnamed_graph_sources`]), looking up each name
-    /// that spells another ledger's address: one lookup per such name per
-    /// query, and none for a dataset whose members are named by their own
-    /// addresses.
-    pub(crate) async fn refuse_misnamed_graph_sources(&self, dataset: &DataSetDb) -> Result<()> {
-        for (name, id) in dataset.misnamed_graph_sources()? {
-            if self.is_graph_source(id.as_str()).await? {
-                return Err(super::dataset::misnamed_source(&name, id.as_str()));
-            }
-        }
-        Ok(())
-    }
-
-    /// What every dataset query is checked against before it is planned, however
-    /// its dataset was built: a default graph a graph source shares
-    /// ([`DataSetDb::refuse_shared_default_graph`]), its members' names
-    /// ([`Self::refuse_misnamed_graph_sources`]), then the patterns a default
-    /// graph of graph sources cannot evaluate
-    /// ([`guard_dataset_graph_source_patterns`]).
-    pub(crate) async fn guard_dataset(
-        &self,
-        dataset: &DataSetDb,
-        parsed: &fluree_db_query::ir::Query,
-        syntax: QuerySyntax,
-    ) -> Result<()> {
-        dataset.refuse_shared_default_graph()?;
-        self.refuse_misnamed_graph_sources(dataset).await?;
-        guard_dataset_graph_source_patterns(dataset, parsed, syntax)
-    }
+/// What every dataset query is checked against before it is planned, however
+/// its dataset was built: a default graph a graph source shares
+/// ([`DataSetDb::refuse_shared_default_graph`]), its graph sources' names
+/// ([`DataSetDb::refuse_misnamed_graph_sources`]), then the patterns a default
+/// graph of graph sources cannot evaluate
+/// ([`guard_dataset_graph_source_patterns`]). Decided from the dataset alone,
+/// with no lookup.
+pub(crate) fn guard_dataset(
+    dataset: &DataSetDb,
+    parsed: &fluree_db_query::ir::Query,
+    syntax: QuerySyntax,
+) -> Result<()> {
+    dataset.refuse_shared_default_graph()?;
+    dataset.refuse_misnamed_graph_sources()?;
+    guard_dataset_graph_source_patterns(dataset, parsed, syntax)
 }
 
 impl Fluree {

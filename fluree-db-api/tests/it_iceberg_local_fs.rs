@@ -1862,9 +1862,10 @@ async fn a_dataset_clause_on_a_graph_sources_view_reads_its_rows() {
 /// rows and never an error. Named by the source's address instead (a JSON-LD
 /// alias, or a dataset assembled by hand), it is refused with a 400, and so is
 /// the source's data named by anything but its address (`gs#default`, an
-/// alias), which answered a 500. A graph scope naming the source outside the
-/// dataset is refused with the remedy, in SPARQL as in JSON-LD; named beside
-/// it, the source answers its rows.
+/// alias), which answered a 500. A ledger's graph under the source's address
+/// is that graph: a name is local to the dataset that gives it. A graph scope
+/// naming the source outside the dataset is refused with the remedy, in SPARQL
+/// as in JSON-LD; named beside it, the source answers its rows.
 #[tokio::test]
 async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
     const GS: &str = "together-people:main";
@@ -2024,13 +2025,13 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
             "a ledger, aliased as the source",
             serde_json::json!([{"@id": NATIVE, "alias": GS}]),
             GS,
-            names_source.clone(),
+            "1 rows".to_string(),
         ),
         (
             "a ledger, aliased as the source's urn",
             serde_json::json!([{"@id": NATIVE, "alias": urn}]),
             urn.as_str(),
-            names_source.clone(),
+            "1 rows".to_string(),
         ),
         (
             "the source, aliased with a transaction time",
@@ -2059,15 +2060,92 @@ async fn a_graph_sources_name_and_data_go_together_in_a_dataset() {
         .expect("view of a graph beside the source");
     let ledger_view = fluree.db(NATIVE).await.expect("ledger view");
     let q = sparql(String::new(), in_graph(GS, pattern));
-    for (label, member) in [
-        ("a graph beside the source", beside_view),
-        ("a ledger", ledger_view),
-    ] {
-        let dataset = fluree_db_api::DataSetDb::new().with_named(GS, member);
-        match fluree.query_dataset(&dataset, q.as_str()).await {
-            Err(e) if e.status_code() == 400 && e.to_string().contains(&names_source) => {}
-            Err(e) => wrong.push(format!("by hand, {label}: {} {e}", e.status_code())),
-            Ok(r) => wrong.push(format!("by hand, {label}: answered {} rows", r.row_count())),
+    let named_as_source = |member| fluree_db_api::DataSetDb::new().with_named(GS, member);
+    match fluree
+        .query_dataset(&named_as_source(beside_view), q.as_str())
+        .await
+    {
+        Err(e) if e.status_code() == 400 && e.to_string().contains(&names_source) => {}
+        other => wrong.push(format!(
+            "by hand, a graph beside the source: {:?}",
+            other.map(|r| r.row_count())
+        )),
+    }
+    match fluree
+        .query_dataset(&named_as_source(ledger_view), q.as_str())
+        .await
+    {
+        Ok(r) if r.row_count() == 1 => {}
+        other => wrong.push(format!(
+            "by hand, a ledger: {:?}",
+            other.map(|r| r.row_count())
+        )),
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `fromNamed` alias is local to its dataset, so it means its member even
+/// when the nameservice holds something of that name: a graph source, or a
+/// source no query reads as a graph (an index, one with no mapping), whose own
+/// refusal answered the query. Rows and a count, in both `fromNamed` forms.
+#[tokio::test]
+async fn an_alias_means_its_member_whatever_else_has_the_name() {
+    const NATIVE: &str = "alias-crm:main";
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = fluree.create_ledger(NATIVE).await.expect("ledger");
+    fluree
+        .insert(
+            ledger,
+            &serde_json::json!({"@id": "http://example.org/crm/1",
+                                "http://example.org/name": "zed"}),
+        )
+        .await
+        .expect("insert");
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("people", table_location(), PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("create graph source");
+    publish_unmapped_source(&fluree, "unmapped").await;
+    fluree
+        .publisher()
+        .expect("read-write nameservice")
+        .publish_graph_source(
+            "products",
+            "main",
+            fluree_db_nameservice::GraphSourceType::Bm25,
+            "{}",
+            &[],
+        )
+        .await
+        .expect("publish index record");
+
+    let mut wrong = Vec::new();
+    for alias in ["people", "unmapped", "products", "nothing"] {
+        for from_named in [
+            serde_json::json!({alias: {"@id": NATIVE}}),
+            serde_json::json!([{"@id": NATIVE, "alias": alias}]),
+        ] {
+            for (select, expected) in [
+                (serde_json::json!(["?name"]), serde_json::json!([["zed"]])),
+                (
+                    serde_json::json!(["(as (count ?name) ?n)"]),
+                    serde_json::json!([[1]]),
+                ),
+            ] {
+                let q = serde_json::json!({
+                    "fromNamed": from_named,
+                    "select": select,
+                    "where": [["graph", alias, {"@id": "?s", "http://example.org/name": "?name"}]],
+                });
+                match fluree.query_from().jsonld(&q).execute_formatted().await {
+                    Ok(v) if v == expected => {}
+                    other => wrong.push(format!("{from_named} {select}: {other:?}")),
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

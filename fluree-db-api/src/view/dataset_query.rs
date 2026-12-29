@@ -176,8 +176,7 @@ impl Fluree {
         // 1b. Auto-wrap for graph source context, then refuse whatever the wrap
         // could not put on the provider's path.
         super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
-        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
-            .await?;
+        super::query::guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))?;
 
         // 2. Build executable with optional reasoning override from primary view
         let mut executable = self
@@ -294,8 +293,7 @@ impl Fluree {
         // 1b. Auto-wrap for graph source context, then refuse whatever the wrap
         // could not put on the provider's path.
         super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
-        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
-            .await?;
+        super::query::guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))?;
 
         // 2. Build executable with optional reasoning override from primary view
         let mut executable = self
@@ -434,8 +432,7 @@ impl Fluree {
         if let Some(primary) = dataset.primary() {
             super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
         }
-        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
-            .await
+        super::query::guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
 
         // Build executable
@@ -545,8 +542,7 @@ impl Fluree {
         if let Some(primary) = dataset.primary() {
             super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
         }
-        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
-            .await
+        super::query::guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
             .map_err(|e| crate::query::TrackedErrorResponse::from_api(e, tracker.tally()))?;
 
         // Report the error's own status, as the single-view tracked path

@@ -156,6 +156,42 @@ async fn a_dataset_query_on_a_graph_sources_route_reads_its_rows() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A graph source has no transactions, so its answers carry no `t`: a client
+/// that pinned its next read to one would be refused. A stream over the source
+/// ended with `"t": 0`. A ledger's stream still ends with its `t`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_over_a_graph_source_ends_without_a_t() {
+    let (_tmp, state) = server().await;
+    let end = |body: &str| {
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("end"))
+    };
+    for (id, count, t) in [(GS, 5, Value::Null), (NATIVE, 1, json!(1))] {
+        let from =
+            format!("SELECT ?name FROM <{id}> WHERE {{ ?s <http://example.org/name> ?name }}");
+        for (uri, headers, query) in [
+            (
+                format!("/v1/fluree/stream/query/{id}"),
+                SQ,
+                SPARQL.to_string(),
+            ),
+            (
+                format!("/v1/fluree/stream/query/{id}"),
+                JL,
+                name_jsonld().to_string(),
+            ),
+            ("/v1/fluree/stream/query".to_string(), SQ, from),
+        ] {
+            let (status, body) = post(&state, &uri, &[headers], query).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(streamed_rows(&body), count, "{uri}: {body}");
+            let end = end(&body).unwrap_or_else(|| panic!("{uri}: no end record: {body}"));
+            assert_eq!(end["t"], t, "{uri}: {end}");
+        }
+    }
+}
+
 /// The MCP SPARQL tool reads a graph source whose query names it in a dataset
 /// clause, as its plain query does. The tool runs the query on the source's
 /// view, whose dataset held the source only as its default graph, so a

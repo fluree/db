@@ -258,15 +258,15 @@ Query across the default graph and user-defined named graphs:
 - Time-travel is specified via the `t`, `iso`, or `sha` field in the object form
 - Object keys in `fromNamed` serve as dataset-local aliases for use in GRAPH patterns
 
-**A graph IRI that is also a graph source's address.** A dataset name that
-spells a [graph source](../graph-sources/README.md)'s address names that source,
-so a dataset member under that name must read the source's data. A named graph
-whose IRI happens to equal a source's address (for example a graph
-`<sales:main>` in ledger `mydb:main`, beside a graph source `sales:main`)
-cannot be named by its bare IRI: `FROM NAMED <sales:main>` (JSON-LD
-`fromNamed` or an alias with that name) is refused with `400`
-`err:db/InvalidQuery`, as any name that could mean two members is. Name it
-through its ledger instead, which leaves no doubt which graph it is:
+**A name is local to its dataset.** An alias means the member it is given to,
+whatever else has that name: `"products"` reads the graph above even when a
+[graph source](../graph-sources/README.md) is called `products`. The same holds
+for a named graph whose IRI equals a source's address (a graph `<sales:main>`
+in ledger `mydb:main`, beside a source `sales:main`): in a query on that
+ledger's route, with no dataset clause or with `FROM NAMED <sales:main>`,
+`GRAPH <sales:main>` reads the ledger's own graph. On the connection route a
+bare `FROM NAMED <sales:main>` names the source; name the ledger's graph there
+through its ledger:
 
 ```sparql
 SELECT ?s ?p ?o
@@ -274,9 +274,8 @@ FROM NAMED <mydb:main#sales:main>
 WHERE { GRAPH <mydb:main#sales:main> { ?s ?p ?o } }
 ```
 
-Inside a query over the ledger alone, with no dataset clause, `GRAPH
-<sales:main>` reads the ledger's own graph: a graph the ledger registers comes
-first.
+A graph source is the exception: a dataset names it by its own address, not by
+an alias.
 
 ## Graph Source Object Schema
 
@@ -645,7 +644,7 @@ Query multiple ledgers at the same point in time:
 }
 ```
 
-A `GRAPH` name that reaches no member is not an error: it reads an empty graph (SPARQL 1.1 §18.6).
+A `GRAPH` name that reaches no member is not an error: it reads an empty graph (SPARQL 1.1 §18.6). The one exception is the address of a [graph source](../graph-sources/README.md) the request can read: a source is read only as a member of the dataset, so the query answers `400` and says to name it in `FROM NAMED`.
 
 ## SPARQL Execution Modes
 

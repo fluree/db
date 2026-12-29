@@ -826,7 +826,7 @@ impl ReadView {
             binary_store: db.binary_store.clone(),
             dict_novelty: db.dict_novelty.clone(),
             runtime_small_dicts: db.runtime_small_dicts.clone(),
-            over_graph_source: db.member_kind() != fluree_db_query::MemberKind::Native,
+            over_graph_source: db.reads_graph_source(),
         }
     }
 
@@ -1198,6 +1198,12 @@ impl GraphDb {
         } else {
             fluree_db_query::MemberKind::Native
         }
+    }
+
+    /// Whether this view reads a graph source or a graph kept beside one, and
+    /// so has no transactions.
+    pub(crate) fn reads_graph_source(&self) -> bool {
+        self.member_kind() != fluree_db_query::MemberKind::Native
     }
 
     /// The graph this view's policy governs, for a query this view is the

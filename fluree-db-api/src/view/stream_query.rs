@@ -461,8 +461,7 @@ impl Fluree {
         };
 
         super::query::maybe_wrap_for_graph_source(primary, &mut parsed);
-        self.guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))
-            .await?;
+        super::query::guard_dataset(dataset, &parsed, super::query::QuerySyntax::of(&input))?;
         ensure_streamable(&mut parsed, &vars)?;
 
         let mut executable = self

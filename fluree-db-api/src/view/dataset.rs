@@ -83,7 +83,7 @@ fn ambiguous_graph_name(name: &str, members: &[Arc<str>]) -> crate::ApiError {
 
 /// The 400 for a dataset member named by graph source `id`'s address that
 /// does not read that source's data.
-pub(crate) fn misnamed_source(name: &str, id: &str) -> crate::ApiError {
+fn misnamed_source(name: &str, id: &str) -> crate::ApiError {
     crate::ApiError::invalid_query(format!(
         "graph '{name}' names graph source '{id}', but does not read that source's \
          data: name it by the address of what it reads, or name the source itself"
@@ -244,32 +244,26 @@ impl DataSetDb {
             .filter_map(|member| member.graph_source_id.as_ref())
     }
 
-    /// The named graphs whose name and data may disagree about a graph source.
+    /// Refuse a named graph over a graph source whose name and data disagree.
     ///
     /// A dataset names a graph source's data by the source's address, so a
     /// member that reads a source's data is named by that address, with no
     /// graph selected and no other time than the one it reads (`gs`, `gs:main`,
     /// `urn:fluree:gs:main`, its own pin; not `gs#default`, an alias, or
-    /// another pin); and a member named by a source's address reads that
-    /// source's data. A member that breaks either rule is refused here, with a
-    /// 400 saying how to name it, where the members alone decide it.
+    /// another pin); and a graph kept beside a source is not named by the
+    /// source's address. A member that breaks either rule is refused with a
+    /// 400 saying how to name it.
     ///
-    /// What the members cannot decide is whether a name spelling another
-    /// ledger's address names a graph source: those names are returned, with
-    /// the address's id, for the caller to look up
-    /// ([`crate::Fluree::refuse_misnamed_graph_sources`]). Only a name that
-    /// spells an address other than its member's own is returned, so a
-    /// dataset of ledgers named by their own addresses looks nothing up.
-    pub(crate) fn misnamed_graph_sources(
-        &self,
-    ) -> crate::Result<Vec<(Arc<str>, fluree_db_core::LedgerId)>> {
+    /// The members alone decide this. A ledger's graph is not checked: a name
+    /// the dataset gives it is local to the dataset and means that graph,
+    /// whatever the name spells elsewhere, so nothing is looked up for it.
+    pub(crate) fn refuse_misnamed_graph_sources(&self) -> crate::Result<()> {
         let names = self.named.iter().chain(
             self.named_aliases
                 .iter()
                 .filter_map(|(alias, member)| Some((alias, self.named.get(member)?))),
         );
-        let mut elsewhere = Vec::new();
-        for (name, view) in names {
+        for (name, view) in names.filter(|(_, view)| view.reads_graph_source()) {
             let address = LedgerRef::parse(name).ok();
             if let Some(gs_id) = view.graph_source_id.as_deref() {
                 let Some(address) =
@@ -293,20 +287,14 @@ impl DataSetDb {
                 }
                 continue;
             }
-            let Some(address) = address.filter(|a| a.graph().is_default()) else {
-                continue;
-            };
-            if address.id().as_str() == view.ledger_id.as_ref() {
-                // Its own ledger's address: a source only for a graph of that
-                // source that is not its data.
-                if view.over_graph_source {
-                    return Err(misnamed_source(name, &view.ledger_id));
-                }
-            } else {
-                elsewhere.push((Arc::clone(name), address.into_id()));
+            // A graph kept beside the source, under the source's own address.
+            if address.is_some_and(|a| {
+                a.graph().is_default() && a.id().as_str() == view.ledger_id.as_ref()
+            }) {
+                return Err(misnamed_source(name, &view.ledger_id));
             }
         }
-        Ok(elsewhere)
+        Ok(())
     }
 
     /// Add a view as a named graph.
@@ -636,8 +624,12 @@ impl DataSetDb {
     ///
     /// Returns `Some(t)` only when every view in the dataset points at the same
     /// ledger and the same transaction boundary. Returns `None` for multi-ledger
-    /// or mixed-time datasets.
+    /// or mixed-time datasets, and for one over a graph source, which has no
+    /// transactions.
     pub fn result_t(&self) -> Option<i64> {
+        if self.views().any(GraphDb::reads_graph_source) {
+            return None;
+        }
         let mut views = self.default.iter().chain(self.named.values());
         let first = views.next()?;
         let ledger_id = first.ledger_id.as_ref();
