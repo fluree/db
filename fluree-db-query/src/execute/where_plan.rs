@@ -397,6 +397,11 @@ fn filter_not_bound_var(expr: &Expression) -> Option<VarId> {
     }
 }
 
+fn names_a_var_twice(triple: &TriplePattern) -> bool {
+    let vars = triple.produced_vars();
+    (1..vars.len()).any(|i| vars[..i].contains(&vars[i]))
+}
+
 #[inline]
 fn pattern_list_contains_var(patterns: &[Pattern], v: VarId) -> bool {
     patterns.iter().any(|p| p.referenced_vars().contains(&v))
@@ -3199,7 +3204,11 @@ pub fn build_where_operators_seeded_with_needed(
                     // still produce every match for the rows it is given.
                     let inner_planning = planning.with_row_goal(None);
                     // Optimization: OPTIONAL { ... binds ?v ... } FILTER(!bound(?v))
-                    // behaves like NOT EXISTS { ... } for the inner conjunctive block.
+                    // behaves like NOT EXISTS { ... } when every solution of the inner
+                    // block binds ?v. One that a nested OPTIONAL or a single UNION
+                    // branch binds can be unbound on a match, which the filter keeps.
+                    // The variables shared with the outer rows have to be bound in
+                    // every solution too, as the semijoin compares all of them.
                     // Dispatch through the shared strategy helper so it picks
                     // SemijoinOperator (build-once + hash probe) when the inner shares
                     // produced key vars with the outer schema — the per-row
@@ -3209,8 +3218,19 @@ pub fn build_where_operators_seeded_with_needed(
                         if let Some(v) = filter_not_bound_var(next_filter) {
                             let v_bound_in_outer = child.schema().contains(&v);
                             let v_appears_later = pattern_list_contains_var(&patterns[i + 2..], v);
-                            let v_bound_by_inner = pattern_list_contains_var(inner_patterns, v);
-                            if !v_bound_in_outer && !v_appears_later && v_bound_by_inner {
+                            let certain: HashSet<VarId> = inner_patterns
+                                .iter()
+                                .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
+                                .collect();
+                            let shared_are_certain = inner_patterns
+                                .iter()
+                                .flat_map(Pattern::produced_vars)
+                                .all(|v| certain.contains(&v) || !child.schema().contains(&v));
+                            if !v_bound_in_outer
+                                && !v_appears_later
+                                && certain.contains(&v)
+                                && shared_are_certain
+                            {
                                 operator = Some(build_exists_strategy(
                                     child,
                                     &patterns[..i],
@@ -3278,14 +3298,16 @@ pub fn build_where_operators_seeded_with_needed(
                         continue;
                     }
 
-                    // Fast path: single triple pattern
-                    if inner_patterns.len() == 1 {
-                        if let Some(inner_triple) = inner_patterns[0].as_triple().cloned() {
+                    // Fast path: single triple pattern. Its scan has a column per
+                    // position, so one that names a variable twice (`?x ex:p ?x`)
+                    // takes the general path, which checks that the two agree.
+                    if let [Pattern::Triple(inner_triple)] = inner_patterns.as_slice() {
+                        if !names_a_var_twice(inner_triple) {
                             operator = Some(Box::new(
                                 OptionalOperator::new(
                                     child,
                                     required_schema,
-                                    inner_triple,
+                                    inner_triple.clone(),
                                     inner_planning,
                                 )
                                 .with_out_schema(augmented_ref),
