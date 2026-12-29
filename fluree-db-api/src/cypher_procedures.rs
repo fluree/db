@@ -43,6 +43,7 @@ use fluree_db_cypher::ast::{
 use fluree_db_novelty::{
     assemble_fast_stats_with, stats_merge_site, Novelty, NoveltyDeltaResolver, NoveltyMerge,
 };
+use fluree_db_policy::{PolicyAction, PolicyRestriction, PolicyValue, TargetMode};
 use fluree_db_query::policy::QueryPolicyEnforcer;
 
 use crate::error::ApiError;
@@ -413,7 +414,7 @@ fn meta_data_rows(
         };
 
     let denied = |class: &Sid, property: &Sid| {
-        policy.is_some_and(|p| class_denied(p, class) || predicate_denied(p, property))
+        policy.is_some_and(|p| member_property_denied(p, class, property))
     };
 
     for ((class, property), by_type) in &props {
@@ -621,53 +622,59 @@ fn schema_names(
     names
 }
 
-/// True when an unconditional `Deny` restriction targets `class_sid` directly
-/// (an `f:onClass` restriction whose `for_classes` includes it, for a View or
-/// Both action).
+/// The view restrictions that deny every fact they target, whichever subject
+/// it is about.
 ///
-/// This is deliberately narrower than "is this class guaranteed visible":
-/// these procedures answer from aggregate stats with no per-instance
-/// filtered-scan fallback, so precisely reproducing ordinary `MATCH`
-/// enforcement (subject-scoped restrictions, default-bucket policies,
+/// The checks built on this ([`class_denied`], [`predicate_denied`],
+/// [`member_property_denied`]) are deliberately narrower than "is this
+/// guaranteed visible": these procedures answer from aggregate stats with no
+/// per-instance filtered-scan fallback, so precisely reproducing ordinary
+/// `MATCH` enforcement (subject-scoped restrictions, default-bucket policies,
 /// conditional `f:query` restrictions) isn't possible without evaluating
 /// per-subject — which would defeat the point of a stats-only answer. What
 /// *is* tractable, and closes the common "hide this whole class/property
 /// from schema introspection" case, is catching an explicit, unconditional
-/// deny that names the class outright. A blanket `default_allow: true`
-/// fallback (the common shape paired with a handful of specific denies)
-/// leaves everything else listed, matching what an ordinary read would show
-/// for those classes.
-pub(crate) fn class_denied(enforcer: &QueryPolicyEnforcer, class_sid: &Sid) -> bool {
+/// deny that names it outright. A blanket `default_allow: true` fallback (the
+/// common shape paired with a handful of specific denies) leaves everything
+/// else listed, matching what an ordinary read would show.
+fn outright_denies(enforcer: &QueryPolicyEnforcer) -> impl Iterator<Item = &PolicyRestriction> {
     let view = enforcer.policy().wrapper().view();
-    view.restrictions.iter().any(|r| {
-        r.class_policy
-            && r.for_classes.contains(class_sid)
-            && matches!(r.value, fluree_db_policy::PolicyValue::Deny)
-            && matches!(
-                r.action,
-                fluree_db_policy::PolicyAction::View | fluree_db_policy::PolicyAction::Both
-            )
+    view.restrictions.iter().filter(|r| {
+        matches!(r.value, PolicyValue::Deny)
+            && r.for_subjects.is_none()
+            && matches!(r.action, PolicyAction::View | PolicyAction::Both)
     })
 }
 
-/// True when an unconditional `Deny` restriction targets `p` directly (an
-/// `f:onProperty` restriction with no class check — see [`class_denied`] for
-/// why this checks only the unconditional case). An `f:onClass` deny never
+/// True when a deny covers every fact of `class_sid`'s members: an
+/// `f:onClass` rule naming no property or subject beside it.
+pub(crate) fn class_denied(enforcer: &QueryPolicyEnforcer, class_sid: &Sid) -> bool {
+    outright_denies(enforcer)
+        .any(|r| r.target_mode == TargetMode::OnClass && r.for_classes.contains(class_sid))
+}
+
+/// True when a deny covers `p` on every subject. An `f:onClass` deny never
 /// counts: it hides only its members' facts, and any subject may carry `p`.
 pub(crate) fn predicate_denied(enforcer: &QueryPolicyEnforcer, p: &Sid) -> bool {
-    let view = enforcer.policy().wrapper().view();
-    view.by_property.get(p).is_some_and(|entries| {
-        entries.iter().any(|e| {
-            !e.class_check_needed && {
-                let r = &view.restrictions[e.idx];
-                matches!(r.value, fluree_db_policy::PolicyValue::Deny)
-                    && matches!(
-                        r.action,
-                        fluree_db_policy::PolicyAction::View | fluree_db_policy::PolicyAction::Both
-                    )
-            }
-        })
+    outright_denies(enforcer).any(|r| {
+        r.target_mode == TargetMode::OnProperty && !r.class_policy && r.targets.contains(p)
     })
+}
+
+/// True when a deny covers `p` on every member of `class_sid`, whether or not
+/// other subjects show it.
+pub(crate) fn member_property_denied(
+    enforcer: &QueryPolicyEnforcer,
+    class_sid: &Sid,
+    p: &Sid,
+) -> bool {
+    class_denied(enforcer, class_sid)
+        || predicate_denied(enforcer, p)
+        || outright_denies(enforcer).any(|r| {
+            r.target_mode == TargetMode::OnProperty
+                && r.targets.contains(p)
+                && r.for_classes.contains(class_sid)
+        })
 }
 
 /// HEAD-index stats merged with novelty, so labels/types/keys written since

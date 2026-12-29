@@ -291,6 +291,8 @@ When multiple policy options are provided, they follow this precedence:
 | `f:required` | boolean | If true, this policy MUST allow for access to be granted |
 | `f:exMessage` | string | Custom error message when policy denies access |
 
+A policy naming more than one of `f:onProperty`, `f:onSubject` and `f:onClass` applies only where all of them match.
+
 ### Special Variables
 
 | Variable | Binding |

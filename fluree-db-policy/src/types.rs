@@ -82,14 +82,19 @@ pub struct PolicyQuery {
     pub state: ConditionState,
 }
 
-/// Target mode for a policy restriction
+/// The target a policy restriction is selected by.
+///
+/// A rule's targets intersect. One naming several is selected by property if
+/// it names any, else by subject, and is narrowed to the others by
+/// [`PolicyRestriction::for_subjects`] and [`PolicyRestriction::for_classes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetMode {
     /// Targets specific subjects (f:onSubject)
     OnSubject,
     /// Targets specific properties (f:onProperty)
     OnProperty,
-    /// Targets instances of classes (f:onClass)
+    /// Targets instances of classes, and names no property or subject
+    /// (f:onClass)
     OnClass,
     /// Default policy (applies when no specific target matches)
     Default,
@@ -277,6 +282,10 @@ pub struct PolicyRestriction {
     pub target_mode: TargetMode,
     /// Resolved target SIDs (HashSet for O(1) lookup)
     pub targets: HashSet<Sid>,
+    /// The subjects an `OnProperty` restriction is narrowed to (`f:onSubject`
+    /// beside `f:onProperty`). `None` when the rule names none; an empty set
+    /// matches no subject.
+    pub for_subjects: Option<HashSet<Sid>>,
     /// Action (View, Modify, Both)
     pub action: PolicyAction,
     /// Write verbs this policy governs on the modify side.
@@ -295,13 +304,21 @@ pub struct PolicyRestriction {
     /// Custom error message (f:exMessage)
     pub message: Option<String>,
 
-    // For f:onClass (indexed into by_property)
-    /// True if this restriction comes from f:onClass
+    /// True if the rule names an f:onClass, alone or beside other targets
     pub class_policy: bool,
     /// Class SIDs this targets (HashSet for subset checks)
     pub for_classes: HashSet<Sid>,
     /// True if runtime class membership check is needed
     pub class_check_needed: bool,
+}
+
+impl PolicyRestriction {
+    /// Whether `subject` is one the restriction's `for_subjects` admits.
+    fn admits_subject(&self, subject: &Sid) -> bool {
+        self.for_subjects
+            .as_ref()
+            .is_none_or(|subjects| subjects.contains(subject))
+    }
 }
 
 /// Entry in the property index
@@ -375,7 +392,12 @@ impl PolicySet {
         let held = self
             .restrictions
             .iter()
-            .flat_map(|r| r.targets.iter().chain(&r.for_classes))
+            .flat_map(|r| {
+                r.targets
+                    .iter()
+                    .chain(&r.for_classes)
+                    .chain(r.for_subjects.iter().flatten())
+            })
             .chain(self.by_subject.keys())
             .chain(self.by_property.keys())
             .chain(self.by_class.keys());
@@ -407,6 +429,10 @@ impl PolicySet {
                 .map(|r| PolicyRestriction {
                     targets: r.targets.iter().map(of).collect(),
                     for_classes: r.for_classes.iter().map(of).collect(),
+                    for_subjects: r
+                        .for_subjects
+                        .as_ref()
+                        .map(|subjects| subjects.iter().map(of).collect()),
                     ..r.clone()
                 })
                 .collect(),
@@ -479,33 +505,10 @@ impl PolicySet {
         property: &Sid,
         subject_classes: &[Sid],
     ) -> Vec<&PolicyRestriction> {
-        let mut candidates = Vec::new();
-
-        // 1. Property-specific (includes stats-expanded view-set class policies)
-        if let Some(entries) = self.by_property.get(property) {
-            for entry in entries {
-                candidates.push(&self.restrictions[entry.idx]);
-            }
-        }
-
-        // 2. Class-specific (modify sets, and a reasoning query's view set)
-        for idx in self.class_bucket_indices(subject_classes) {
-            candidates.push(&self.restrictions[idx]);
-        }
-
-        // 3. Subject-specific (preserve insertion order)
-        if let Some(indices) = self.by_subject.get(subject) {
-            for &idx in indices {
-                candidates.push(&self.restrictions[idx]);
-            }
-        }
-
-        // 4. Default-bucket policies (preserve insertion order)
-        for &idx in &self.defaults {
-            candidates.push(&self.restrictions[idx]);
-        }
-
-        candidates
+        self.policy_entries_for_flake(subject, property, subject_classes)
+            .into_iter()
+            .map(|entry| &self.restrictions[entry.idx])
+            .collect()
     }
 
     /// Get candidate policy entries for a flake with per-property class_check_needed info.
@@ -518,9 +521,9 @@ impl PolicySet {
     /// - `class_check_needed`: whether class membership check is needed for THIS property
     ///
     /// Class-bucket entries are selected BY the subject's classes, so their
-    /// membership check is already done (`class_check_needed: false`). For
-    /// non-class policies (property, subject, default), `class_check_needed`
-    /// is always false since they don't need class membership verification.
+    /// membership check is already done (`class_check_needed: false`). An
+    /// entry selected by property or subject needs one when its rule names a
+    /// class too. A property rule narrowed to other subjects is left out.
     pub fn policy_entries_for_flake(
         &self,
         subject: &Sid,
@@ -533,10 +536,12 @@ impl PolicySet {
         // Uses per-property class_check_needed
         if let Some(entries) = self.by_property.get(property) {
             for entry in entries {
-                candidates.push(FlakePolicyEntry {
-                    idx: entry.idx,
-                    class_check_needed: entry.class_check_needed,
-                });
+                if self.restrictions[entry.idx].admits_subject(subject) {
+                    candidates.push(FlakePolicyEntry {
+                        idx: entry.idx,
+                        class_check_needed: entry.class_check_needed,
+                    });
+                }
             }
         }
 
@@ -549,12 +554,12 @@ impl PolicySet {
             });
         }
 
-        // 3. Subject-specific (never need class check)
+        // 3. Subject-specific
         if let Some(indices) = self.by_subject.get(subject) {
             for &idx in indices {
                 candidates.push(FlakePolicyEntry {
                     idx,
-                    class_check_needed: false,
+                    class_check_needed: self.restrictions[idx].class_policy,
                 });
             }
         }
@@ -568,6 +573,28 @@ impl PolicySet {
         }
 
         candidates
+    }
+
+    /// Whether the classes of `subject` can change what this set decides for
+    /// its flakes of `property`. When this returns `false`, a check may pass
+    /// no classes instead of looking them up.
+    ///
+    /// Reads the index buckets
+    /// [`policy_entries_for_flake`](Self::policy_entries_for_flake) selects
+    /// from: `by_class` selects by the subject's classes whatever the
+    /// property, and an entry selected by property or subject checks them
+    /// when its rule names a class.
+    pub fn checks_classes_of(&self, subject: &Sid, property: &Sid) -> bool {
+        !self.by_class.is_empty()
+            || self.by_property.get(property).is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.class_check_needed && self.restrictions[entry.idx].admits_subject(subject)
+                })
+            })
+            || self
+                .by_subject
+                .get(subject)
+                .is_some_and(|idxs| idxs.iter().any(|&idx| self.restrictions[idx].class_policy))
     }
 
     /// True if any materialized restriction in this set *could* apply to a flake
@@ -791,6 +818,7 @@ mod tests {
             value: PolicyValue::Allow,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,
@@ -814,6 +842,7 @@ mod tests {
             value: PolicyValue::Deny,
             required: false,
             message: Some("Access denied".to_string()),
+            for_subjects: None,
             class_policy: false,
             for_classes: HashSet::new(),
             class_check_needed: false,
@@ -833,6 +862,42 @@ mod tests {
             set.restrictions_for_flake(&make_sid(100, "alice"), &make_sid(100, "age"), &[]);
         assert_eq!(other_candidates.len(), 1);
         assert_eq!(other_candidates[0].id, "default-1");
+    }
+
+    #[test]
+    fn with_terms_replaces_the_subjects_a_rule_is_narrowed_to() {
+        let (name, old, new) = (
+            make_sid(100, "name"),
+            make_sid(0, "http://example.org/alice"),
+            make_sid(100, "alice"),
+        );
+        let set = crate::index::build_policy_set(
+            vec![PolicyRestriction {
+                id: "alice-name".to_string(),
+                target_mode: TargetMode::OnProperty,
+                targets: [name.clone()].into_iter().collect(),
+                for_subjects: Some([old.clone()].into_iter().collect()),
+                action: PolicyAction::Modify,
+                verbs: None,
+                value: PolicyValue::Allow,
+                required: false,
+                message: None,
+                class_policy: false,
+                for_classes: HashSet::new(),
+                class_check_needed: false,
+            }],
+            None,
+            PolicyAction::Modify,
+            None,
+        );
+        assert_eq!(set.restrictions_for_flake(&old, &name, &[]).len(), 1);
+        assert_eq!(set.restrictions_for_flake(&new, &name, &[]).len(), 0);
+
+        let renamed = set
+            .with_terms(&|sid| (sid == &old).then(|| new.clone()))
+            .expect("the narrowing subject is a term it holds");
+        assert_eq!(renamed.restrictions_for_flake(&new, &name, &[]).len(), 1);
+        assert_eq!(renamed.restrictions_for_flake(&old, &name, &[]).len(), 0);
     }
 
     #[test]

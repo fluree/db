@@ -388,9 +388,13 @@ fn observations(db: &GraphDb) -> Vec<ClassObservation> {
             if is_rdf_type(&usage.property_sid) {
                 continue;
             }
-            if policy
-                .is_some_and(|p| crate::cypher_procedures::predicate_denied(p, &usage.property_sid))
-            {
+            if policy.is_some_and(|p| {
+                crate::cypher_procedures::member_property_denied(
+                    p,
+                    &entry.class_sid,
+                    &usage.property_sid,
+                )
+            }) {
                 continue;
             }
             let Some(iri) = user_iri(&usage.property_sid, snapshot) else {
@@ -679,7 +683,7 @@ async fn shapes(db: &GraphDb) -> Vec<ShapeDescription> {
                 name: shape.name.clone(),
                 description: shape.description.clone(),
                 closed: shape_is_closed(shape),
-                properties: shaped_properties(shape, snapshot, policy)
+                properties: shaped_properties(shape, class_sid, snapshot, policy)
                     .into_iter()
                     .map(|mut property| {
                         if !enforced {
@@ -710,6 +714,7 @@ fn shape_is_closed(shape: &fluree_db_shacl::CompiledShape) -> bool {
 
 fn shaped_properties(
     shape: &fluree_db_shacl::CompiledShape,
+    class_sid: &Sid,
     snapshot: &LedgerSnapshot,
     policy: Option<&QueryPolicyEnforcer>,
 ) -> Vec<ShapedProperty> {
@@ -725,7 +730,14 @@ fn shaped_properties(
             PropertyPath::Inverse(sid) => (sid, Direction::Reverse),
             _ => continue,
         };
-        if policy.is_some_and(|p| crate::cypher_procedures::predicate_denied(p, predicate)) {
+        // Read backwards, the property is one of other subjects than the
+        // class's members.
+        if policy.is_some_and(|p| match direction {
+            Direction::Forward => {
+                crate::cypher_procedures::member_property_denied(p, class_sid, predicate)
+            }
+            Direction::Reverse => crate::cypher_procedures::predicate_denied(p, predicate),
+        }) {
             continue;
         }
         let Some(iri) = user_iri(predicate, snapshot) else {

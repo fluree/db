@@ -275,11 +275,35 @@ impl QueryPolicyEnforcer {
         Ok(true)
     }
 
-    /// Resolve, under the state they read with, the classes of every subject
-    /// the checks of `flakes` read: each non-schema flake's, and those of the
-    /// triple terms among their objects, which `term_visible` checks like any
-    /// flake subject. Callers need no prefetch: a miss reads as no classes, so
-    /// the check resolves its own.
+    /// The subjects whose classes the checks of `flakes` read. A check is
+    /// made of each non-schema flake, and of each triple term among the
+    /// objects (`term_visible`); most read no classes
+    /// ([`checks_classes_of`](fluree_db_policy::PolicySet::checks_classes_of)).
+    fn class_checked_subjects<'a>(
+        &'a self,
+        flakes: impl Iterator<Item = &'a Flake> + 'a,
+    ) -> impl Iterator<Item = &'a Sid> + 'a {
+        let view = self.policy.view_set();
+        flakes
+            .flat_map(|flake| {
+                let terms = std::iter::successors(Some(&flake.o), |object| match object {
+                    FlakeValue::TripleTerm(term) => Some(&term.o),
+                    _ => None,
+                })
+                .filter_map(|object| match object {
+                    FlakeValue::TripleTerm(term) => Some((&term.s, &term.p)),
+                    _ => None,
+                });
+                let own = (!is_schema_flake(&flake.p, &flake.o)).then_some((&flake.s, &flake.p));
+                own.into_iter().chain(terms)
+            })
+            .filter(|(subject, property)| view.checks_classes_of(subject, property))
+            .map(|(subject, _)| subject)
+    }
+
+    /// Resolve, under the state they read with, the classes the checks of
+    /// `flakes` read ([`Self::class_checked_subjects`]). Callers need no
+    /// prefetch: a miss reads as no classes, so the check resolves its own.
     ///
     /// A state shared with nothing keeps its lookups in a map of this call's
     /// own: in the context's cache they would be entries no later check
@@ -289,21 +313,10 @@ impl QueryPolicyEnforcer {
         db: GraphDbRef<'_>,
         flakes: &[Flake],
     ) -> Result<SubjectClasses> {
-        if !self.policy.wrapper().has_class_policies() {
+        let mut subjects = self.class_checked_subjects(flakes.iter()).peekable();
+        if subjects.peek().is_none() {
             return Ok(SubjectClasses::Local(HashMap::new()));
         }
-        let subjects = flakes.iter().flat_map(|flake| {
-            let terms = std::iter::successors(Some(&flake.o), |object| match object {
-                FlakeValue::TripleTerm(term) => Some(&term.o),
-                _ => None,
-            })
-            .filter_map(|object| match object {
-                FlakeValue::TripleTerm(term) => Some(&term.s),
-                _ => None,
-            });
-            let own = (!is_schema_flake(&flake.p, &flake.o)).then_some(&flake.s);
-            own.into_iter().chain(terms)
-        });
         let state = ClassState::of(db);
         if state.is_shared() {
             let mut uncached = self.policy.retain_uncached_iter(&state, subjects);
@@ -326,18 +339,20 @@ impl QueryPolicyEnforcer {
         }
     }
 
-    /// Prefetch the classes of `subjects` for a run of
-    /// [`allow_flake_for_graph`](Self::allow_flake_for_graph) checks, which
-    /// otherwise look up one subject at a time. A subject with no classes is
-    /// cached too, so its check does not read its `rdf:type` again.
+    /// Prefetch the classes that a run of
+    /// [`allow_flake_for_graph`](Self::allow_flake_for_graph) checks of
+    /// `flakes` reads, which otherwise look up one subject at a time. A
+    /// subject with no classes is cached too, so its check does not read its
+    /// `rdf:type` again.
     /// [`filter_flakes_for_graph`](Self::filter_flakes_for_graph) needs no
     /// prefetch: it resolves its batch's subjects in one lookup.
-    pub async fn populate_class_cache_for_graph(
-        &self,
-        db: fluree_db_core::GraphDbRef<'_>,
-        subjects: &[fluree_db_core::Sid],
+    pub async fn populate_class_cache_for_graph<'a>(
+        &'a self,
+        db: GraphDbRef<'_>,
+        flakes: impl Iterator<Item = &'a Flake> + 'a,
     ) -> Result<()> {
-        fluree_db_policy::populate_class_cache(subjects, db, &self.policy)
+        let subjects: Vec<Sid> = self.class_checked_subjects(flakes).cloned().collect();
+        fluree_db_policy::populate_class_cache(&subjects, db, &self.policy)
             .await
             .map_err(|e| crate::error::QueryError::Policy(e.to_string()))?;
         Ok(())
@@ -488,6 +503,7 @@ mod tests {
             value: PolicyValue::Deny,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: true,
             for_classes: [ex("Secret")].into_iter().collect(),
             class_check_needed: true,
@@ -501,7 +517,7 @@ mod tests {
         enforcer
             .populate_class_cache_for_graph(
                 GraphDbRef::new(&snapshot, 0, &overlay, 1),
-                &[ex("alice"), ex("bob")],
+                [name("alice"), name("bob")].iter(),
             )
             .await
             .unwrap();
@@ -519,6 +535,198 @@ mod tests {
         assert_eq!(kept, vec![name("bob")]);
     }
 
+    /// Facts under a content version, recording the subject each read of
+    /// them starts at.
+    struct Recorded {
+        facts: Unversioned,
+        read: std::sync::Mutex<Vec<Sid>>,
+    }
+
+    impl OverlayProvider for Recorded {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn epoch(&self) -> u64 {
+            1
+        }
+        fn content_version(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_each_overlay_flake(
+            &self,
+            g: GraphId,
+            index: IndexType,
+            first: Option<&Flake>,
+            rhs: Option<&Flake>,
+            leftmost: bool,
+            to_t: i64,
+            cb: &mut dyn FnMut(&Flake),
+        ) {
+            let from = first.expect("a class lookup binds its subject");
+            self.read.lock().unwrap().push(from.s.clone());
+            self.facts
+                .for_each_overlay_flake(g, index, first, rhs, leftmost, to_t, cb);
+        }
+    }
+
+    /// A read looks up a subject's classes only where a view rule checks
+    /// them: not for a property or subject no such rule reaches, nor for a
+    /// rule that governs writes alone.
+    #[tokio::test]
+    async fn classes_are_looked_up_only_where_a_view_rule_checks_them() {
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let rdf_type = Sid::new(fluree_vocab::namespaces::RDF, "type");
+        let string = Sid::new(fluree_vocab::namespaces::XSD, "string");
+        let fact = |s: &str, p: &str| {
+            let o = FlakeValue::String(s.into());
+            Flake::new(ex(s), ex(p), o, string.clone(), 1, true, None)
+        };
+        let typed = |s: &str| {
+            let (o, dt) = (FlakeValue::Ref(ex("Vip")), Sid::new(1, "id"));
+            Flake::new(ex(s), rdf_type.clone(), o, dt, 1, true, None)
+        };
+        let about = |s: &str, p: &str| {
+            let term = fluree_db_core::TripleTermValue {
+                s: ex(s),
+                p: ex(p),
+                o: FlakeValue::String(s.into()),
+                dt: string.clone(),
+                lang: None,
+            };
+            let o = FlakeValue::TripleTerm(Box::new(term));
+            Flake::new(ex("note"), ex("says"), o, Sid::new(1, "id"), 1, true, None)
+        };
+        let deny = |property: Option<&str>, subject: Option<&str>, action: PolicyAction| {
+            let property = property.map(ex);
+            let subject = subject.map(ex);
+            let (target_mode, targets, for_subjects) = match (property, subject) {
+                (Some(p), s) => (TargetMode::OnProperty, vec![p], s.map(|s| [s].into())),
+                (None, Some(s)) => (TargetMode::OnSubject, vec![s], None),
+                (None, None) => (TargetMode::OnClass, vec![], None),
+            };
+            PolicyRestriction {
+                id: "vip".into(),
+                target_mode,
+                targets: targets.into_iter().collect(),
+                for_subjects,
+                action,
+                verbs: None,
+                value: PolicyValue::Deny,
+                required: false,
+                message: None,
+                class_policy: true,
+                for_classes: [ex("Vip")].into(),
+                class_check_needed: false,
+            }
+        };
+        // The subjects looked up, and the facts kept, reading `facts` under
+        // `rule`: by a scan's batch filter, then one by one after a prefetch.
+        let read = async |rule: PolicyRestriction, reasoned: bool, facts: Vec<Flake>| {
+            let set = |action| build_policy_set(vec![rule.clone()], None, action, None);
+            let wrapper = PolicyWrapper::new(
+                set(PolicyAction::View),
+                set(PolicyAction::Modify),
+                false,
+                true,
+                HashMap::new(),
+            );
+            let mut lanes = Vec::new();
+            for batched in [true, false] {
+                let overlay = Recorded {
+                    facts: Unversioned::new(vec![typed("alice"), typed("bob")]),
+                    read: Default::default(),
+                };
+                let policy = Arc::new(PolicyContext::new(wrapper.clone(), None));
+                let mut enforcer = QueryPolicyEnforcer::new(policy);
+                if reasoned {
+                    enforcer = enforcer.for_reasoned_view();
+                }
+                let tracker = Tracker::disabled();
+                let kept = if batched {
+                    enforcer
+                        .filter_flakes_for_graph(&snapshot, 0, &overlay, 1, &tracker, facts.clone())
+                        .await
+                        .unwrap()
+                } else {
+                    let db = GraphDbRef::new(&snapshot, 0, &overlay, 1);
+                    enforcer
+                        .populate_class_cache_for_graph(db, facts.iter())
+                        .await
+                        .unwrap();
+                    let mut kept = Vec::new();
+                    for f in &facts {
+                        if enforcer
+                            .allow_flake_for_graph(&snapshot, 0, &overlay, 1, &tracker, f)
+                            .await
+                            .unwrap()
+                        {
+                            kept.push(f.clone());
+                        }
+                    }
+                    kept
+                };
+                let mut subjects = overlay.read.into_inner().unwrap();
+                subjects.sort();
+                let subjects: Vec<String> = subjects.iter().map(|s| s.name.to_string()).collect();
+                lanes.push((subjects, kept));
+            }
+            let one_by_one = lanes.pop().unwrap();
+            let batched = lanes.pop().unwrap();
+            assert_eq!(batched, one_by_one);
+            batched
+        };
+        let (view, modify) = (PolicyAction::View, PolicyAction::Modify);
+        let names = || vec![fact("alice", "name"), fact("bob", "name")];
+        let ssns = || vec![fact("alice", "ssn"), fact("bob", "ssn")];
+
+        // On a property of the class: only where that property is read.
+        let on_ssn = || deny(Some("ssn"), None, view);
+        let (looked_up, kept) = read(on_ssn(), false, names()).await;
+        assert_eq!((looked_up, kept), (vec![], names()));
+        let (looked_up, kept) = read(on_ssn(), false, ssns()).await;
+        assert_eq!(
+            (looked_up, kept),
+            (vec!["alice".into(), "bob".into()], vec![])
+        );
+        let mixed = vec![fact("alice", "ssn"), fact("bob", "name")];
+        let (looked_up, kept) = read(on_ssn(), false, mixed).await;
+        assert_eq!(
+            (looked_up, kept),
+            (vec!["alice".into()], vec![fact("bob", "name")])
+        );
+
+        // A triple term is checked as the triple it names.
+        let (looked_up, kept) = read(on_ssn(), false, vec![about("alice", "ssn")]).await;
+        assert_eq!((looked_up, kept), (vec!["alice".into()], vec![]));
+        let (looked_up, kept) = read(on_ssn(), false, vec![about("alice", "name")]).await;
+        assert_eq!((looked_up, kept.len()), (vec![], 1));
+
+        // Narrowed to a subject, or on one: only where it is read.
+        let (looked_up, kept) = read(deny(Some("ssn"), Some("bob"), view), false, ssns()).await;
+        assert_eq!(
+            (looked_up, kept),
+            (vec!["bob".into()], vec![fact("alice", "ssn")])
+        );
+        let (looked_up, kept) = read(deny(None, Some("bob"), view), false, names()).await;
+        assert_eq!(
+            (looked_up, kept),
+            (vec!["bob".into()], vec![fact("alice", "name")])
+        );
+
+        // Governing writes alone: never.
+        let (looked_up, kept) = read(deny(Some("ssn"), None, modify), false, ssns()).await;
+        assert_eq!((looked_up, kept), (vec![], ssns()));
+        let (looked_up, kept) = read(deny(None, None, modify), false, ssns()).await;
+        assert_eq!((looked_up, kept), (vec![], ssns()));
+
+        // On the class alone, for a reasoning query: on every property.
+        let (looked_up, kept) = read(deny(None, None, view), true, names()).await;
+        assert_eq!(
+            (looked_up, kept),
+            (vec!["alice".into(), "bob".into()], vec![])
+        );
+    }
+
     /// `rdf:type` (a schema predicate) is uncovered under an allow default
     /// unless a rule can reach it; under a deny default it is never folded to
     /// empty.
@@ -534,6 +742,7 @@ mod tests {
             value: PolicyValue::Deny,
             required: false,
             message: None,
+            for_subjects: None,
             class_policy: mode == TargetMode::OnClass,
             for_classes: if mode == TargetMode::OnClass {
                 [target].into_iter().collect()

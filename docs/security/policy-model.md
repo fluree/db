@@ -234,8 +234,8 @@ Policy targeting applies RDFS inference **always**: a policy with
 `f:onClass ex:Employee` governs instances of every `rdfs:subClassOf*
 ex:Employee` class, and a policy with `f:onProperty ex:phone` governs every
 `rdfs:subPropertyOf* ex:phone` property. The hierarchy reflects committed
-state (kept current automatically; no reindex needed). Cross-ledger policy
-wires are not expanded (no hierarchy handle in that path yet).
+state (kept current automatically; no reindex needed). Rules kept in a
+[model ledger](cross-ledger-policy.md) are expanded the same way.
 
 ## Combining algorithm
 
