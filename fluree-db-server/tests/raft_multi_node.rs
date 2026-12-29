@@ -589,9 +589,7 @@ async fn spawn_node(
     let public_task = tokio::spawn(async move {
         let _ = axum::serve(public_listener, public_router).await;
     });
-    let raft_task = tokio::spawn(async move {
-        let _ = axum::serve(raft_listener, raft_router).await;
-    });
+    let raft_task = integration.serve_private(raft_listener, raft_router);
 
     let public_url = format!("http://{public_addr}");
     let raft_url = format!("http://{raft_addr}");
@@ -1831,6 +1829,8 @@ async fn liveness_monitor_demotes_killed_follower() {
     let liveness_config = LivenessConfig {
         sample_interval: Duration::from_millis(50),
         unreachable_after: Duration::from_millis(500),
+        gone_after: Duration::from_millis(500),
+        contact_interval: Duration::from_millis(50),
         live_after: Duration::from_millis(200),
         refusal_backoff: Duration::from_millis(300),
         // Tiny lag window so the frozen follower trips within a
@@ -1903,6 +1903,154 @@ async fn liveness_monitor_demotes_killed_follower() {
     }
 
     progress_handle.abort();
+}
+
+/// Time a dead member keeps its branches at the default settings. Well under
+/// the 15 s a slow one gets, with room for a loaded machine.
+const DEAD_MEMBER_BUDGET: Duration = Duration::from_secs(10);
+
+/// Nothing is written after the member dies, so its log is not behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_dead_follower_loses_its_branches_on_a_quiet_cluster() {
+    let mut cluster = TestCluster::spawn(3).await;
+    cluster.bootstrap().await;
+    let voters: BTreeSet<NodeId> = (1..=3).collect();
+    let leader = cluster.current_leader().await.expect("leader present");
+    wait_for_eligible_voters(&cluster, leader, &voters, DEFAULT_TIMEOUT).await;
+
+    let target = pick_alive_voter(&cluster, leader, leader);
+    cluster.shutdown_node(target).await;
+    let died = Instant::now();
+    wait_for_voter_demoted(&cluster, leader, target, DEAD_MEMBER_BUDGET).await;
+    eprintln!("follower replaced after {:?}", died.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_dead_leader_loses_its_branches_once_another_leads() {
+    let mut cluster = TestCluster::spawn(3).await;
+    cluster.bootstrap().await;
+    let voters: BTreeSet<NodeId> = (1..=3).collect();
+    let old = cluster.current_leader().await.expect("leader present");
+    wait_for_eligible_voters(&cluster, old, &voters, DEFAULT_TIMEOUT).await;
+
+    cluster.shutdown_node(old).await;
+    let died = Instant::now();
+    let new = cluster.wait_for_leader_change(old, DEFAULT_TIMEOUT).await;
+    let elected = died.elapsed();
+    wait_for_voter_demoted(&cluster, new, old, DEAD_MEMBER_BUDGET).await;
+    eprintln!(
+        "leader elected after {elected:?}, predecessor replaced after {:?}",
+        died.elapsed()
+    );
+}
+
+/// A follower asks the leader; the leader proposes it itself, and as leader
+/// is also the one to take its share back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_member_that_stops_hands_its_branches_over_until_it_is_back() {
+    let config = LivenessConfig {
+        live_after: Duration::from_secs(2),
+        ..LivenessConfig::default()
+    };
+    let cluster = TestCluster::spawn_with_liveness(3, config).await;
+    cluster.bootstrap().await;
+    let voters: BTreeSet<NodeId> = (1..=3).collect();
+    let leader = cluster.current_leader().await.expect("leader present");
+    wait_for_eligible_voters(&cluster, leader, &voters, DEFAULT_TIMEOUT).await;
+
+    for member in [pick_alive_voter(&cluster, leader, leader), leader] {
+        let node = cluster
+            .nodes
+            .iter()
+            .find(|n| n.node_id == member)
+            .expect("node exists");
+        let nameservice = node._state.raft.as_ref().expect("raft state").nameservice();
+        nameservice.hand_over_work().await.expect("handed over");
+        assert!(
+            !read_eligible_voters(&cluster, leader)
+                .await
+                .contains(&member),
+            "member {member} still owns branches"
+        );
+        assert_eq!(
+            wait_for_eligible_voters(&cluster, leader, &voters, DEFAULT_TIMEOUT).await,
+            voters,
+            "member {member} never got its branches back"
+        );
+    }
+}
+
+/// Transactions that hold every thread stop no heartbeat: a quorum answers
+/// the leader throughout. The nodes share the test's threads, so an election
+/// would not show the difference: they would all stand still together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_too_busy_to_do_anything_else_stay_in_the_cluster() {
+    const BUSY: Duration = Duration::from_secs(5);
+    let cluster = TestCluster::spawn(3).await;
+    cluster.bootstrap().await;
+    let voters: BTreeSet<NodeId> = (1..=3).collect();
+    let leader = cluster.current_leader().await.expect("leader present");
+    wait_for_eligible_voters(&cluster, leader, &voters, DEFAULT_TIMEOUT).await;
+    let node = cluster
+        .nodes
+        .iter()
+        .find(|n| n.node_id == leader)
+        .expect("node exists");
+    let raft = Arc::clone(&node._state.raft.as_ref().expect("raft state").raft);
+    let term = raft.metrics().borrow().current_term;
+
+    // All of them at once, or one left over would do the others' work.
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    let held = Arc::new(std::sync::Barrier::new(workers + 1));
+    let busy: Vec<_> = (0..workers)
+        .map(|_| {
+            let held = Arc::clone(&held);
+            tokio::spawn(async move {
+                held.wait();
+                std::thread::sleep(BUSY);
+            })
+        })
+        .collect();
+    held.wait();
+    let begun = Instant::now();
+    let mut answered = begun;
+    let mut longest_silence = Duration::ZERO;
+    while begun.elapsed() < BUSY {
+        let quorum = raft.ensure_linearizable().await;
+        longest_silence = longest_silence.max(answered.elapsed());
+        if quorum.is_ok() {
+            answered = Instant::now();
+        }
+        // No timer of this runtime's fires while its threads are held.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        longest_silence < BUSY / 2,
+        "no quorum answered the leader for {longest_silence:?}"
+    );
+    for task in busy {
+        task.await.expect("held its thread");
+    }
+
+    let after = raft.metrics().borrow().clone();
+    assert_eq!(
+        (after.current_leader, after.current_term),
+        (Some(leader), term),
+        "a busy cluster held an election"
+    );
+    assert_eq!(read_eligible_voters(&cluster, leader).await, voters);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_member_keeps_its_branches_when_it_stops() {
+    let cluster = TestCluster::spawn(1).await;
+    cluster.bootstrap().await;
+    let node = &cluster.nodes[0];
+    let alone: BTreeSet<NodeId> = [node.node_id].into();
+    wait_for_eligible_voters(&cluster, node.node_id, &alone, DEFAULT_TIMEOUT).await;
+    let nameservice = node._state.raft.as_ref().expect("raft state").nameservice();
+    nameservice.hand_over_work().await.expect("nothing to do");
+    assert_eq!(read_eligible_voters(&cluster, node.node_id).await, alone);
 }
 
 /// Pick any live voter that's not the leader and not `excluded`.

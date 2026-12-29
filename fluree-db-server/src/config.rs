@@ -1054,6 +1054,14 @@ pub struct ServerConfig {
     #[cfg(feature = "raft")]
     #[arg(long, env = "FLUREE_RAFT_LISTEN_ADDR")]
     pub raft_listen_addr: Option<SocketAddr>,
+
+    /// Milliseconds a cluster member has to answer another (default 500).
+    /// The heartbeat, the time to acknowledge entries and the election
+    /// timeout all follow from it. Raise it, on every member alike, when
+    /// members are more than about 100 ms apart.
+    #[cfg(feature = "raft")]
+    #[arg(long, env = "FLUREE_RAFT_RPC_TIMEOUT_MS")]
+    pub raft_rpc_timeout_ms: Option<u64>,
 }
 
 impl Default for ServerConfig {
@@ -1170,6 +1178,8 @@ impl Default for ServerConfig {
             raft_storage_path: None,
             #[cfg(feature = "raft")]
             raft_listen_addr: None,
+            #[cfg(feature = "raft")]
+            raft_rpc_timeout_ms: None,
         }
     }
 }
@@ -1476,6 +1486,15 @@ impl ServerConfig {
             if self.raft_listen_addr.is_none() {
                 return Err("raft.enabled=true requires --raft-listen-addr".to_string());
             }
+            if let Some(ms) = self.raft_rpc_timeout_ms {
+                // Below it a healthy member misses the time while it flushes
+                // to disk; above it elections take a minute.
+                if !(100..=5000).contains(&ms) {
+                    return Err(format!(
+                        "--raft-rpc-timeout-ms must be between 100 and 5000, not {ms}"
+                    ));
+                }
+            }
             if self.is_proxy_storage_mode() {
                 return Err(
                     "raft.enabled=true is incompatible with storage-access-mode=proxy".to_string(),
@@ -1696,6 +1715,23 @@ mod raft_validation_tests {
         cfg.validate().expect("a named prover on a cluster member");
         cfg.memory = true;
         cfg.validate().expect_err("not without file storage");
+    }
+
+    #[test]
+    fn rejects_an_rpc_timeout_no_cluster_can_run_on() {
+        let mut cfg = raft_enabled_base();
+        cfg.storage_path = Some(PathBuf::from("/srv/fluree/data"));
+        cfg.raft_storage_path = Some(PathBuf::from("/srv/fluree/raft"));
+        for (ms, accepted) in [
+            (0, false),
+            (99, false),
+            (100, true),
+            (5000, true),
+            (5001, false),
+        ] {
+            cfg.raft_rpc_timeout_ms = Some(ms);
+            assert_eq!(cfg.validate().is_ok(), accepted, "{ms} ms");
+        }
     }
 
     #[test]

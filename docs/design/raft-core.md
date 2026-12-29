@@ -89,7 +89,7 @@ the live one over thousands of key pairs.
 ## Catch-up batch sizing
 
 openraft sends up to `max_payload_entries` (300 by default) log entries as one
-append-entries request, gives it `heartbeat_interval` (50 ms by default) to be
+append-entries request, gives it `heartbeat_interval` (250 ms by default) to be
 answered, and on a timeout or a refusal sends the same batch again — 0.9 never
 shrinks it. A batch too large to cross in that time, or over the peer's body
 limit (a 413), would leave a follower that has fallen far enough behind unable to

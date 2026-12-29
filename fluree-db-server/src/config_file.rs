@@ -122,6 +122,7 @@ pub struct RaftFileConfig {
     pub node_id: Option<u64>,
     pub storage_path: Option<String>,
     pub listen_addr: Option<String>,
+    pub rpc_timeout_ms: Option<u64>,
 }
 
 /// Bolt protocol listener settings. Mirrors the `--bolt-*` CLI flags.
@@ -1004,6 +1005,11 @@ pub fn apply_to_server_config(
         if is_default("raft_storage_path") {
             if let Some(ref v) = raft.storage_path {
                 config.raft_storage_path = Some(PathBuf::from(v));
+            }
+        }
+        if is_default("raft_rpc_timeout_ms") {
+            if let Some(v) = raft.rpc_timeout_ms {
+                config.raft_rpc_timeout_ms = Some(v);
             }
         }
         if is_default("raft_listen_addr") {

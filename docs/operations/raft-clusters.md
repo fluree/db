@@ -27,7 +27,7 @@ For the deeper architecture (log entry types, snapshot model, queue/worker desig
 Use it when:
 
 - you need high availability for writes (single-node loss must not stop transactions),
-- you can put all nodes behind one shared, content-addressed storage backend (typically S3 with a shared DynamoDB nameservice in the cloud profile, or a shared file mount in a homogeneous cluster),
+- you can put all nodes behind one shared, content-addressed storage backend (typically S3, or a shared file mount in a homogeneous cluster),
 - you can give each node a stable identity (node id) and a stable VPC-internal address for inter-node RPC.
 
 Do **not** use Raft mode for:
@@ -65,7 +65,10 @@ shared store under a log of its own and takes no lock on it;
 two and starts the per-node tasks. The routers carry no path prefix, so the
 host nests them wherever it likes — `/raft/nameservice` beside other groups
 on one listener, say — and registers that prefix as the node's raft address
-in membership. Writes must go through `EmbeddedRaftNode::committer`, not the
+in membership. Serve that listener with `RaftIntegration::serve_private`, which
+runs it on Raft's own threads: served from the host's, a node whose
+transactions hold every thread answers no heartbeat, and the others elect a new
+leader. Writes must go through `EmbeddedRaftNode::committer`, not the
 engine handle. `fluree-db-consensus/tests/it_embedded_node.rs` is a complete
 worked example with no server dependency.
 
@@ -88,7 +91,7 @@ A transaction that changes nothing completes its entry without a commit. On a br
 
 A transaction, revert or merge that finds novelty full (see `--reindex-max-bytes` in [Configuration](configuration.md)) waits at the front of its branch's queue until the indexer of the member that owns the branch drains novelty, then commits. The client's request stays parked meanwhile, for up to 10 minutes before it is answered `504` with its outcome unknown (the entry still commits once novelty drains), and new submissions are refused with `503` once the branch's queue is full. A transaction whose own novelty reaches the threshold cannot fit however far novelty drains, and is refused with `413` + `err:db/NoveltyDeltaTooLarge`, as outside a cluster.
 
-A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
+A parked request waits on the leader, the node the client's follower forwarded it to. If that leader stops, the client gets `502` or `503` (or a dropped connection) with the outcome unknown: an entry the log had already committed stays queued and commits under the next leader, and one it had not is gone. Retry with the same `Idempotency-Key`, which returns the queued entry's receipt rather than running it twice, or runs a lost entry afresh. A follower stops waiting on the leader after 60 seconds, so a client it forwarded gets `504` once a parked request waits longer than that; the entry stays queued, and a retry with the same key returns its receipt once it commits.
 A transaction forwarded to a node that has just stopped leading, or whose wait is cut off when a new leader's snapshot replaces this node's state, is answered `503` + `err:db/LeaderChanged` with `Retry-After`. Retry it with the same `Idempotency-Key`: a write cut off by a snapshot may have committed. While the leader is unreachable, the owning worker stages its entry again on each retry, and keeps every commit file it wrote in case one of them committed. It removes them once one of its attempts commits.
 
 Two things are load-bearing here. **Only the leader can propose log entries**, but the heavy work of staging (parsing, policy evaluation, writing the blob) must happen *before* the head moves — so proposal and staging are decoupled, which keeps the openraft commit path free of blocking work, makes idempotent retries cheap (the second `EnqueueCommand` with the same idempotency key hits the cache and skips staging), and lets a leader change abandon in-flight stages without losing the queue. And **the blob never passes through consensus**: the log carries a CID, and the node that staged the commit is the one that wrote the bytes. Distributing staging across nodes is what lets that scale — were staging leader-only, the leader would be the write bottleneck for the whole cluster and the narrow log would buy nothing.
@@ -142,7 +145,7 @@ Raft mode is built behind a `raft` Cargo feature. A build without the feature ha
 
 Unlike single-node deployments, which run the server through `fluree server run`, Raft nodes run the standalone `fluree-server` binary built with the feature (`cargo build --release -p fluree-db-server --features raft`). The Raft bootstrap lives in that binary's startup path; `fluree server run` does not start Raft.
 
-When the feature is enabled, four CLI/env switches govern Raft mode:
+When the feature is enabled, these CLI/env switches govern Raft mode:
 
 | CLI flag                | Env var                        | Required when raft is on |
 | ----------------------- | ------------------------------ | ------------------------ |
@@ -150,6 +153,7 @@ When the feature is enabled, four CLI/env switches govern Raft mode:
 | `--raft-node-id`        | `FLUREE_RAFT_NODE_ID`          | yes (stable `u64`)       |
 | `--raft-storage-path`   | `FLUREE_RAFT_STORAGE_PATH`     | yes                      |
 | `--raft-listen-addr`    | `FLUREE_RAFT_LISTEN_ADDR`      | yes                      |
+| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS`   | no (default `500`, from `100` to `5000`; see [Distance between nodes](#distance-between-nodes)) |
 
 `--raft-storage-path` must point at a directory on **durable** local storage (not tmpfs). Losing this directory loses committed transactions for *this* node — though as long as a quorum still has its log, openraft can re-deliver the lost state when the node is re-added with the same id.
 
@@ -163,6 +167,7 @@ enabled      = true
 node_id      = 1
 storage_path = "/var/lib/fluree/raft"
 listen_addr  = "0.0.0.0:9090"
+# rpc_timeout_ms = 500   # the same on every node; raise it only for nodes far apart
 ```
 
 CLI / env override file values; file values override defaults.
@@ -171,7 +176,30 @@ CLI / env override file values; file values override defaults.
 
 Raft mode is orthogonal to the content-addressed storage choice. In production we recommend shared cloud storage so the **commit blobs any node writes are immediately visible to every other node's reads** through the same backend. Plan the store as multi-writer: commit staging is distributed across nodes by branch ownership, not confined to the leader. Concretely:
 
-- **AWS** — point all nodes at the same S3 bucket(s) via `--connection-config /etc/fluree/s3.jsonld`. Use a shared DynamoDB nameservice for non-Raft profiles; in Raft mode the **DynamoDB nameservice's writes are unused** (the Raft state machine is the authoritative nameservice), but the storage half stays shared.
+- **AWS** — point all nodes at the same S3 bucket(s) via `--connection-config /etc/fluree/s3.jsonld`:
+
+  ```json
+  {
+    "@context": {
+      "@base": "https://example.org/config/",
+      "@vocab": "https://ns.flur.ee/system#"
+    },
+    "@graph": [
+      { "@id": "s3", "@type": "Storage", "s3Bucket": "fluree-prod", "s3Prefix": "cluster" },
+      { "@id": "nsStore", "@type": "Storage", "s3Bucket": "fluree-prod", "s3Prefix": "nameservice" },
+      { "@id": "nameservice", "@type": "Publisher", "storage": { "@id": "nsStore" } },
+      {
+        "@id": "connection",
+        "@type": "Connection",
+        "commitStorage": { "@id": "s3" },
+        "indexStorage": { "@id": "s3" },
+        "primaryPublisher": { "@id": "nameservice" }
+      }
+    ]
+  }
+  ```
+
+  Keep the `primaryPublisher`. The Raft state machine is the authoritative nameservice and never uses the one named here, but the connection opens it all the same, and without a `primaryPublisher` it opens a DynamoDB table named `fluree-nameservice`: a node that has no access to one does not start. Give it a prefix outside the cluster's: opening it writes two small files, and [a restore](#restoring-into-a-new-cluster) refuses a store that is not empty. The nodes need `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket.
 - **On-prem** — point all nodes at the same NFS / object-store mount via `--storage-path /shared/fluree`.
 
 The `RaftNameService` on each node sees committed log state; the CAS backend just has to be reachable from every node.
@@ -252,7 +280,9 @@ Same recipe as steps 3–4 of the bootstrap: start the new node, `fluree cluster
 
 ### Restarting a node
 
-Restart in place. openraft re-reads its log and snapshots from `--raft-storage-path` and rejoins automatically once it can reach the leader. The node's HTTP listener is up immediately, but its `RaftNameService` returns stale data until the log catches up — clients targeting that node will see slightly older reads during the gap.
+Restart in place. A node stopped with `SIGTERM` or `SIGINT` first hands the branches it owns to the others, so their writes barely pause, and takes its share back about five seconds after it returns. Stopping the leader still costs an election: see [How long a failure lasts](#how-long-a-failure-lasts).
+
+openraft re-reads its log and snapshots from `--raft-storage-path` and rejoins automatically once it can reach the leader. The node's HTTP listener is up immediately, but its `RaftNameService` returns stale data until the log catches up — clients targeting that node will see slightly older reads during the gap.
 
 ### Recovering a failed node
 
@@ -518,13 +548,44 @@ A forwarded request carries an `x-fluree-raft-forward-hops` header. The forwarde
 
 If no leader is currently elected (mid-election), follower nodes return `503 Service Unavailable` with body `"no leader currently elected; retry shortly"`. Standard client retry/backoff handles this.
 
+## How long a failure lasts
+
+A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings, measured with three nodes in three zones of an AWS region:
+
+| What happens | Writes that wait | For about |
+| --- | --- | --- |
+| A follower dies, or its network does | those to branches it owned | 2–3 s |
+| The leader dies, or its network does | all | 4–5 s, most of it the election |
+| A follower is stopped cleanly | those to branches it owned | under 0.5 s |
+| The leader is stopped cleanly | all | 4 s |
+| A node whose network failed comes back | all, about half of the time | 4 s: it calls an election |
+| A node still accepts connections but has stopped acknowledging log entries | those to branches it owned | 15 s |
+
+An election is sometimes held more than once, when the survivors' logs differ or their votes split. One in 44 was, and took 12 s. Taking over a branch also takes longer the further its index is behind: on S3 the new owner reads each unindexed commit first, at about 25 ms each.
+
+Reads go on at every surviving node, except that those of a ledger with a commit on its way to a leader that vanished may wait for the election. A write that waits for a branch's new owner is only slower. A write that was parked on a leader that died, or that arrives during the election, is answered `502` or `503`: retry it with the same `Idempotency-Key` until it succeeds. Nothing acknowledged is lost, and nothing runs twice.
+
+**A node that loses power answers nothing.** Requests sent to it wait for as long as the client allows, whatever the cluster does meanwhile. Give requests a timeout, send the retry to another node, and have the load balancer check `/health` every few seconds so that it stops choosing the dead one.
+
+**A long transaction is not a failure.** Raft runs on threads of its own, so a node goes on answering the others however long its transactions take and however many of them there are. The others take a node over only when it cannot be reached, or when it stops acknowledging entries.
+
+### Distance between nodes
+
+The leader sends each follower a heartbeat about three times a second, a small HTTP request over a connection it keeps open. The same request carries log entries, which a follower must receive, flush to disk and acknowledge within 250 ms. Every commit waits for a majority of the voters, so the round trip to the nearest majority is added to each one several times over.
+
+- **Zones of one region** are 1–2 ms apart. The defaults suit them.
+- **Regions** up to about 100 ms apart work at the defaults, with slower commits. Prefer one region.
+- **Beyond that**, raise `--raft-rpc-timeout-ms` (`rpc_timeout_ms` under `[server.raft]`) to at least five times the round trip, on every node alike. All the timings between nodes follow from it: the heartbeat interval and the time to acknowledge entries are half of it, and an election starts after six to eight times it without a leader, 6–8 s at `1000`.
+
+Set too low for the distance, entries are never acknowledged in time and the cluster commits nothing, while `fluree cluster status` still shows a leader. The log repeats `error replication to target=… error=timeout after …ms`.
+
 ## Failure modes
 
 ### No leader elected (election in progress)
 
 **Symptom:** Writes to any node return `503` with body `"no leader currently elected; retry shortly"`. Reads succeed against each node's last-applied state.
 
-**When it happens:** Brief leadership transitions (heartbeat miss + election round). Normally bounded to a few hundred milliseconds on a healthy LAN. Persistent `503` means a real partition or majority loss.
+**When it happens:** Brief leadership transitions (heartbeat miss + election round). Normally 3–5 seconds: a follower waits out the last leader's lease before it stands for election. Persistent `503` means a real partition or majority loss.
 
 **Operator action:** Standard client retry/backoff. Persistent failure → check `fluree cluster status` from every node to identify which side of the partition you're on.
 
@@ -622,11 +683,11 @@ Raft requires an odd voter count for liveness. Recommended:
 | Voters | Tolerates failed voters | Notes                                    |
 | ------ | ----------------------- | ---------------------------------------- |
 | 1      | 0                       | No fault tolerance. Prefer non-Raft mode. |
-| 3      | 1                       | Smallest production-grade cluster.       |
-| 5      | 2                       | Recommended for multi-AZ deployments.    |
+| 3      | 1                       | Smallest production-grade cluster. One in each of three zones survives the loss of a zone. |
+| 5      | 2                       | Keeps a spare while one is out for an upgrade or a repair. Spread 2 + 2 + 1 over three zones. |
 | 7      | 3                       | Diminishing returns; commit latency rises with replication fan-out. |
 
-Even-numbered voter counts are inadvisable: the failure budget is the same as the next-smaller odd cluster, but commit latency is worse and an exact split is possible.
+Two zones are not enough, however many voters there are: losing the zone with the majority stops the cluster. Even-numbered voter counts are inadvisable: the failure budget is the same as the next-smaller odd cluster, but commit latency is worse and an exact split is possible.
 
 Learners do not count toward quorum and can be added freely.
 
@@ -670,20 +731,21 @@ nameservice's `NetworkConfig` embeds both.
 
 | Setting                       | Default        | Source                                              |
 | ----------------------------- | -------------- | --------------------------------------------------- |
-| RPC timeout (vote, append)    | 500 ms         | `RaftTransportConfig::default`                       |
+| RPC timeout (vote)            | 500 ms         | `--raft-rpc-timeout-ms`                              |
+| Append-entries timeout        | 250 ms         | half of `--raft-rpc-timeout-ms`                      |
 | Snapshot install timeout      | 30 s           | `RaftTransportConfig::default`                       |
 | Vote body limit               | 1 MiB          | `RaftTransportConfig::default`                       |
 | Append-entries body limit     | 64 MiB         | `RaftTransportConfig::default`                       |
 | Install-snapshot body limit   | 1 GiB          | `RaftTransportConfig::default`                       |
 | Follower forward body limit   | 64 MiB         | `RaftTransportConfig::default`                       |
-| Connect timeout               | 250 ms         | `HttpClientConfig::default`                          |
+| Connect timeout               | 250 ms         | half of `--raft-rpc-timeout-ms`                      |
 | Pool idle timeout             | 90 s           | `HttpClientConfig::default`                          |
 | Follower → leader forward     | 60 s           | `FORWARD_REQUEST_TIMEOUT`, hard-coded                |
 | Forward hop limit             | 2              | `MAX_FORWARD_HOPS`, hard-coded                       |
 | Per-attempt waiter timeout    | 8 s            | `QueuedTransactor` default                           |
 | Idempotency cache TTL         | 1 h            | `EvictionScheduler` default                          |
 
-These are not currently exposed as server-config flags. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
+Only the timings that follow from [`--raft-rpc-timeout-ms`](#distance-between-nodes) can be set. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
 
 ### What survives a leader change
 
@@ -693,7 +755,7 @@ These are not currently exposed as server-config flags. Larger clusters that hit
 | Queue entries (`EnqueueCommand`) | Yes       | Replicated. The new leader's `CommitWorker` picks up where the old one left off.            |
 | Idempotency cache                | Yes       | Replicated.                                                                                 |
 | In-flight staged receipts        | **No**    | `StagedReceiptMap` is per-process. Receipts from in-flight stages on the old leader are lost on transition; the apply path falls back to `AppliedReceipt::Minimal` (head identity only). |
-| Per-attempt waiters              | **No**    | `WaiterMap` is per-process. Clients waiting on a forwarded request see the forwarding hop time out (`504`) and must retry. Idempotent submissions retry safely; anonymous ones do not. |
+| Per-attempt waiters              | **No**    | `WaiterMap` is per-process. Clients waiting on a forwarded request get `502` or `503` once the old leader is gone, and must retry. Idempotent submissions retry safely; anonymous ones do not. |
 
 ## Security notes
 

@@ -43,14 +43,31 @@ enum Unanswered {
     Lost,
 }
 
-impl RaftNameService {
-    /// Prove the steps this member's leader hands it with `fluree`.
-    pub fn prove_with(&self, fluree: &Arc<Fluree>) {
-        let _ = self.prover.set(Arc::downgrade(fluree));
-    }
+/// The engine this member proves with, and the runtime its work runs on: a
+/// leader's request arrives on Raft's, where no proof may run.
+pub(super) struct Prover {
+    fluree: Weak<Fluree>,
+    runtime: tokio::runtime::Handle,
+}
 
-    pub(super) fn prover(&self) -> Option<Arc<Fluree>> {
-        self.prover.get().and_then(Weak::upgrade)
+impl Prover {
+    fn prove(&self, step: ProofStep, node: NodeId) -> MemberProving {
+        let Some(fluree) = self.fluree.upgrade() else {
+            return MemberProving::NoProver;
+        };
+        let _on = self.runtime.enter();
+        fluree.prove_for_leader(step, node)
+    }
+}
+
+impl RaftNameService {
+    /// Prove the steps this member's leader hands it with `fluree`, on the
+    /// runtime this is called on.
+    pub fn prove_with(&self, fluree: &Arc<Fluree>) {
+        let _ = self.prover.set(Prover {
+            fluree: Arc::downgrade(fluree),
+            runtime: tokio::runtime::Handle::current(),
+        });
     }
 
     /// The other members to ask to prove `step`, in the order to ask them.
@@ -220,8 +237,9 @@ pub(super) async fn handle_erasure_prove(
             return (StatusCode::BAD_REQUEST, format!("not a proving step: {e}")).into_response()
         }
     };
-    let answer = match ns.prover() {
-        Some(fluree) => fluree.prove_for_leader(step, ns.raft.metrics().borrow().id),
+    let node = ns.raft.metrics().borrow().id;
+    let answer = match ns.prover.get() {
+        Some(prover) => prover.prove(step, node),
         None => MemberProving::NoProver,
     };
     axum::Json(answer).into_response()

@@ -42,6 +42,7 @@
 use crate::raft::commit_worker::{
     PublishingChannel, QueueOutcomePublisher, StagingContext, WorkerSupervisor,
 };
+use crate::raft::contact::PeerContact;
 use crate::raft::eviction_scheduler::EvictionScheduler;
 use crate::raft::integration::{
     spawn_leader_watcher, spawn_worker_supervisor, CancellableTaskHandle, RaftIntegration,
@@ -61,6 +62,10 @@ use tokio_util::sync::CancellationToken;
 /// Bound on how long a wedged Raft core may hold up the rest of
 /// teardown — specifically the release drain it is ordered before.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Bound on handing this member's branches over as it stops. Past it the
+/// others take them over as they would a dead member's.
+const HAND_OVER_GRACE: Duration = Duration::from_secs(2);
 
 /// Leader-only tasks the host contributes, spawned on each leadership
 /// gain and abort-and-awaited on loss. The background indexer goes
@@ -139,6 +144,8 @@ pub struct EmbeddedRaftNode {
     /// engine handle — see the module docs.
     pub committer: Arc<dyn SubmittingCommitter>,
     worker_supervisor: CancellableTaskHandle,
+    peer_contact: (JoinHandle<()>, CancellationToken),
+    liveness_watcher: CancellableTaskHandle,
     leader_watcher: CancellableTaskHandle,
     release_task: Option<(JoinHandle<()>, CancellationToken)>,
     erasure_installer: (JoinHandle<()>, CancellationToken),
@@ -281,18 +288,39 @@ impl EmbeddedRaftNode {
         ));
 
         let eviction = EvictionScheduler::new(Arc::clone(&integration.raft));
+        // On every member, so that whichever leads next already knows which
+        // of its peers are gone.
+        let contact = Arc::new(PeerContact::default());
+        let peer_contact = {
+            let cancel = CancellationToken::new();
+            let task = integration.runtime().spawn(Arc::clone(&contact).run(
+                Arc::clone(&integration.raft),
+                integration.id,
+                config.liveness.contact_interval,
+                cancel.clone(),
+            ));
+            (task, cancel)
+        };
         let liveness = LivenessMonitor::new(
             Arc::clone(&integration.raft),
             integration.shared_state.clone(),
+            contact,
         )
         .with_config(config.liveness);
+        // Apart from the other leader tasks, which run where transactions do:
+        // a new leader busy with those must still replace the one before it.
+        let liveness_watcher = {
+            let _on = integration.runtime().enter();
+            spawn_leader_watcher(Arc::clone(&integration.raft), integration.id, move || {
+                vec![tokio::spawn(liveness.clone().run())]
+            })
+        };
         let extra = config.extra_leader_tasks;
         let raft_ns = integration.nameservice();
         let leader_watcher =
             spawn_leader_watcher(Arc::clone(&integration.raft), integration.id, move || {
                 let mut tasks = vec![
                     tokio::spawn(eviction.clone().run()),
-                    tokio::spawn(liveness.clone().run()),
                     tokio::spawn(migrate_nameservice(Arc::clone(&raft_ns))),
                 ];
                 if let Some(extra) = extra.as_ref() {
@@ -305,6 +333,8 @@ impl EmbeddedRaftNode {
             integration,
             committer,
             worker_supervisor,
+            peer_contact,
+            liveness_watcher,
             leader_watcher,
             release_task,
             erasure_installer,
@@ -314,13 +344,30 @@ impl EmbeddedRaftNode {
 
     /// Stop everything, in the order the module docs explain.
     pub async fn shutdown(self) {
-        // Workers first: their final publishes go through shared state
+        // Its branches first, so that the others are on them while this
+        // member still stops.
+        let nameservice = self.integration.nameservice();
+        let outcome = tokio::time::timeout(HAND_OVER_GRACE, nameservice.hand_over_work())
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_string()));
+        if let Err(error) = outcome {
+            tracing::warn!(
+                %error,
+                "could not hand this member's branches over; the others take them over \
+                 once it is gone"
+            );
+        }
+        // Then its workers: their final publishes go through shared state
         // the leader-only tasks also read. Returns once every
         // per-branch worker has actually stopped.
         self.worker_supervisor.shutdown().await;
         // Then the leader tasks. Resolves only after each in-flight one
         // has been abort-and-awaited, not merely signalled.
         self.leader_watcher.shutdown().await;
+        self.liveness_watcher.shutdown().await;
+        let (contact, cancel) = self.peer_contact;
+        cancel.cancel();
+        let _ = contact.await;
         let (installer, cancel) = self.erasure_installer;
         cancel.cancel();
         let _ = installer.await;

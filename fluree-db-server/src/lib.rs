@@ -200,6 +200,9 @@ struct RaftListener {
     /// against the active `admin_auth` config; pass-through when the
     /// mode is `None`).
     private_router: Router,
+    /// Serves the router apart from the client-facing one: see
+    /// [`RaftIntegration::serve_private`](crate::raft::RaftIntegration::serve_private).
+    integration: Arc<crate::raft::RaftIntegration>,
     /// Address for the VPC-internal listener. Distinct from the
     /// public client-facing listener at `config.listen_addr`.
     listen_addr: std::net::SocketAddr,
@@ -380,7 +383,7 @@ impl FlureeServer {
         let raft_listener_bound = match self.raft_listener {
             Some(rl) => {
                 let l = TcpListener::bind(rl.listen_addr).await?;
-                Some((l, rl.private_router, rl.listen_addr))
+                Some((l, rl))
             }
             None => None,
         };
@@ -450,13 +453,10 @@ impl FlureeServer {
         // RPC + cluster admin routers — mount on a VPC-internal
         // interface (no auth on these endpoints by design).
         #[cfg(feature = "raft")]
-        let raft_listener_task = raft_listener_bound.map(|(private_listener, router, addr)| {
-            info!(addr = %addr, "Raft private listener starting");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(private_listener, router).await {
-                    tracing::error!(error = %e, "Raft private listener exited");
-                }
-            })
+        let raft_listener_task = raft_listener_bound.map(|(private_listener, rl)| {
+            info!(addr = %rl.listen_addr, "Raft private listener starting");
+            rl.integration
+                .serve_private(private_listener, rl.private_router)
         });
 
         // Bolt protocol listener (Neo4j drivers). Auth is enforced
@@ -1079,6 +1079,7 @@ impl FlureeServerBuilder {
                 .nest("/cluster", cluster_admin);
             RaftListener {
                 private_router,
+                integration,
                 listen_addr,
             }
         });

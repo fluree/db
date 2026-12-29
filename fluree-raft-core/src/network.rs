@@ -92,8 +92,10 @@ const POSTCARD_MIME: &str = "application/octet-stream";
 /// typically embeds this one.
 #[derive(Clone, Debug)]
 pub struct RaftTransportConfig {
-    /// Per-request timeout for append-entries + vote. openraft's
-    /// replication loop drives retry / backoff on top of this.
+    /// How long a peer has to answer a vote. openraft gives append-entries
+    /// its `heartbeat_interval` instead, which
+    /// [`default_raft_config`](crate::runtime::default_raft_config) makes half
+    /// of this, along with the election timeouts it derives from it.
     pub rpc_timeout: Duration,
     /// Per-request timeout for install-snapshot. Snapshots can be
     /// large; size this larger than `rpc_timeout`.
@@ -262,6 +264,28 @@ pub fn build_client(config: &HttpClientConfig) -> Result<RaftHttpClient, reqwest
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
     ))
+}
+
+/// How long [`reaches`] gives a connection, name lookup included.
+const REACH_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether a TCP connection to `addr`'s host and port succeeds. The peer's
+/// operating system completes it, so a process too busy to answer a request
+/// is reached all the same; one that exited, a host that is down and a
+/// network that is cut are not. An address that cannot be parsed says
+/// nothing about its peer, so it passes.
+pub async fn reaches(addr: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(addr) else {
+        return true;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return true;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(
+        tokio::time::timeout(REACH_TIMEOUT, tokio::net::TcpStream::connect((host, port))).await,
+        Ok(Ok(_))
+    )
 }
 
 impl<C: FlureeRaftConfig> RaftNetworkFactory<C> for HttpRaftNetworkFactory<C> {
@@ -868,5 +892,24 @@ mod tests {
         // A future change that flips this is almost certainly a bug.
         assert!(cfg.vote_max_body_bytes <= cfg.append_entries_max_body_bytes);
         assert!(cfg.append_entries_max_body_bytes <= cfg.install_snapshot_max_body_bytes);
+    }
+
+    /// The listener's process never accepts, as one with every thread busy
+    /// would not. Its connections complete all the same.
+    #[tokio::test]
+    async fn a_member_that_accepts_nothing_is_reached_until_it_is_gone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/raft", listener.local_addr().unwrap());
+        for _ in 0..5 {
+            assert!(reaches(&addr).await);
+        }
+        drop(listener);
+        assert!(!reaches(&addr).await);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_names_no_host_condemns_nobody() {
+        assert!(reaches("not a url").await);
+        assert!(reaches("unix:/run/fluree.sock").await);
     }
 }

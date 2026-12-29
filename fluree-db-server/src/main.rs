@@ -113,6 +113,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             config.raft_node_id.expect("validated"),
             config.raft_storage_path.clone().expect("validated"),
         );
+        if let Some(ms) = config.raft_rpc_timeout_ms {
+            bootstrap = bootstrap.with_rpc_timeout(std::time::Duration::from_millis(ms));
+        }
         // Followers buffering a body the leader's routes would
         // refuse is wasted memory; cap the forward relay at the
         // same limit the public routes enforce.
