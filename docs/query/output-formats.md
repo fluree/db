@@ -341,7 +341,7 @@ All formats use the same representation:
 
 ### IRIs
 
-**JSON-LD / Typed JSON:** a node is compacted by the query's `@context` or `PREFIX` declarations: its terms, its prefixes and `@base`. `@vocab` shortens predicates and `@type` values, not nodes.
+**JSON-LD / Typed JSON:** a node is compacted by the prefixes and `@base` of the query's `@context` or `PREFIX` declarations. Terms and `@vocab` shorten predicates and `@type` values, not nodes.
 
 ```json
 {"@id": "ex:alice"}

@@ -163,8 +163,12 @@ about *which* IRIs each keyword may shorten:
   compliant JSON-LD processor would re-resolve a bare `@id` against `@base`,
   not `@vocab`.
 
-Explicit prefix/term mappings apply in both positions. As a special case,
-setting `@vocab: ""` maps the vocabulary to `@base`. Bare terms and
+A prefix shortens both (`ex:alice`). A term defined for exactly one IRI shortens
+only property names and `@type` values. A node with that IRI, or whose IRI is a
+prefix's whole namespace, is written in full, or under a shorter prefix or
+`@base` that covers it.
+
+As a special case, setting `@vocab: ""` maps the vocabulary to `@base`. Bare terms and
 base-relative identifiers then share a namespace when `@base` ends in `/`.
 Under any other base they differ: a term is appended to the base, and an
 identifier resolves against it by RFC 3986 (`alice` under

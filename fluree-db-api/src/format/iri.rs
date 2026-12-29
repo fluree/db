@@ -213,10 +213,10 @@ impl IriCompactor {
         Ok(())
     }
 
-    /// A node as an `@id`: shortened by the context's terms, prefixes and
-    /// `@base`, never by `@vocab` (#1280). A JSON-LD document writes its node
-    /// identifiers this way under any result profile, since it carries its
-    /// `@context`.
+    /// A node as an `@id`: shortened by the context's prefixes and `@base`,
+    /// never by a term (#2233) or `@vocab` (#1280). A JSON-LD document writes
+    /// its node identifiers this way under any result profile, since it carries
+    /// its `@context`.
     pub fn compact_node<'a>(&self, node: NodeRef<'a>) -> Result<Cow<'a, str>> {
         Ok(match node {
             NodeRef::Sid(sid) => Cow::Owned(self.compact_id_sid(sid)?),
@@ -311,8 +311,8 @@ impl IriCompactor {
 
     /// Compact an IRI for an `@id` position.
     ///
-    /// Per JSON-LD rules, `@vocab` must NOT compact node identifiers; only explicit
-    /// prefixes/terms and `@base` are allowed.
+    /// Per JSON-LD rules, terms and `@vocab` must NOT compact node identifiers;
+    /// only explicit prefixes and `@base` are allowed.
     pub fn compact_id_iri(&self, iri: &str) -> String {
         self.compactor.compact_id(iri)
     }
@@ -321,7 +321,7 @@ impl IriCompactor {
     ///
     /// The `@id` counterpart to [`compact_sid`](Self::compact_sid): it decodes
     /// the SID to a full IRI and then compacts via `@base` + explicit
-    /// prefixes/terms only — never `@vocab`. Per JSON-LD 1.1, `@vocab` governs
+    /// prefixes only — never a term or `@vocab`. Per JSON-LD 1.1, those govern
     /// predicates and `@type` values, but must NOT shorten node identifiers, so
     /// every `@id` / node-reference output site uses this instead of
     /// `compact_sid`.

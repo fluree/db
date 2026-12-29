@@ -143,15 +143,16 @@ impl ContextCompactor {
     /// Tries exact match first, then longest-prefix match. @vocab and @base
     /// both participate as implicit prefixes.
     pub fn compact_vocab(&self, iri: &str) -> String {
-        compact_with(&self.exact, &self.prefixes_vocab, iri, None)
+        compact_with(&self.exact, &self.prefixes_vocab, iri, None, true)
             .into_cow()
             .into_owned()
     }
 
     /// Compact an IRI for an `@id` position.
     ///
-    /// Per JSON-LD rules, `@vocab` must NOT shorten node identifiers.
-    /// Only explicit prefix terms and `@base` may be used.
+    /// Per JSON-LD rules, `@vocab` must NOT shorten node identifiers, and a
+    /// term is used only when compacting vocabulary. Only an explicit prefix
+    /// with a non-empty suffix, or `@base`, may shorten an `@id`.
     pub fn compact_id(&self, iri: &str) -> String {
         self.compact_id_cow(iri).into_owned()
     }
@@ -165,7 +166,8 @@ impl ContextCompactor {
     /// [`compact_id`](Self::compact_id) as borrowed pieces, for a writer
     /// that streams the result rather than keeping it.
     pub fn compact_id_parts<'c, 'a>(&'c self, iri: &'a str) -> CompactIri<'c, 'a> {
-        compact_with(&self.exact, &self.prefixes_id, iri, None)
+        // `vocab` is false: an exact term in `@id` is a relative IRI.
+        compact_with(&self.exact, &self.prefixes_id, iri, None, false)
     }
 
     /// Create a compaction closure suitable for APIs that expect `Fn(&str) -> String`.
@@ -178,20 +180,23 @@ impl ContextCompactor {
         used: Option<Arc<Mutex<HashMap<String, String>>>>,
     ) -> impl Fn(&str) -> String + '_ {
         move |iri: &str| {
-            compact_with(&self.exact, &self.prefixes_vocab, iri, used.as_ref())
+            compact_with(&self.exact, &self.prefixes_vocab, iri, used.as_ref(), true)
                 .into_cow()
                 .into_owned()
         }
     }
 }
 
-/// Core compaction: exact match → longest prefix → `iri` itself, borrowed,
-/// recording in `used` the context entry that shortened the IRI.
+/// Core compaction: exact match (vocabulary only) → longest prefix → `iri`
+/// itself, borrowed, recording in `used` the context entry that shortened
+/// the IRI. `allow_exact` is false for an `@id`: JSON-LD selects a term
+/// only when `vocab` is true.
 fn compact_with<'c, 'a>(
     exact: &'c ExactTerms,
     prefixes: &'c [(String, Namespace)],
     iri: &'a str,
     used: Option<&Arc<Mutex<HashMap<String, String>>>>,
+    allow_exact: bool,
 ) -> CompactIri<'c, 'a> {
     let note = |key: &str, value: &str| {
         if let Some(mut guard) = used.and_then(|used| used.lock().ok()) {
@@ -199,9 +204,11 @@ fn compact_with<'c, 'a>(
         }
     };
 
-    if let Some(term) = exact.get(iri) {
-        note(term, iri);
-        return CompactIri::Term(term);
+    if allow_exact {
+        if let Some(term) = exact.get(iri) {
+            note(term, iri);
+            return CompactIri::Term(term);
+        }
     }
 
     for (namespace, shortens) in prefixes {
@@ -209,6 +216,9 @@ fn compact_with<'c, 'a>(
             continue;
         };
         let (compacted, key) = match shortens {
+            // `prefix:` with an empty suffix is not a compact IRI. The
+            // namespace equals the IRI, so this definition cannot be a prefix.
+            Namespace::Term(_) if suffix.is_empty() => (None, ""),
             Namespace::Term(term) if term == ":" => {
                 (Some(CompactIri::Prefixed("", suffix)), term.as_str())
             }
@@ -295,6 +305,7 @@ pub fn compact_fn(
             &compactor.prefixes_vocab,
             iri,
             used.as_ref(),
+            true,
         )
         .into_cow()
         .into_owned()
@@ -352,6 +363,35 @@ mod tests {
         assert_eq!(compact("http://schema.org/xyz", &ctx), "schema:xyz");
     }
 
+    /// An `@id` equal to a declared prefix is the IRI, not the bare prefix.
+    /// JSON-LD uses a term only in vocabulary position; in `@id` the bare
+    /// name is a relative IRI. A longer IRI under that prefix still compacts,
+    /// and a node term that is not a prefix stays absolute there too.
+    #[test]
+    fn an_id_equal_to_a_prefix_namespace_stays_absolute() {
+        let ns = "https://ns.flur.ee/business/";
+        let ctx = ParsedContext::parse(
+            None,
+            &json!({"b": ns, "rdfs": "http://www.w3.org/2000/01/rdf-schema#"}),
+        )
+        .unwrap();
+        let compactor = ContextCompactor::new(&ctx);
+        assert_eq!(compactor.compact_id(ns), ns);
+        assert_eq!(compactor.compact_id_parts(ns), CompactIri::Unchanged(ns));
+        let account = format!("{ns}Account");
+        assert_eq!(compactor.compact_id(&account), "b:Account");
+        assert_eq!(crate::expand::iri("b:Account", &ctx, false), account);
+        assert_eq!(compactor.compact_vocab(ns), "b");
+
+        let me = ParsedContext::parse(None, &json!({"me": "http://example.org/me"})).unwrap();
+        let me_c = ContextCompactor::new(&me);
+        assert_eq!(
+            me_c.compact_id("http://example.org/me"),
+            "http://example.org/me"
+        );
+        assert_eq!(me_c.compact_vocab("http://example.org/me"), "me");
+    }
+
     /// An `@id` compaction borrows the IRI when no term or prefix shortens it.
     #[test]
     fn an_unshortened_id_is_borrowed() {
@@ -367,9 +407,10 @@ mod tests {
             compactor.compact_id_cow("http://schema.org/x"),
             Cow::Owned(c) if c == "schema:x"
         ));
+        // A term is vocabulary. In `@id` the same IRI stays absolute.
         assert!(matches!(
             compactor.compact_id_cow("http://example.org/me"),
-            Cow::Owned(c) if c == "me"
+            Cow::Borrowed(i) if i == "http://example.org/me"
         ));
     }
 
@@ -550,15 +591,19 @@ mod tests {
         let compactor = ContextCompactor::new(&ctx);
         let long_miss = format!("http://example.org/{}", "y".repeat(80));
         let cases = [
-            ("http://example.org/ns/home", CompactIri::Term("home")),
+            (
+                "http://example.org/ns/home",
+                CompactIri::Prefixed("ex", "home"),
+            ),
             (
                 "http://example.org/ns/alice",
                 CompactIri::Prefixed("ex", "alice"),
             ),
             ("http://example.org/doc#frag", CompactIri::Fragment("frag")),
             ("urn:other", CompactIri::Unchanged("urn:other")),
-            // Past 63 bytes every length shares one bit, so the hash decides.
-            (long.as_str(), CompactIri::Term("longTerm")),
+            // An exact term is not an `@id`. Past 63 bytes the vocabulary
+            // path still hashes: every length shares one bit.
+            (long.as_str(), CompactIri::Unchanged(long.as_str())),
             (
                 long_miss.as_str(),
                 CompactIri::Unchanged(long_miss.as_str()),
@@ -569,6 +614,11 @@ mod tests {
             assert_eq!(parts, expected, "{iri}");
             assert_eq!(parts.pieces().concat(), compactor.compact_id(iri), "{iri}");
         }
+        assert_eq!(compactor.compact_vocab(&long), "longTerm");
+        assert_eq!(
+            compactor.compact_vocab("http://example.org/ns/home"),
+            "home"
+        );
     }
 
     #[test]
