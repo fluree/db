@@ -6,7 +6,7 @@ Complete reference for all Fluree HTTP API endpoints.
 
 All endpoints listed below are under the server’s **API base URL** (`api_base_url` from `GET /.well-known/fluree.json`).
 
-- Standalone `fluree-server` default: `api_base_url = "/v1/fluree"`
+- The Fluree server's default: `api_base_url = "/v1/fluree"`
 - All curl examples in this document use the full URL including the base path (e.g., `http://localhost:8090/v1/fluree/query/<ledger...>`)
 
 ## Discovery and diagnostics
@@ -17,7 +17,7 @@ CLI auth discovery endpoint. Used by `fluree remote add` and `fluree auth login`
 
 See [Auth contract (CLI ↔ Server)](../design/auth-contract.md) for the full schema.
 
-Standalone `fluree-server` returns:
+The Fluree server returns:
 
 - `{"version":1,"api_base_url":"/v1/fluree"}` when no server auth is enabled
 - `{"version":1,"api_base_url":"/v1/fluree","auth":{"type":"token"}}` when any server auth mode is enabled (data/events/admin)

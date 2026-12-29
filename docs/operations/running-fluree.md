@@ -44,9 +44,8 @@ fluree server run -- --cache-max-mb 4096
 fluree server run --memory
 ```
 
-`fluree server start` runs the same server in the background. (The `fluree-db-server` crate
-also builds a standalone `fluree-server` binary that takes every server flag directly; the
-Raft cluster mode in [Raft clusters](raft-clusters.md) requires it.)
+`fluree server start` runs the same server in the background. Either one runs a member of a Raft
+cluster once its configuration enables it; see [Raft clusters](raft-clusters.md).
 
 ### Throwaway server for tests and CI
 

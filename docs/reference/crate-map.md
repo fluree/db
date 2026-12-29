@@ -983,10 +983,10 @@ Layer 0 (Foundation) fluree-vocab, fluree-sse, fluree-db-tabular
 cargo build --release
 ```
 
-### Build Server Only
+### Build the CLI and Server Only
 
 ```bash
-cargo build --release --bin fluree-server
+cargo build --release -p fluree-db-cli
 ```
 
 ### Run Tests

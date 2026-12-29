@@ -365,7 +365,7 @@ fluree-db-api = { path = "../fluree-db-api", features = ["native", "credential"]
 | `bolt` | Yes | Bolt protocol listener for Neo4j drivers; binds only when `bolt_listen_addr` is configured |
 | `aws` | No | AWS S3 storage + DynamoDB nameservice (forwards to `fluree-db-api/aws`) |
 | `oidc` | No | OIDC JWT verification via JWKS (RS256 tokens from external IdPs) |
-| `raft` | No | Raft-replicated clusters (see [Raft clusters](../operations/raft-clusters.md)) |
+| `raft` | No (on in the `fluree` CLI and Docker image) | Raft-replicated clusters (see [Raft clusters](../operations/raft-clusters.md)) |
 | `mimalloc` | No | mimalloc as the global allocator |
 | `swagger-ui` | No | Swagger UI endpoint |
 | `otel` | No | OpenTelemetry tracing |

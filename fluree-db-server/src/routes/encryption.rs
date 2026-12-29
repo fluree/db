@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 /// The identity a sweep records as its holder: the Raft node id when
 /// clustered, else host and pid.
-#[cfg_attr(not(feature = "raft"), allow(unused_variables))]
 pub(crate) fn rotation_holder(state: &AppState) -> String {
-    #[cfg(feature = "raft")]
     if let Some(id) = state.config.raft_node_id {
         return format!("node-{id}");
     }

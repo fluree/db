@@ -107,8 +107,8 @@ pub struct ServerFileConfig {
     pub storage_proxy: Option<StorageProxyFileConfig>,
 
     /// `[server.raft]` — Raft cluster mode (replicated writes).
-    /// Only consumed when the `raft` feature is built; deserializes
-    /// silently when the feature is off so configs are portable.
+    /// A build without the `raft` feature refuses to start when it is
+    /// enabled.
     #[serde(default)]
     pub raft: Option<RaftFileConfig>,
 }
@@ -989,7 +989,6 @@ pub fn apply_to_server_config(
     }
 
     // --- Raft ---
-    #[cfg(feature = "raft")]
     if let Some(ref raft) = file.raft {
         if is_default("raft_enabled") {
             if let Some(v) = raft.enabled {
@@ -1017,10 +1016,6 @@ pub fn apply_to_server_config(
                 }
             }
         }
-    }
-    #[cfg(not(feature = "raft"))]
-    {
-        let _ = &file.raft;
     }
 }
 

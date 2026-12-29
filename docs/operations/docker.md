@@ -383,6 +383,29 @@ docker run -d --name fluree-peer \
 
 See [Query peers and replication](query-peers.md) for the proxy-mode and auth options.
 
+### Raft Cluster Member
+
+Run one container on each host. All of them use the same connection config, and each has a node id of its own:
+
+```bash
+docker run -d --name fluree \
+  -p 8090:8090 -p 9090:9090 \
+  -v fluree-data:/var/lib/fluree \
+  -v "$PWD/fluree-config:/etc/fluree:ro" \
+  -e FLUREE_CONNECTION_CONFIG=/etc/fluree/connection.jsonld \
+  -e FLUREE_RAFT_ENABLED=true \
+  -e FLUREE_RAFT_NODE_ID=1 \
+  -e FLUREE_RAFT_STORAGE_PATH=/var/lib/fluree/raft \
+  -e FLUREE_RAFT_LISTEN_ADDR=0.0.0.0:9090 \
+  fluree/server:latest
+```
+
+- **Keep the volume.** It holds the node's Raft log, which must survive the container.
+- **Keep port 9090 private.** The nodes and your operators need it; clients must not reach it.
+- For a shared mount instead of S3, mount it at the same path in every container and set `FLUREE_STORAGE_PATH` to it in place of `FLUREE_CONNECTION_CONFIG`.
+
+The containers form no cluster by themselves. Create it with `fluree cluster`, giving addresses the hosts can reach each other by; see [Bootstrapping a 3-node cluster](raft-clusters.md#bootstrapping-a-3-node-cluster).
+
 ## Docker Compose: Full Example
 
 A production-leaning single-node setup with a mounted JSON-LD config, env-var overrides, named data volume, and resource limits:

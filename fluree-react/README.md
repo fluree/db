@@ -119,7 +119,7 @@ dedup, GC — is identical by construction.
 
 ## What you need on the server
 
-Neither mode works against a stock, released `fluree-server` today. If you
+Neither mode works against a stock, released Fluree server today. If you
 install this package, point it at one, and see a subscription that connects
 and then never updates, this section — not your code — is the reason.
 

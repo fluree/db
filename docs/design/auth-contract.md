@@ -1,6 +1,6 @@
 # Auth contract (CLI ↔ Server)
 
-This document defines the wire-level contract between the Fluree CLI and any Fluree-compatible server (a standalone `fluree-server`, an OIDC-capable application embedding Fluree, or future products). Any implementation that exposes these endpoints will get zero-configuration CLI auth.
+This document defines the wire-level contract between the Fluree CLI and any Fluree-compatible server (the Fluree server, an OIDC-capable application embedding Fluree, or future products). Any implementation that exposes these endpoints will get zero-configuration CLI auth.
 
 For the overall authentication model, see [Authentication](../security/authentication.md).
 
@@ -21,7 +21,7 @@ An implementation is considered **CLI-compatible** if the Fluree CLI can:
 - **Token exchange / refresh** (only for `auth.type="oidc_device"`): implement `POST {exchange_url}`:
   - `grant_type="urn:ietf:params:oauth:grant-type:token-exchange"` for exchanging an IdP token into a Fluree-scoped token.
   - `grant_type="refresh_token"` for refreshing without user interaction (optional; CLI will still work without refresh, but requires re-login when tokens expire).
-- **Issue Fluree-scoped JWTs**: the `access_token` you return MUST include the standard Fluree claims used by `fluree-server`:
+- **Issue Fluree-scoped JWTs**: the `access_token` you return MUST include the standard Fluree claims the Fluree server reads:
   - identity: `fluree.identity` (recommended) and standard `iss/sub/exp/iat`
   - scopes: `fluree.ledger.read.*`, `fluree.ledger.write.*`, `fluree.events.*` (as applicable)
   - replication scopes (`fluree.storage.*`) MUST be reserved for operator/service principals only.
@@ -197,7 +197,7 @@ Content-Type: application/json
 ### Contract
 
 - The exchange endpoint validates the IdP token (against the IdP's JWKS or userinfo), looks up the user's Fluree entitlements, and mints a Fluree-scoped JWT.
-- The returned `access_token` MUST be a JWT that `fluree-server` can verify (via JWKS). It MUST include the standard Fluree claims (`fluree.identity`, `fluree.ledger.*`, and optionally `fluree.storage.*`). See [Bearer token claim set](../security/authentication.md#bearer-token-claim-set).
+- The returned `access_token` MUST be a JWT that the Fluree server can verify (via JWKS). It MUST include the standard Fluree claims (`fluree.identity`, `fluree.ledger.*`, and optionally `fluree.storage.*`). See [Bearer token claim set](../security/authentication.md#bearer-token-claim-set).
 - `refresh_token` is OPTIONAL. If present, the CLI stores it and uses it for silent refresh.
 - `subject_token_type` MAY be `urn:ietf:params:oauth:token-type:id_token` if the CLI sends the ID token instead of the access token.
 
@@ -369,7 +369,7 @@ This endpoint always returns `200` regardless of token validity — it is diagno
 
 ### Standard error response shape
 
-`fluree-server` returns errors as JSON with a consistent structure. Implementers
+The Fluree server returns errors as JSON with a consistent structure. Implementers
 SHOULD follow this shape so the CLI can display meaningful diagnostics.
 
 ```json
@@ -433,7 +433,7 @@ Any Fluree-compatible server that wants zero-config CLI auth must:
 1. Expose `GET /.well-known/fluree.json` with the discovery payload
 2. Implement `POST {exchange_url}` for token exchange and refresh
 3. Issue Fluree-scoped JWTs with the [standard claim set](../security/authentication.md#bearer-token-claim-set)
-4. Publish a JWKS endpoint so `fluree-server` can verify issued tokens (configured via `--jwks-issuer`)
+4. Publish a JWKS endpoint so the Fluree server can verify issued tokens (configured via `--jwks-issuer`)
 
 ### Conformance checklist (status codes)
 
