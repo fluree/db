@@ -202,6 +202,12 @@ pub struct FlureeHeaders {
     /// (`f:IdentityRestricted`) gates on.
     pub server_identity: Option<fluree_db_core::VerifiedIdentity>,
 
+    /// The ledgers and graph sources the request's bearer token reads, set
+    /// with [`Self::server_identity`]; `None` for a request no token limits.
+    /// Never populated by HTTP header parsing.
+    pub readable_ledgers:
+        Option<std::sync::Arc<std::collections::HashSet<fluree_db_api::LedgerId>>>,
+
     /// Ledger alias from header (lower precedence than path)
     pub ledger: Option<String>,
 
@@ -264,6 +270,7 @@ impl Default for FlureeHeaders {
             raw: HeaderMap::new(),
             policy_authorization: None,
             server_identity: None,
+            readable_ledgers: None,
             ledger: None,
             identity: None,
             policy: None,
@@ -611,6 +618,15 @@ impl FlureeHeaders {
             .as_ref()
             .map(|ct| ct.contains("application/jwt"))
             .unwrap_or(false)
+    }
+
+    /// Who the request's queries run for, once
+    /// [`crate::routes::policy_auth::bind_authorization`] has bound it.
+    pub(crate) fn query_caller(&self) -> crate::query_control::QueryCaller {
+        crate::query_control::QueryCaller {
+            identity: self.server_identity.clone(),
+            readable_ledgers: self.readable_ledgers.clone(),
+        }
     }
 
     /// The policy selection these headers make, before credential

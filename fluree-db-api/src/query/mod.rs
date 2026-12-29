@@ -11,6 +11,7 @@ pub mod result_cache;
 
 use fluree_db_core::VerifiedIdentity;
 use serde_json::Value as JsonValue;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -64,6 +65,9 @@ pub struct QueryExecutionOptions {
     /// Same contract as `GovernanceOptions::server_identity`: set by an auth
     /// layer, never derived from the request body or headers.
     pub server_identity: Option<VerifiedIdentity>,
+    /// The ledgers and graph sources the request reads among, when its host
+    /// limits it to some (see [`Self::with_readable_ledgers`]).
+    readable_ledgers: Option<Arc<HashSet<fluree_db_core::LedgerId>>>,
     /// A fuel cap the host sets for the request, in micro-fuel (as
     /// [`TrackingOptions::max_fuel`](fluree_db_core::tracking::TrackingOptions::max_fuel)).
     /// An untracked query runs under the tighter of this and the cap its own
@@ -103,6 +107,7 @@ impl fmt::Debug for QueryExecutionOptions {
             .field("deterministic_scans", &self.deterministic_scans)
             .field("rdf_list_view", &self.rdf_list_view)
             .field("server_identity", &self.server_identity)
+            .field("readable_ledgers", &self.readable_ledgers)
             .field("max_fuel", &self.max_fuel)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("render", &self.render)
@@ -128,6 +133,7 @@ impl QueryExecutionOptions {
             deterministic_scans,
             rdf_list_view,
             server_identity,
+            readable_ledgers,
             max_fuel,
             // Neither changes the answer: the limit decides only whether it
             // is sent, and the form is how it is held.
@@ -151,6 +157,14 @@ impl QueryExecutionOptions {
         server_identity
             .as_ref()
             .map(VerifiedIdentity::as_str)
+            .hash(h);
+        readable_ledgers
+            .as_ref()
+            .map(|ids| {
+                ids.iter()
+                    .map(fluree_db_core::LedgerId::as_str)
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
             .hash(h);
         match params {
             None => 0u8.hash(h),
@@ -207,6 +221,23 @@ impl QueryExecutionOptions {
     pub fn with_server_identity(mut self, identity: VerifiedIdentity) -> Self {
         self.server_identity = Some(identity);
         self
+    }
+
+    /// Limit the query to the graph sources in `readable`. A graph name that
+    /// spells any other source's address answers as a name nothing has: a
+    /// `GRAPH` over it reads an empty graph. The dataset's own members are not
+    /// checked here; a host authorizes those before it runs the query.
+    pub fn with_readable_ledgers(
+        mut self,
+        readable: Arc<HashSet<fluree_db_core::LedgerId>>,
+    ) -> Self {
+        self.readable_ledgers = Some(readable);
+        self
+    }
+
+    /// The limit set by [`Self::with_readable_ledgers`].
+    pub(crate) fn readable_ledgers(&self) -> Option<&Arc<HashSet<fluree_db_core::LedgerId>>> {
+        self.readable_ledgers.as_ref()
     }
 
     /// Cap the query's fuel at `max_fuel` micro-fuel (see

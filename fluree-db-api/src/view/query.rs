@@ -2823,6 +2823,10 @@ impl Fluree {
         Vec<crate::Batch>,
         Option<std::sync::Arc<dyn fluree_db_core::OverlayProvider>>,
     )> {
+        // A time-pinned graph-source view reads that table state, never current.
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)
+            .map_err(query_error_to_api_error)?;
+
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2845,10 +2849,6 @@ impl Fluree {
         let prepared = prepare_execution_with_config(db_ref, executable, &prepare_config)
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
-
-        // A time-pinned graph-source view reads that table state, never current.
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)
-            .map_err(query_error_to_api_error)?;
 
         view_context_config!(
             config,
@@ -2925,6 +2925,8 @@ impl Fluree {
             executable.graph_policies.as_deref(),
         ));
 
+        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider, options)?;
+
         let db_ref = db.as_graph_db_ref();
         let union = super::union_default_dataset(db, executable);
         // Single-graph view: no dataset-level history detection — current state.
@@ -2947,8 +2949,6 @@ impl Fluree {
             .map_err(|e| e.name_variables(vars))?;
         // A tracked lane: its tally reaches the caller.
         name_reasoned_data_commit(db, &mut prepared, tracker).await;
-
-        crate::graph_source::prepare_graph_sources([db], r2rml.table_provider)?;
 
         view_context_config!(
             config,

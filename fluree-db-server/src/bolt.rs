@@ -107,13 +107,24 @@ impl SessionAuth {
         // auth-layer verified and gates `f:overrideControl` too. Stamped after
         // resolution, which rebuilds the options from the bound authority and
         // would otherwise drop it.
-        governance.server_identity = self
-            .principal
-            .as_ref()
-            .and_then(|p| p.identity.clone())
-            .map(VerifiedIdentity::new);
+        governance.server_identity = self.caller().identity;
         governance
     }
+
+    fn caller(&self) -> crate::query_control::QueryCaller {
+        let principal = self.principal.as_ref();
+        crate::query_control::QueryCaller {
+            identity: principal
+                .and_then(|p| p.identity.clone())
+                .map(VerifiedIdentity::new),
+            readable_ledgers: principal.and_then(DataPrincipal::readable_ledgers),
+        }
+    }
+}
+
+/// Who a session's statements run for.
+fn session_caller(auth: Option<&SessionAuth>) -> crate::query_control::QueryCaller {
+    auth.map(SessionAuth::caller).unwrap_or_default()
 }
 
 fn session_governance(auth: Option<&SessionAuth>) -> fluree_db_api::GovernanceOptions {
@@ -632,7 +643,7 @@ async fn try_execute_txn_run(
             &view,
             &run.query,
             params.as_ref(),
-            &crate::query_control::options_for_identity(governance.server_identity.as_ref()),
+            &crate::query_control::options_for_caller(&session_caller(auth)),
         )
         .await
         .map_err(|e| RunFailure::new(CODE_SYNTAX, e.to_string()))?;
@@ -720,7 +731,7 @@ async fn execute_read(
             &view,
             query,
             params.as_ref(),
-            &crate::query_control::options_for_identity(governance.server_identity.as_ref()),
+            &crate::query_control::options_for_caller(&session_caller(auth)),
         )
         .await
         .map_err(|e| RunFailure::new(CODE_SYNTAX, e.to_string()))?;
@@ -1188,8 +1199,7 @@ mod tests {
             Some(VerifiedIdentity::new("did:key:admin"))
         );
         assert_eq!(
-            crate::query_control::options_for_identity(governance.server_identity.as_ref())
-                .server_identity,
+            crate::query_control::options_for_caller(&auth.caller()).server_identity,
             governance.server_identity
         );
         assert_eq!(SessionAuth::anonymous().governance().server_identity, None);

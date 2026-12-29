@@ -1,12 +1,38 @@
-use fluree_db_api::{QueryCancellation, QueryCancellationReason, QueryExecutionOptions};
+use fluree_db_api::{LedgerId, QueryCancellation, QueryCancellationReason, QueryExecutionOptions};
 use fluree_db_core::VerifiedIdentity;
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::task::AbortHandle;
 
 use crate::error::ServerError;
 
 tokio::task_local! {
     static QUERY_EXECUTION_OPTIONS: QueryExecutionOptions;
+}
+
+/// Who a request's queries run for, as the auth layer established it: never a
+/// header or body value.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueryCaller {
+    /// The credential DID or bearer identity, which `f:overrideControl` gates
+    /// on.
+    pub(crate) identity: Option<VerifiedIdentity>,
+    /// The ledgers and graph sources the credential reads; `None` for all.
+    pub(crate) readable_ledgers: Option<Arc<HashSet<LedgerId>>>,
+}
+
+impl QueryCaller {
+    /// `options`, running for this caller.
+    fn bind(&self, mut options: QueryExecutionOptions) -> QueryExecutionOptions {
+        if let Some(identity) = &self.identity {
+            options = options.with_server_identity(identity.clone());
+        }
+        if let Some(readable) = &self.readable_ledgers {
+            options = options.with_readable_ledgers(Arc::clone(readable));
+        }
+        options
+    }
 }
 
 struct QueryTimeoutGuard {
@@ -55,15 +81,10 @@ struct ServerQueryControl {
     options: QueryExecutionOptions,
 }
 
-fn query_execution_control(
-    timeout_ms: u64,
-    server_identity: Option<&VerifiedIdentity>,
-) -> ServerQueryControl {
+fn query_execution_control(timeout_ms: u64, caller: &QueryCaller) -> ServerQueryControl {
     let cancellation = QueryCancellation::new();
-    let mut options = QueryExecutionOptions::new().with_cancellation(cancellation.clone());
-    if let Some(identity) = server_identity {
-        options = options.with_server_identity(identity.clone());
-    }
+    let mut options =
+        caller.bind(QueryExecutionOptions::new().with_cancellation(cancellation.clone()));
 
     if timeout_ms != 0 {
         let timer_cancellation = cancellation.clone();
@@ -89,9 +110,8 @@ fn query_execution_control(
 /// existing builder call sites simple while still sharing one cancellation
 /// handle across all query execution performed for the request.
 ///
-/// The options also carry the request's auth-layer-verified identity
-/// (`server_identity`), installed by [`run_query_task`], so every query the
-/// request performs is gated on it by `f:overrideControl`.
+/// The options also carry the request's [`QueryCaller`], installed by
+/// [`run_query_task`], so every query the request performs runs for it.
 ///
 /// The `timeout_ms` fallback is used only when this is called outside a
 /// [`run_query_task`] scope. Inside that scope, the already-installed
@@ -100,19 +120,23 @@ fn query_execution_control(
 pub(crate) fn current_query_execution_options(timeout_ms: u64) -> QueryExecutionOptions {
     QUERY_EXECUTION_OPTIONS
         .try_with(Clone::clone)
-        .unwrap_or_else(|_| query_execution_control(timeout_ms, None).options)
+        .unwrap_or_else(|_| query_execution_control(timeout_ms, &QueryCaller::default()).options)
 }
 
-/// Execution options that carry only the auth-layer-verified identity, for
-/// paths that run outside a [`run_query_task`] scope (streaming planners, Bolt
-/// session reads) and attach their own cancellation elsewhere.
-pub(crate) fn options_for_identity(
-    server_identity: Option<&VerifiedIdentity>,
+/// Execution options that carry only the [`QueryCaller`], for paths that run
+/// outside a [`run_query_task`] scope (streaming planners, Bolt session reads)
+/// and attach their own cancellation elsewhere.
+pub(crate) fn options_for_caller(caller: &QueryCaller) -> QueryExecutionOptions {
+    caller.bind(QueryExecutionOptions::new())
+}
+
+/// [`options_for_caller`], with a cancellation handle and the server's timeout:
+/// for a streamed answer, which runs outside a [`run_query_task`] scope.
+pub(crate) fn stream_execution_options(
+    timeout_ms: u64,
+    caller: &QueryCaller,
 ) -> QueryExecutionOptions {
-    match server_identity {
-        Some(id) => QueryExecutionOptions::new().with_server_identity(id.clone()),
-        None => QueryExecutionOptions::new(),
-    }
+    query_execution_control(timeout_ms, caller).options
 }
 
 /// Run server query work in a spawned task that can outlive the HTTP/MCP waiter.
@@ -122,13 +146,11 @@ pub(crate) fn options_for_identity(
 /// [`QueryExecutionOptions`]. The spawned query task can then observe that signal
 /// at cooperative cancellation checkpoints.
 ///
-/// `server_identity` is the request's auth-layer-verified identity (the
-/// credential DID or bearer identity, see `routes::query::effective_identity`),
-/// never a header or body value. It is installed in the request-scoped options
-/// so `f:overrideControl` checks on every query the task runs see it.
+/// `caller` is installed in the request-scoped options, so every query the
+/// task runs sees it.
 pub(crate) async fn run_query_task<T, Fut, Build>(
     timeout_ms: u64,
-    server_identity: Option<VerifiedIdentity>,
+    caller: QueryCaller,
     build: Build,
 ) -> Result<T, ServerError>
 where
@@ -136,7 +158,7 @@ where
     Fut: Future<Output = Result<T, ServerError>> + Send + 'static,
     Build: FnOnce() -> Fut,
 {
-    let control = query_execution_control(timeout_ms, server_identity.as_ref());
+    let control = query_execution_control(timeout_ms, &caller);
     let mut disconnect_guard = QueryDisconnectGuard::new(control.cancellation.clone());
     let options = control.options;
 
@@ -154,7 +176,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{current_query_execution_options, run_query_task};
+    use super::{current_query_execution_options, run_query_task, QueryCaller};
     use crate::error::ServerError;
     use fluree_db_core::QueryCancellation;
     use fluree_db_core::QueryCancellationReason;
@@ -167,7 +189,7 @@ mod tests {
         let (reason_tx, reason_rx) = oneshot::channel();
 
         let waiter = tokio::spawn(async move {
-            run_query_task(0, None, || async move {
+            run_query_task(0, QueryCaller::default(), || async move {
                 let cancellation = current_query_execution_options(0)
                     .cancellation
                     .expect("server query task has cancellation handle");
@@ -199,14 +221,15 @@ mod tests {
     async fn completed_query_does_not_signal_client_disconnect() {
         let (handle_tx, handle_rx) = oneshot::channel();
 
-        let result: Result<(), ServerError> = run_query_task(0, None, || async move {
-            let cancellation = current_query_execution_options(0)
-                .cancellation
-                .expect("server query task has cancellation handle");
-            let _ = handle_tx.send(cancellation);
-            Ok(())
-        })
-        .await;
+        let result: Result<(), ServerError> =
+            run_query_task(0, QueryCaller::default(), || async move {
+                let cancellation = current_query_execution_options(0)
+                    .cancellation
+                    .expect("server query task has cancellation handle");
+                let _ = handle_tx.send(cancellation);
+                Ok(())
+            })
+            .await;
 
         result.expect("query should complete normally");
         let cancellation: QueryCancellation = handle_rx
@@ -218,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_signals_timeout_to_query_task() {
         let reason = timeout(Duration::from_secs(1), async {
-            run_query_task(1, None, || async move {
+            run_query_task(1, QueryCaller::default(), || async move {
                 let cancellation = current_query_execution_options(0)
                     .cancellation
                     .expect("server query task has cancellation handle");

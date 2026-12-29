@@ -2090,6 +2090,9 @@ pub struct FlureeR2rmlProvider<'a> {
     /// Every query carries a provider and most never read a graph source, so
     /// a query that reads none never builds it.
     state: std::sync::OnceLock<QueryState>,
+    /// The sources the query reads among, when it is limited to some. Kept
+    /// beside `state`, so setting it does not build that.
+    readable: std::sync::OnceLock<Arc<std::collections::HashSet<fluree_db_core::LedgerId>>>,
 }
 
 /// One query's graph-source state: what [`FlureeR2rmlProvider`] pins, caches
@@ -2371,6 +2374,7 @@ impl<'a> FlureeR2rmlProvider<'a> {
         Self {
             fluree,
             state: std::sync::OnceLock::new(),
+            readable: std::sync::OnceLock::new(),
         }
     }
 
@@ -2500,7 +2504,9 @@ impl<'a> FlureeR2rmlProvider<'a> {
     /// members too. An IRI that does not parse as a graph-source id names no
     /// source, so it is `Ok(None)` without a lookup. A failed lookup of a
     /// well-formed id still fails the query, so a nameservice outage cannot
-    /// quietly send a real source down another plan.
+    /// quietly send a real source down another plan. A source outside the
+    /// query's limit ([`R2rmlTableProvider::limit_sources`]) is one no name
+    /// has, and is not looked up.
     async fn dispatch_record(
         &self,
         graph_source_id: &str,
@@ -2508,7 +2514,13 @@ impl<'a> FlureeR2rmlProvider<'a> {
         if let Some(record) = recall(&self.state().records, graph_source_id) {
             return Ok(record);
         }
+        let outside_limit = |id: &fluree_db_core::LedgerId| {
+            self.readable
+                .get()
+                .is_some_and(|readable| !readable.contains(id))
+        };
         let record = match fluree_db_core::LedgerId::parse(graph_source_id) {
+            Ok(id) if outside_limit(&id) => None,
             Ok(id) => self
                 .fluree
                 .nameservice()
@@ -3960,6 +3972,11 @@ impl R2rmlTableProvider for FlureeR2rmlProvider<'_> {
         self.state()
             .api_session
             .set_caller(graph_source_id.to_string(), caller);
+    }
+
+    fn limit_sources(&self, readable: Arc<std::collections::HashSet<fluree_db_core::LedgerId>>) {
+        // One provider serves one query, whose limit does not change.
+        let _ = self.readable.set(readable);
     }
 
     async fn pushdown_capabilities(

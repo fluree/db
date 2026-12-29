@@ -56,6 +56,11 @@ pub struct DataPrincipal {
 }
 
 impl DataPrincipal {
+    /// The ledgers and graph sources this token reads; `None` for all of them.
+    pub fn readable_ledgers(&self) -> Option<Arc<HashSet<LedgerId>>> {
+        (!self.read_all).then(|| Arc::new(self.read_ledgers.clone()))
+    }
+
     pub fn can_read(&self, ledger_id: &LedgerId) -> bool {
         let allowed = self.read_all || self.read_ledgers.contains(ledger_id);
         self.audit_scope(ledger_id, "read", allowed);
