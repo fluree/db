@@ -220,6 +220,75 @@ async fn negation_written_before_its_binder_sees_the_whole_group() {
     }
 }
 
+/// A MINUS takes away from what is written before it. A pattern written after it can
+/// bind one of its variables, and must not do so first, however cheap it is to start
+/// with: `?org` would then keep a row that is taken away, or `?z` take away a row that
+/// is kept.
+#[tokio::test]
+async fn minus_is_not_applied_after_a_later_binder_of_its_variables() {
+    use fluree_db_api::{QueryInput, ReindexOptions};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "minus-before-binder:main";
+    seed_minus_regression_people(&fluree, ledger_id).await;
+    let unemployed = [1, 2, 4, 5, 7, 8, 10, 11];
+    let times = |n: usize| -> Vec<usize> { [&unemployed[..]].repeat(n).concat() };
+    let everyone: Vec<usize> = (0..12).flat_map(|i| [i; 3]).collect();
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(ledger_id, ReindexOptions::default())
+                .await
+                .unwrap();
+        }
+        let view = fluree.db(ledger_id).await.unwrap();
+        for before in [
+            "?p a ex:Person",
+            "?p a ex:Person OPTIONAL { ?p ex:tag ?t }",
+            "?p a ex:Person OPTIONAL { ?p ex:nothing ?org }",
+        ] {
+            let minus = format!("{before} MINUS {{ ?p ex:worksFor ?org }}");
+            for (later, each) in [
+                ("ex:p0 ex:worksFor ?org", 2),
+                ("?q ex:tag 0 ; ex:worksFor ?org", 2),
+                ("?q ex:worksFor ?org", 8),
+                ("VALUES ?org { ex:org1 ex:org3 ex:org4 }", 3),
+                ("BIND(ex:org3 AS ?org)", 1),
+                ("OPTIONAL { ex:p0 ex:worksFor ?org }", 2),
+                ("{ ex:p0 ex:worksFor ?org } UNION { ex:p3 ex:tag ?org }", 3),
+                ("{ SELECT ?org WHERE { ex:p0 ex:worksFor ?org } }", 2),
+                ("OPTIONAL { ex:p0 ex:none ?x } ex:p0 ex:worksFor ?org", 2),
+            ] {
+                let body = format!("{minus} {later}");
+                // What SPARQL 1.1 has no BIND for: a target that is in scope.
+                if later.starts_with("BIND") && before.contains("?org") {
+                    continue;
+                }
+                assert_negation_subjects(&fluree, &view, &body, &times(each)).await;
+            }
+            // Nothing is shared with a row that `?z` is not in yet.
+            let body = format!("{before} MINUS {{ ?z ex:worksFor ex:org1 }} ?z ex:tag 3");
+            assert_negation_subjects(&fluree, &view, &body, &everyone).await;
+        }
+
+        let q = json!({
+            "@context": ctx_ex(),
+            "select": "?p",
+            "where": [
+                {"@id": "?p", "@type": "ex:Person"},
+                ["minus", {"@id": "?p", "ex:worksFor": "?org"}],
+                {"@id": "ex:p0", "ex:worksFor": "?org"}
+            ]
+        });
+        let rows = fluree.query(&view, QueryInput::JsonLd(&q)).await.unwrap();
+        let expected: Vec<_> = times(2).iter().map(|i| format!("ex:p{i}")).collect();
+        assert_eq!(
+            normalize_rows(&rows.to_jsonld(&view.snapshot).unwrap()),
+            normalize_rows(&json!(expected)),
+            "indexed: {indexed}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn minus_at_historical_time_after_reindex() {
     use fluree_db_api::ReindexOptions;
