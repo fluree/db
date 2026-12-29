@@ -1384,7 +1384,7 @@ impl SqlBlockSource {
                     tracing::debug!(var = ?seed.var, "sql pushdown: unbound outer value, no key set");
                     return Ok(vec![None]);
                 }
-                let materialized = if matches!(b, Binding::EncodedLit { .. }) {
+                let materialized = if b.is_encoded() {
                     crate::group_aggregate::materialize_encoded(b, gv.as_ref())?
                 } else {
                     b.clone()
@@ -1447,6 +1447,28 @@ impl SqlBlockSource {
             }));
         }
         Ok(chunks)
+    }
+
+    /// `batch`, the next outer rows, with the IRIs the block joins on decoded:
+    /// a row read through the store binds them by their ids. The key sets and
+    /// every branch's join read them from here, so each is decoded once, and
+    /// a row that meets the block takes the block's own term in its place.
+    fn decode_join_iris(&self, batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
+        let (schema, mut columns, len) = batch.into_parts();
+        let mut view = None;
+        for (var, column) in schema.iter().zip(&mut columns) {
+            let branches = &self.resolved.branches;
+            if !branches.iter().any(|b| b.lowered.block_vars.contains(var)) {
+                continue;
+            }
+            for b in column {
+                if matches!(b, Binding::EncodedSid { .. } | Binding::EncodedPid { .. }) {
+                    let view = view.get_or_insert_with(|| ctx.term_view());
+                    *b = crate::group_aggregate::materialize_encoded(b, view.as_ref())?;
+                }
+            }
+        }
+        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
     }
 
     fn build_join_plan(
@@ -1601,42 +1623,25 @@ impl SqlBlockSource {
     }
 
     /// `batch` with the source's provenance on the values `branch` bound, where
-    /// the dataset spans ledgers. The outer row's other columns are not the
-    /// source's: read by its namespaces, their IRIs would be others or none.
+    /// the scope's bindings are namespace-neutral. The outer row's other
+    /// columns are not the source's: read by its namespaces, their IRIs would
+    /// be others or none. A scope that holds the primary ledger's own terms
+    /// takes the block's as they are, coded in them already.
     fn stamp(&self, branch: usize, batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
-        let ledger_id = match ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(self.graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        let Some(ledger_id) = ledger_id else {
+        if ctx.holds_primary_terms() {
+            return Ok(batch);
+        }
+        let Some(graph) = ctx
+            .dataset
+            .and_then(|ds| ds.named_graph(self.graph_iri.as_ref()))
+        else {
             return Ok(batch);
         };
         let lowered = self.lowered(branch);
-        let mut own: Vec<usize> = lowered
-            .block_vars
-            .iter()
-            .chain(lowered.binds.iter().map(|(var, _)| var))
-            .filter_map(|var| self.out_pos.get(var).copied())
-            .collect();
-        own.sort_unstable();
-        own.dedup();
-        let (schema, mut columns, len) = batch.into_parts();
-        let bound = Batch::from_parts(
-            own.iter().map(|&pos| schema[pos]).collect(),
-            own.iter()
-                .map(|&pos| std::mem::take(&mut columns[pos]))
-                .collect(),
-            len,
-        )
-        .map_err(|e| QueryError::Internal(e.to_string()))?;
-        let (_, stamped, _) =
-            crate::dataset_operator::stamp_provenance(bound, &ledger_id, ctx)?.into_parts();
-        for (pos, column) in own.into_iter().zip(stamped) {
-            columns[pos] = column;
-        }
-        Batch::from_parts(schema, columns, len).map_err(|e| QueryError::Internal(e.to_string()))
+        crate::dataset_operator::stamp_bound_columns(batch, &graph.ledger_id, ctx, |var| {
+            lowered.block_vars.contains(&var)
+                || lowered.binds.iter().any(|(bound, _)| *bound == var)
+        })
     }
 
     /// The next batch of pending rows: one branch's rows at a time, its
@@ -1905,15 +1910,25 @@ impl Operator for SqlBlockSource {
             self.state = OperatorState::Exhausted;
             return Ok(None);
         }
-        let graph_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
+        // The rows joined here are the outer scope's. One that holds the primary
+        // ledger's own terms can bind them by their store ids, which only it can
+        // decode: the source's scope reads another ledger, and has no view. A
+        // namespace-neutral outer scope hands its rows on decoded.
+        let source_ctx;
+        let rows_ctx = if ctx.takes_neutral_terms_home() {
+            ctx
+        } else {
+            source_ctx = ctx.with_active_graph(Arc::clone(&self.graph_iri));
+            &source_ctx
+        };
         loop {
-            graph_ctx.checkpoint()?;
+            rows_ctx.checkpoint()?;
             if let Some(left) = &mut self.left {
                 if let Some(batch) = left.next_ready() {
                     return Ok(Some(batch));
                 }
-                self.absorb(&graph_ctx, false)?;
-            } else if let Some(batch) = self.take_batch(&graph_ctx, false)? {
+                self.absorb(rows_ctx, false)?;
+            } else if let Some(batch) = self.take_batch(rows_ctx, false)? {
                 return Ok(Some(batch));
             }
             if let Some(mut inflight) = self.inflight.take() {
@@ -1921,7 +1936,7 @@ impl Operator for SqlBlockSource {
                 // and stops at each output batch, which this loop hands on
                 // after its checkpoint.
                 if inflight.emitting.is_some() {
-                    self.emit_some(&mut inflight, &graph_ctx)?;
+                    self.emit_some(&mut inflight, rows_ctx)?;
                     self.inflight = Some(inflight);
                     continue;
                 }
@@ -1968,20 +1983,20 @@ impl Operator for SqlBlockSource {
                 }
                 if let Some((group, keyset)) = inflight.chunks.pop_front() {
                     let plan = self.plan_for_group(&group, keyset);
-                    let table_provider = graph_ctx.r2rml_table_provider.ok_or_else(|| {
+                    let table_provider = rows_ctx.r2rml_table_provider.ok_or_else(|| {
                         QueryError::InvalidQuery("R2RML table provider not configured".into())
                     })?;
                     let (sql, stream) = table_provider.execute_plan(&self.graph_iri, &plan).await?;
-                    graph_ctx.tracker.record_statement(&self.graph_iri, &sql);
+                    rows_ctx.tracker.record_statement(&self.graph_iri, &sql);
                     inflight.stream = Some((group, stream));
                     self.inflight = Some(inflight);
                 } else {
-                    self.settle(&inflight.child_batch, &graph_ctx)?;
+                    self.settle(&inflight.child_batch, rows_ctx)?;
                 }
                 continue;
             }
             if self.child_done {
-                if let Some(batch) = self.take_batch(&graph_ctx, true)? {
+                if let Some(batch) = self.take_batch(rows_ctx, true)? {
                     return Ok(Some(batch));
                 }
                 self.state = OperatorState::Exhausted;
@@ -1994,6 +2009,7 @@ impl Operator for SqlBlockSource {
                 .map_or(ctx.batch_size, |goal| goal.clamp(1, ctx.batch_size));
             match pull_window(&mut self.child, &mut None, window, false, ctx).await? {
                 Some(child_batch) => {
+                    let child_batch = self.decode_join_iris(child_batch, rows_ctx)?;
                     self.outer_rows += child_batch.len();
                     let outgrown = self.outer_rows > self.resolved.caps.keyset_max_rows;
                     let mut chunks: VecDeque<(Vec<usize>, Option<KeySet>)> = VecDeque::new();
@@ -2002,13 +2018,12 @@ impl Operator for SqlBlockSource {
                     let mut cached: VecDeque<usize> = VecDeque::new();
                     for branch in 0..self.resolved.branches.len() {
                         if outgrown && matches!(self.caches[branch], BlockCache::Untried) {
-                            self.caches[branch] = self.count_block(branch, &graph_ctx).await?;
+                            self.caches[branch] = self.count_block(branch, rows_ctx).await?;
                         }
                         if let BlockCache::Counted(n) = self.caches[branch] {
                             if self.worth_fetching(n) {
-                                self.caches[branch] = self
-                                    .fetch_block(branch, n, &child_batch, &graph_ctx)
-                                    .await?;
+                                self.caches[branch] =
+                                    self.fetch_block(branch, n, &child_batch, rows_ctx).await?;
                             }
                         }
                         if let BlockCache::Rows(_) = self.caches[branch] {
@@ -2017,24 +2032,24 @@ impl Operator for SqlBlockSource {
                             continue;
                         }
                         seeded.push(branch);
-                        joins.push(self.build_join_plan(branch, &child_batch, &graph_ctx)?);
+                        joins.push(self.build_join_plan(branch, &child_batch, rows_ctx)?);
                     }
                     // Grouped branches seed alike, so one branch's key sets
                     // are the group's, joined to the union once. A branch
                     // no outer row can match contributes nothing.
                     if self.grouped && seeded.len() > 1 {
-                        for ks in self.keysets_for(seeded[0], &child_batch, &graph_ctx)? {
+                        for ks in self.keysets_for(seeded[0], &child_batch, rows_ctx)? {
                             chunks.push_back((seeded.clone(), ks));
                         }
                     } else {
                         for branch in seeded {
-                            for ks in self.keysets_for(branch, &child_batch, &graph_ctx)? {
+                            for ks in self.keysets_for(branch, &child_batch, rows_ctx)? {
                                 chunks.push_back((vec![branch], ks));
                             }
                         }
                     }
                     if chunks.is_empty() && cached.is_empty() {
-                        self.settle(&child_batch, &graph_ctx)?;
+                        self.settle(&child_batch, rows_ctx)?;
                         continue;
                     }
                     self.inflight = Some(InFlight {

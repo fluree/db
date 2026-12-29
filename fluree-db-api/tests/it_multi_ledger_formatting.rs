@@ -983,3 +983,132 @@ async fn cross_graph_root_unions_split_subject_altlabels() {
         "root subject should union skos:altLabel across the default-graph union: {value:#}"
     );
 }
+
+/// A subject a scope over another ledger bound is expanded from that ledger,
+/// whether or not the primary is indexed. An indexed primary's default graph
+/// takes such a subject in the primary's own terms, which must not lose where
+/// it came from: not for a subject only the other ledger describes, and not
+/// for one both describe, which would otherwise show the primary's facts.
+#[tokio::test]
+async fn a_subject_bound_in_another_ledger_expands_from_it_once_indexed() {
+    const CATALOG: &str = "expand-catalog:main";
+    const LISTS: &str = "expand-lists:main";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let item = "http://example.org/items/q1";
+    for (id, graph) in [
+        (
+            CATALOG,
+            json!([{"@id": item, "@type": "cat:Item", "cat:name": "Item One"}]),
+        ),
+        (
+            LISTS,
+            json!([
+                {"@id": "lists:summer", "@type": "lists:List", "lists:name": "Summer",
+                 "lists:contains": [{"@id": item}]},
+                {"@id": item, "lists:note": "on sale"}
+            ]),
+        ),
+    ] {
+        fluree
+            .insert(
+                genesis_ledger(&fluree, id).await,
+                &json!({"@context": {"lists": "http://example.org/lists/",
+                                     "cat": "http://example.org/catalog/"},
+                        "@graph": graph}),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("insert into {id}: {e}"));
+    }
+    let list = json!({"@id": "?x", "@type": "lists:List"});
+    let noted = json!({"@id": "?x", "lists:note": "?note"});
+    let index = fluree
+        .create_full_text_index(fluree_db_api::Bm25CreateConfig::new(
+            "expand-search",
+            LISTS,
+            json!({
+                "@context": {"lists": "http://example.org/lists/"},
+                "where": [{"@id": "?s", "lists:note": "?note"}],
+                "select": {"?s": ["@id", "lists:note"]}
+            }),
+        ))
+        .await
+        .expect("a search index over lists");
+    let search = json!({
+        "https://ns.flur.ee/db#graphSource": &index.graph_source_id,
+        "https://ns.flur.ee/db#searchText": "sale",
+        "https://ns.flur.ee/db#searchLimit": 10,
+        "https://ns.flur.ee/db#searchResult": {"https://ns.flur.ee/db#resultId": "?x"}
+    });
+    // (what, the pattern, keys added to the query, a value only `lists` holds)
+    let shapes = [
+        (
+            "only lists describes it",
+            json!(["graph", LISTS, list]),
+            json!({}),
+            "Summer",
+        ),
+        (
+            "both describe it",
+            json!(["graph", LISTS, noted]),
+            json!({}),
+            "on sale",
+        ),
+        (
+            "GRAPH ?g",
+            json!(["graph", "?g", noted]),
+            json!({}),
+            "on sale",
+        ),
+        ("a search hit", search, json!({}), "on sale"),
+        (
+            "grouped",
+            json!(["graph", LISTS, noted]),
+            json!({"groupBy": ["?x"]}),
+            "on sale",
+        ),
+        (
+            "ordered",
+            json!(["graph", LISTS, noted]),
+            json!({"orderBy": ["?x"]}),
+            "on sale",
+        ),
+    ];
+    let mut unindexed = Vec::new();
+    for indexed in [false, true] {
+        if indexed {
+            for id in [CATALOG, LISTS] {
+                crate::support::build_and_publish_index(&fluree, id).await;
+                fluree.disconnect_ledger(id).await;
+            }
+        }
+        for (i, (what, pattern, extra, value)) in shapes.iter().enumerate() {
+            let mut query = json!({
+                "@context": {"lists": "http://example.org/lists/",
+                             "cat": "http://example.org/catalog/"},
+                "from": CATALOG,
+                "fromNamed": [LISTS],
+                "select": {"?x": ["*"]},
+                "where": [pattern]
+            });
+            for (key, v) in extra.as_object().expect("query keys") {
+                query[key] = v.clone();
+            }
+            let got = fluree
+                .query_from()
+                .jsonld(&query)
+                .execute_formatted()
+                .await
+                .unwrap_or_else(|e| panic!("{what}, indexed {indexed}: {e}"));
+            let text = got.to_string();
+            assert!(
+                text.contains(value) && !text.contains("Item One"),
+                "{what}, indexed {indexed}: expanded from `lists` alone, got {got:#}"
+            );
+            if indexed {
+                assert_eq!(got, unindexed[i], "{what}: as unindexed");
+            } else {
+                unindexed.push(got);
+            }
+        }
+    }
+}

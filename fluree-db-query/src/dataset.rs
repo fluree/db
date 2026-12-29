@@ -268,9 +268,43 @@ pub struct DataSet<'a> {
     /// Reads any other name as one of the above
     /// ([`DataSet::with_name_resolver`]).
     name_resolver: Option<GraphNameResolver<'a>>,
-    /// [`Self::spans_multiple_ledgers`], kept as graphs are added: a `BIND`
-    /// asks it per row.
-    spans_ledgers: bool,
+    /// The ledgers of the graphs above, kept as they are added: a `BIND` asks
+    /// [`Self::spans_multiple_ledgers`] per row.
+    ledgers: LedgerOrder,
+}
+
+/// A ledger of a dataset, as its place in the dataset's [`LedgerOrder`]: a
+/// binding carries it for the price of an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeLedger(u16);
+
+/// The distinct ledgers of a dataset in id order, which is the same whatever
+/// order its graphs were added in: the executor writes a [`HomeLedger`] by it
+/// and the formatter reads one back.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerOrder(Vec<Arc<str>>);
+
+impl LedgerOrder {
+    /// Add `ledger_id`, if it is not here yet.
+    pub fn add(&mut self, ledger_id: &Arc<str>) {
+        if let Err(at) = self.0.binary_search(ledger_id) {
+            self.0.insert(at, Arc::clone(ledger_id));
+        }
+    }
+
+    /// `ledger_id`'s place, or `None` for a ledger the dataset does not hold.
+    pub fn home(&self, ledger_id: &str) -> Option<HomeLedger> {
+        let at = self
+            .0
+            .binary_search_by(|l| l.as_ref().cmp(ledger_id))
+            .ok()?;
+        u16::try_from(at).ok().map(HomeLedger)
+    }
+
+    /// The ledger at `home`.
+    pub fn ledger(&self, home: HomeLedger) -> Option<&Arc<str>> {
+        self.0.get(usize::from(home.0))
+    }
 }
 
 /// Reads a `GRAPH` name no member is keyed by as the key of the member it
@@ -300,16 +334,13 @@ impl<'a> DataSet<'a> {
             named_graph_aliases: HashMap::new(),
             explicit: true,
             name_resolver: None,
-            spans_ledgers: false,
+            ledgers: LedgerOrder::default(),
         }
     }
 
-    fn note_ledger_of(&mut self, graph: &GraphRef<'a>) {
-        let other = self
-            .default_graphs
-            .first()
-            .or_else(|| self.named_graphs.values().next());
-        self.spans_ledgers |= other.is_some_and(|g| g.ledger_id != graph.ledger_id);
+    /// The ledgers this dataset's graphs belong to.
+    pub fn ledgers(&self) -> &LedgerOrder {
+        &self.ledgers
     }
 
     /// Mark this dataset as one the query did not name: a ledger's union
@@ -342,14 +373,14 @@ impl<'a> DataSet<'a> {
 
     /// Add a default graph
     pub fn with_default_graph(mut self, graph: GraphRef<'a>) -> Self {
-        self.note_ledger_of(&graph);
+        self.ledgers.add(&graph.ledger_id);
         self.default_graphs.push(graph);
         self
     }
 
     /// Add a named graph
     pub fn with_named_graph(mut self, iri: impl Into<Arc<str>>, graph: GraphRef<'a>) -> Self {
-        self.note_ledger_of(&graph);
+        self.ledgers.add(&graph.ledger_id);
         self.named_graphs.insert(iri.into(), graph);
         self
     }
@@ -486,7 +517,7 @@ impl<'a> DataSet<'a> {
                 .map(|(iri, g)| (Arc::clone(iri), patch(g)))
                 .collect(),
             explicit: self.explicit,
-            spans_ledgers: self.spans_ledgers,
+            ledgers: self.ledgers.clone(),
             name_resolver: self.name_resolver.as_ref().map(|resolver| {
                 let resolve: Arc<ResolveGraphName<'b>> = resolver.0.clone();
                 GraphNameResolver(resolve)
@@ -545,7 +576,7 @@ impl<'a> DataSet<'a> {
     /// stamp inner results with their home ledger so the formatter decodes
     /// SIDs against the correct namespace table.
     pub fn spans_multiple_ledgers(&self) -> bool {
-        self.spans_ledgers
+        self.ledgers.0.len() > 1
     }
 
     /// The member a SERVICE naming `ledger_id` reads, chosen the same way on

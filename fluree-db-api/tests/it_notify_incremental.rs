@@ -127,6 +127,11 @@ async fn assert_cached_queries_match_fresh(
     fluree: &fluree_db_api::Fluree,
     cached: &fluree_db_api::LedgerState,
 ) {
+    // The two runs of each query must take the same lanes: their fuel is
+    // compared, and a LIMIT over tied rows keeps the rows its lane reads
+    // first. Other tests in this binary turn the process-wide fast-path kill
+    // switch on under its write side.
+    let _switch = support::FAST_PATH_SWITCH.read().await;
     let fresh = fluree
         .ledger(cached.ledger_id())
         .await

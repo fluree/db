@@ -1719,3 +1719,48 @@ async fn a_subject_can_be_expanded_from_the_source() {
     assert_eq!(answer[0]["ex:bank"]["@id"], "https://example.org/bank/1");
     assert_eq!(world.asked(), ["/balances/1", "/payees/1"]);
 }
+
+/// An IRI the source binds and the queried ledger holds nowhere is the term a
+/// VALUES or another ledger names, as it is when a ledger holds the source's
+/// triples, whether or not the queried ledger is indexed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sources_iris_meet_those_of_values_and_other_ledgers() {
+    let world = world(6).await;
+    let more = world.fluree.ledger("more:main").await.unwrap();
+    let flag = format!("<urn:z> <{PAY}flag> <https://example.org/bank/1> .");
+    world.fluree.insert_turtle(more, &flag).await.unwrap();
+    let bank = "VALUES ?b { <https://example.org/bank/1> }";
+    let flagged = "GRAPH <more:main> { ?z ex:flag ?b }";
+    let block = format!("{LOCAL} G{{ ?payee ex:bank ?b }}");
+    let mut failures = Vec::new();
+    for indexed in [false, true] {
+        if indexed {
+            world
+                .fluree
+                .reindex("payments:main", fluree_db_api::ReindexOptions::default())
+                .await
+                .expect("reindex");
+            world.fluree.disconnect_ledger("payments:main").await;
+        }
+        for (body, banks) in [
+            (format!("{block} MINUS {{ {bank} }}"), 2),
+            (format!("{block} MINUS {{ {flagged} }}"), 2),
+            (format!("{{ {block} }} UNION {{ {bank} }}"), 3),
+            (format!("{{ {block} }} UNION {{ {flagged} }}"), 3),
+        ] {
+            let query = format!("SELECT DISTINCT ?b WHERE {{ {body} }}");
+            let from = "FROM <payments:main> FROM NAMED <more:main>";
+            for source in ["payee-twin:main", "payee-api:main"] {
+                let rows = run(&world.fluree, &sparql(from, source, &query))
+                    .await
+                    .unwrap_or_else(|e| panic!("{query}: {e}"));
+                if rows.len() != banks {
+                    failures.push(format!(
+                        "{source}, indexed {indexed}: {body}\n  {rows:?}, expected {banks}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

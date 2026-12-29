@@ -292,6 +292,7 @@ impl Operator for VectorSearchOperator {
 
         let limit = self.pattern.limit.unwrap_or(10);
 
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
         #[allow(clippy::needless_range_loop)]
         for row_idx in 0..input_batch.len() {
             let row_view = input_batch.row_view(row_idx).unwrap();
@@ -349,6 +350,7 @@ impl Operator for VectorSearchOperator {
                     // since "cannot encode ⇒ cannot scan anyway".
                     Binding::Iri(hit.iri.clone())
                 };
+                let id_binding = entry.binding(id_binding);
 
                 let score_binding = Binding::lit(
                     FlakeValue::Double(hit.score),

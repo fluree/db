@@ -423,6 +423,7 @@ impl LookupOperator {
             Some(kept) => kept.iter().map(|&row| rows[row]).collect(),
             None => rows,
         };
+        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
         let columns = self
             .joined_schema
             .iter()
@@ -430,7 +431,9 @@ impl LookupOperator {
                 (Some((name, binding)), _) if name == var => Ok(vec![binding.clone(); rows.len()]),
                 (_, None) => Ok(vec![Binding::Unbound; rows.len()]),
                 (_, Some(column)) => match &running.source {
-                    Some(scoped) => scoped.crossing.leave_column(column, kept.as_deref()),
+                    Some(scoped) => {
+                        Ok(entry.column(scoped.crossing.leave_column(column, kept.as_deref())?))
+                    }
                     None => Ok(column.to_vec()),
                 },
             })

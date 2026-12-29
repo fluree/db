@@ -139,9 +139,10 @@ impl GroupByOperator {
     /// Build an output row from a group.
     ///
     /// `group_key` is the normalized key, which is the encoded form wherever
-    /// one exists. With `keys_as_bound` a key column carries the binding the
-    /// child gave the group's first row instead: an eager caller is owed
-    /// decoded bindings, and the child's are.
+    /// one exists. A key column carries the binding the child gave the group's
+    /// first row instead with `keys_as_bound` (an eager caller is owed decoded
+    /// bindings, and the child's are), and where that binding says more than
+    /// its encoded form (the ledger a subject is expanded from).
     fn build_output_row(
         schema_len: usize,
         group_key_indices: &[usize],
@@ -150,7 +151,7 @@ impl GroupByOperator {
         keys_as_bound: bool,
     ) -> Vec<Binding> {
         let mut output = Vec::with_capacity(schema_len);
-        let first_row = group_rows.first().filter(|_| keys_as_bound);
+        let first_row = group_rows.first();
 
         for col_idx in 0..schema_len {
             if group_key_indices.contains(&col_idx) {
@@ -159,9 +160,9 @@ impl GroupByOperator {
                     .iter()
                     .position(|&idx| idx == col_idx)
                     .unwrap();
-                output.push(match first_row {
-                    Some(row) => row[col_idx].clone(),
-                    None => group_key[key_pos].clone(),
+                output.push(match first_row.map(|row| &row[col_idx]) {
+                    Some(bound) if keys_as_bound || bound.outlives_encoding() => bound.clone(),
+                    _ => group_key[key_pos].clone(),
                 });
             } else {
                 // Non-grouped column - collect all values into Grouped
