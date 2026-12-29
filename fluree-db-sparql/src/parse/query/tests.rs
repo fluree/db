@@ -1907,6 +1907,18 @@ fn test_insert_data_multiple_triples() {
 }
 
 #[test]
+fn test_insert_data_blank_node_before_dot() {
+    // Issue #2435: no space is needed between a blank node label and the dot.
+    let ast = assert_parses("INSERT DATA { <urn:s> <urn:p> _:a. _:a <urn:q> \"v\" }");
+    match single_update_op(&ast) {
+        UpdateOperation::InsertData(insert) => {
+            assert_eq!(insert.data.quads.len(), 2);
+        }
+        _ => panic!("Expected INSERT DATA"),
+    }
+}
+
+#[test]
 fn test_insert_data_prefixed() {
     let ast = assert_parses("PREFIX ex: <http://example.org/> INSERT DATA { ex:s ex:p \"value\" }");
     match single_update_op(&ast) {

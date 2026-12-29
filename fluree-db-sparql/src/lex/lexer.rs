@@ -603,9 +603,11 @@ fn parse_blank_node_label(input: &mut Input<'_>) -> ModalResult<TokenKind> {
 
 /// Parse a blank node name (after `_:`).
 ///
-/// Rejects blank node labels that end with '.'.
+/// A label cannot end with '.', so trailing dots are left for the next token:
+/// `_:a.` is a label and a `Dot`, as in the Turtle lexer.
 fn parse_blank_node_name<'a>(input: &mut Input<'a>) -> ModalResult<&'a str> {
     // BLANK_NODE_LABEL ::= '_:' (PN_CHARS_U | [0-9]) ((PN_CHARS | '.')* PN_CHARS)?
+    let start = input.checkpoint();
     let result: &str = (
         take_while(1, |c: char| is_pn_chars_u(c) || c.is_ascii_digit()),
         take_while(0.., |c: char| is_pn_chars(c) || c == '.'),
@@ -613,12 +615,8 @@ fn parse_blank_node_name<'a>(input: &mut Input<'a>) -> ModalResult<&'a str> {
         .take()
         .parse_next(input)?;
 
-    // Blank node label cannot end with '.' - reject rather than silently fix
-    if result.ends_with('.') {
-        return Err(winnow::error::ErrMode::Backtrack(ContextError::new()));
-    }
-
-    Ok(result)
+    input.reset(&start);
+    Ok(input.next_slice(result.trim_end_matches('.').len()))
 }
 
 /// Parse anonymous blank node: `[]`
@@ -1131,6 +1129,20 @@ mod tests {
             vec![TokenKind::BlankNodeLabel(Arc::from("b1"))]
         );
         assert_eq!(tok("[]"), vec![TokenKind::Anon]);
+    }
+
+    #[test]
+    fn test_blank_node_trailing_dot() {
+        // A trailing dot ends the triple and is not part of the label.
+        assert_eq!(
+            tok("_:b1."),
+            vec![TokenKind::BlankNodeLabel(Arc::from("b1")), TokenKind::Dot]
+        );
+        // Interior dots stay in the label.
+        assert_eq!(
+            tok("_:a..b."),
+            vec![TokenKind::BlankNodeLabel(Arc::from("a..b")), TokenKind::Dot]
+        );
     }
 
     #[test]
