@@ -15,19 +15,16 @@
 //! elected after it already knows how long it has been unreachable.
 
 use crate::raft::{NodeId, TypeConfig};
+use fluree_raft_core::network::reaches;
 use openraft::Raft;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-/// How long one connection may take, name lookup included. A lost packet
-/// can fail one attempt; [`MIN_FAILURES`] allows for that.
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-
 /// Failed attempts it takes to call a member unreachable, however long ago
-/// the first was: this process may itself have been held up between two.
+/// the first was: a lost packet can fail one, and this process may itself
+/// have been held up between two.
 const MIN_FAILURES: u32 = 3;
 
 /// A peer's unbroken run of failed connections.
@@ -109,44 +106,9 @@ impl PeerContact {
     }
 }
 
-/// Whether a connection to `raft_addr`'s host and port succeeds. An address
-/// that cannot be parsed says nothing about its member, so it passes.
-async fn reaches(raft_addr: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(raft_addr) else {
-        return true;
-    };
-    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-        return true;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    matches!(
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await,
-        Ok(Ok(_))
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The listener's process never accepts, as one with every thread busy
-    /// would not. Its connections complete all the same.
-    #[tokio::test]
-    async fn a_member_that_accepts_nothing_is_reached_until_it_is_gone() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("http://{}/raft", listener.local_addr().unwrap());
-        for _ in 0..5 {
-            assert!(reaches(&addr).await);
-        }
-        drop(listener);
-        assert!(!reaches(&addr).await);
-    }
-
-    #[tokio::test]
-    async fn an_address_that_names_no_host_condemns_nobody() {
-        assert!(reaches("not a url").await);
-        assert!(reaches("unix:/run/fluree.sock").await);
-    }
 
     #[test]
     fn a_run_of_failures_counts_from_its_first_and_ends_on_success() {

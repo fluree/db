@@ -33,7 +33,7 @@
 
 use crate::config::FlureeRaftConfig;
 use crate::http::is_hop_by_hop;
-use crate::network::{RaftHttpClient, RaftTransportConfig};
+use crate::network::{reaches, RaftHttpClient, RaftTransportConfig};
 use crate::node::{ClusterNode, NodeId};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -56,6 +56,10 @@ use std::time::Duration;
 /// covers a 64 MiB body at modest throughput while bounding the
 /// resource footprint of a stuck leader.
 const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a request that waits on a replaced leader checks that it can
+/// still be reached.
+const LEADER_RECHECK: Duration = Duration::from_secs(1);
 
 /// Connect budget for a relayed proposal. An elapsed connect reports as a
 /// connect error, so a black-holed leader stays retryable instead of
@@ -97,6 +101,9 @@ pub trait LeaderView: Send + Sync + 'static {
     /// Every known member with its address pair, from the local
     /// membership snapshot.
     fn membership_nodes(&self) -> Vec<(NodeId, ClusterNode)>;
+
+    /// Resolves once this node knows of a leader other than `leader`.
+    async fn another_leads(&self, leader: NodeId);
 }
 
 #[async_trait]
@@ -112,6 +119,20 @@ impl<C: FlureeRaftConfig> LeaderView for Raft<C> {
             .nodes()
             .map(|(id, node)| (*id, node.clone()))
             .collect()
+    }
+
+    async fn another_leads(&self, leader: NodeId) {
+        let mut metrics = self.metrics();
+        loop {
+            let leads = metrics.borrow_and_update().current_leader;
+            if leads.is_some_and(|id| id != leader) {
+                return;
+            }
+            if metrics.changed().await.is_err() {
+                // This node's Raft has stopped, and hears of no leader.
+                return std::future::pending().await;
+            }
+        }
     }
 }
 
@@ -193,7 +214,7 @@ impl<L: LeaderView> LeaderForwarder<L> {
             .map(|(_, node)| node);
         match leader_node {
             Some(node) if is_valid_leader_url(&node.client_addr, allow_loopback) => {
-                ForwardDecision::Forward(node.client_addr)
+                ForwardDecision::Forward(leader_id, node.client_addr)
             }
             _ => ForwardDecision::UnknownLeader(leader_id),
         }
@@ -320,8 +341,8 @@ fn is_ssrf_host(host: &str, allow_loopback: bool) -> bool {
 enum ForwardDecision {
     /// This node is the leader — process locally.
     Local,
-    /// Forward to the leader at this base client URL.
-    Forward(String),
+    /// Forward to this leader, at this base client URL.
+    Forward(NodeId, String),
     /// We know the leader's id but the membership entry has no
     /// `client_addr` (or no entry for this id at all). Indicates a
     /// stale membership snapshot or a misconfigured `add_learner`
@@ -358,7 +379,7 @@ pub async fn forward_to_leader<L: LeaderView>(
 ) -> Response {
     match forwarder.decide().await {
         ForwardDecision::Local => next.run(request).await,
-        ForwardDecision::Forward(leader_url) => {
+        ForwardDecision::Forward(leader, leader_url) => {
             let hops = incoming_hop_count(request.headers());
             if hops >= MAX_FORWARD_HOPS {
                 return (
@@ -370,14 +391,19 @@ pub async fn forward_to_leader<L: LeaderView>(
                 )
                     .into_response();
             }
-            forward_request(
+            let answer = forward_request(
                 &forwarder.client,
                 &leader_url,
                 request,
                 hops + 1,
                 forwarder.max_body_bytes,
-            )
-            .await
+            );
+            tokio::select! {
+                answer = answer => answer,
+                () = leader_gone(forwarder.raft.as_ref(), leader, &leader_url) => {
+                    Err(ForwardError::LeaderGone)
+                }
+            }
             .unwrap_or_else(IntoResponse::into_response)
         }
         ForwardDecision::UnknownLeader(id) => (
@@ -393,6 +419,19 @@ pub async fn forward_to_leader<L: LeaderView>(
             "no leader currently elected; retry shortly",
         )
             .into_response(),
+    }
+}
+
+/// Resolves once the leader a request was relayed to has been replaced and
+/// cannot be reached. A host that goes down, or whose network does, closes no
+/// connection, so without this the request waits out
+/// [`FORWARD_REQUEST_TIMEOUT`] for an answer that cannot come. A leader that
+/// was only replaced still answers what it has in hand, a long transaction
+/// say, and is waited for.
+async fn leader_gone(cluster: &impl LeaderView, leader: NodeId, leader_url: &str) {
+    cluster.another_leads(leader).await;
+    while reaches(leader_url).await {
+        tokio::time::sleep(LEADER_RECHECK).await;
     }
 }
 
@@ -425,6 +464,11 @@ enum ForwardError {
     Send(reqwest::Error),
     #[error("forwarded request to leader timed out after {seconds}s", seconds = FORWARD_REQUEST_TIMEOUT.as_secs())]
     Timeout,
+    #[error(
+        "the leader this request was forwarded to is gone and another has been \
+         elected; the request may have run, so retry it under the same idempotency key"
+    )]
+    LeaderGone,
     #[error("reading forwarded response from leader: {0}")]
     ReadResponse(reqwest::Error),
     #[error("building forwarded response: {0}")]
@@ -444,6 +488,7 @@ impl IntoResponse for ForwardError {
             // would read as infrastructure failure and invite
             // retries of a request that can never succeed.
             ForwardError::BodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ForwardError::LeaderGone => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_GATEWAY,
         };
         (status, self.to_string()).into_response()
@@ -737,6 +782,7 @@ mod tests {
     struct StubView {
         leader: Option<NodeId>,
         nodes: Vec<(NodeId, ClusterNode)>,
+        replaced: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -746,6 +792,9 @@ mod tests {
         }
         fn membership_nodes(&self) -> Vec<(NodeId, ClusterNode)> {
             self.nodes.clone()
+        }
+        async fn another_leads(&self, _: NodeId) {
+            self.replaced.notified().await;
         }
     }
 
@@ -757,6 +806,7 @@ mod tests {
                 .iter()
                 .map(|(id, addr)| (*id, ClusterNode::new(format!("{addr}/raft"), *addr)))
                 .collect(),
+            replaced: tokio::sync::Notify::new(),
         };
         LeaderForwarder::new(
             Arc::new(view),
@@ -764,6 +814,46 @@ mod tests {
             crate::network::build_client(&crate::network::HttpClientConfig::default())
                 .expect("client builds"),
         )
+    }
+
+    /// The leader takes the request and never answers. Its open connection
+    /// says nothing when it goes, as when its host loses power.
+    #[tokio::test]
+    async fn a_request_waits_for_a_replaced_leader_only_while_it_can_be_reached() {
+        let leader = axum::Router::new().route(
+            "/write",
+            axum::routing::post(std::future::pending::<String>),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Stopped, it refuses new connections and keeps the ones it has.
+        let server = tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+
+        let forwarder = Arc::new(forwarder(Some(2), &[(1, "http://127.0.0.1:1"), (2, &url)]));
+        let follower = axum::Router::new()
+            .route("/write", axum::routing::post(|| async { "served here" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&forwarder),
+                forward_to_leader::<StubView>,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, follower).await.unwrap() });
+        let mut answer = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let answer = client.post(format!("http://{addr}/write")).send().await;
+            answer.unwrap().status().as_u16()
+        });
+        let mut waits = async |time| tokio::time::timeout(time, &mut answer).await;
+
+        assert!(waits(Duration::from_millis(300)).await.is_err());
+        forwarder.raft.replaced.notify_one();
+        let recheck = LEADER_RECHECK + Duration::from_millis(500);
+        assert!(waits(recheck).await.is_err(), "it could still answer");
+
+        server.abort();
+        let answered = waits(LEADER_RECHECK * 3).await;
+        assert_eq!(answered.expect("nothing is left to wait for").unwrap(), 503);
     }
 
     #[tokio::test]
@@ -785,7 +875,7 @@ mod tests {
             &[(1, "http://10.0.0.1:8080"), (2, "http://10.0.0.2:8080")],
         );
         match f.decide().await {
-            ForwardDecision::Forward(url) => assert_eq!(url, "http://10.0.0.2:8080"),
+            ForwardDecision::Forward(_, url) => assert_eq!(url, "http://10.0.0.2:8080"),
             other => panic!("expected Forward, got {other:?}"),
         }
     }
@@ -824,7 +914,7 @@ mod tests {
             &[(1, "http://127.0.0.1:8080"), (2, "http://127.0.0.1:8081")],
         );
         match f.decide().await {
-            ForwardDecision::Forward(url) => assert_eq!(url, "http://127.0.0.1:8081"),
+            ForwardDecision::Forward(_, url) => assert_eq!(url, "http://127.0.0.1:8081"),
             other => panic!("expected Forward, got {other:?}"),
         }
     }
