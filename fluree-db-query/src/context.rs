@@ -2399,20 +2399,23 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
-    /// Whether `iri` names a graph the caller loaded as one read from a
-    /// snapshot: a dataset member (or member alias) no provider reads
-    /// ([`GraphRef::may_be_mapped`]), or, with no dataset, a native primary's
-    /// default graph by its own address.
-    /// Such a graph is never asked about as a graph source.
+    /// Whether `iri` names a graph read from a snapshot: one the ledger of a
+    /// query with no dataset registers, a dataset member (or member alias) no
+    /// provider reads ([`GraphRef::may_be_mapped`]), or, with no dataset, a
+    /// native primary's default graph by its own address.
+    /// Such a graph is never asked about as a graph source, even when its IRI
+    /// spells one's address.
     pub fn graph_is_native(&self, iri: &str) -> bool {
-        match self.dataset {
-            Some(ds) => ds
-                .named_graph(iri)
-                .is_some_and(|graph| !graph.may_be_mapped()),
-            None => {
-                self.primary_kind == MemberKind::Native && self.single_db_names_default_graph(iri)
+        self.single_db_user_graph_id(iri).is_some()
+            || match self.dataset {
+                Some(ds) => ds
+                    .named_graph(iri)
+                    .is_some_and(|graph| !graph.may_be_mapped()),
+                None => {
+                    self.primary_kind == MemberKind::Native
+                        && self.single_db_names_default_graph(iri)
+                }
             }
-        }
     }
 
     /// The id a graph source's readers ask the provider with for the graph

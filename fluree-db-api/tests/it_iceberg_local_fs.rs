@@ -2151,6 +2151,74 @@ async fn an_alias_means_its_member_whatever_else_has_the_name() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A graph the ledger registers is the ledger's, also when a graph source has
+/// its IRI for an address. A count over it is folded only for a source, so it
+/// counts the graph's rows as a plain query reads them; it was refused as a
+/// source outside the dataset.
+#[tokio::test]
+async fn a_count_over_a_ledgers_own_graph_reads_it_beside_a_source_of_that_name() {
+    const NATIVE: &str = "own-crm:main";
+    const SHARED: &str = "shared:main";
+    allow_fixture_roots();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = fluree.create_ledger(NATIVE).await.expect("ledger");
+    fluree
+        .stage_owned(ledger)
+        .upsert_turtle(&format!(
+            "@prefix ex: <http://example.org/> .\n\
+             GRAPH <{SHARED}> {{ ex:a ex:name \"one\" . ex:b ex:name \"two\" . }}"
+        ))
+        .execute()
+        .await
+        .expect("insert into the named graph");
+    fluree
+        .create_r2rml_graph_source(
+            R2rmlCreateConfig::new_direct("shared", table_location(), PEOPLE_R2RML)
+                .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("create graph source");
+
+    let view = fluree.db(NATIVE).await.expect("view");
+    let scope = format!("GRAPH <{SHARED}> {{ ?s <http://example.org/name> ?name }}");
+    for clause in [String::new(), format!("FROM NAMED <{SHARED}>")] {
+        let rows = fluree
+            .query(
+                &view,
+                format!("SELECT ?name {clause} WHERE {{ {scope} }}").as_str(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("rows {clause}: {e}"));
+        assert_eq!(rows.row_count(), 2, "rows {clause}");
+    }
+    for (label, query, expected) in [
+        (
+            "COUNT(*)",
+            format!("SELECT (COUNT(*) AS ?n) WHERE {{ {scope} }}"),
+            vec!["2"],
+        ),
+        (
+            "grouped COUNT",
+            format!("SELECT ?name (COUNT(?s) AS ?n) WHERE {{ {scope} }} GROUP BY ?name"),
+            vec!["1", "1"],
+        ),
+    ] {
+        let answer = fluree
+            .query(&view, query.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"))
+            .to_sparql_json(&view.snapshot)
+            .expect("format");
+        let counts: Vec<&str> = answer["results"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .filter_map(|b| b["n"]["value"].as_str())
+            .collect();
+        assert_eq!(counts, expected, "{label}: {answer}");
+    }
+}
+
 /// Every spelling of a graph source's address that a dataset accepts reads
 /// the source: the member is read by its own identity (the source and the
 /// time it was loaded at), not by re-reading its name. A `urn:fluree:` name

@@ -780,7 +780,7 @@ async fn a_block_that_may_miss_its_subjects_is_refused_first() {
     .replace("FROM NAMED <payee-api:main>", "FROM NAMED <more:main>");
     let error = refused(&world, "no from named", &unnamed).await;
     assert!(
-        error.contains("Add it with FROM NAMED <payee-api:main>"),
+        error.contains("SPARQL: FROM NAMED <payee-api:main>"),
         "{error}"
     );
 

@@ -341,30 +341,22 @@ pub(crate) async fn source_capabilities(
     ctx: &ExecutionContext<'_>,
     iri: &Arc<str>,
 ) -> Result<Option<PushdownCapabilities>> {
-    match ctx.explicit_dataset() {
-        // Dataset mode reaches the lane: a `FROM <sql-source>` query builds a
-        // dataset in which the source is a named graph, and the lane serves it.
-        // The membership test is also what keeps a non-member name from
-        // reaching the capability lookup below (a nameservice round trip), so
-        // this is already the cheap order — it returns before the lookup for
-        // exactly the names the lane could not serve.
-        Some(ds) => {
-            if !ds.has_named_graph(iri) {
-                return Ok(None);
-            }
-        }
-        None => {
-            // A ledger's own named graph is never a source. The source's
-            // own id can equal the view's ledger id (a `query_from` on the
-            // source), so that is not excluded; the capability check below
-            // decides.
-            if ctx.single_db_user_graph_id(iri).is_some() {
-                return Ok(None);
-            }
-        }
+    // Dataset mode reaches the lane: a `FROM <sql-source>` query builds a
+    // dataset in which the source is a named graph, and the lane serves it.
+    // The membership test is also what keeps a non-member name from reaching
+    // the capability lookup below (a nameservice round trip), so this is
+    // already the cheap order — it returns before the lookup for exactly the
+    // names the lane could not serve.
+    if ctx
+        .explicit_dataset()
+        .is_some_and(|ds| !ds.has_named_graph(iri))
+    {
+        return Ok(None);
     }
-    // A graph the caller loaded as a ledger graph is never a source, so the
-    // lane declines it without a capability lookup.
+    // A graph the caller loaded as a ledger graph, or one the ledger registers,
+    // is never a source, so the lane declines it without a capability lookup.
+    // The source's own id can equal the view's ledger id (a `query_from` on the
+    // source); that is not excluded, and the capability check below decides.
     if ctx.graph_is_native(iri) {
         return Ok(None);
     }

@@ -322,10 +322,7 @@ impl Sources {
                         continue;
                     };
                     if matches!(provider.lookup_source(id.as_str()).await, Ok(Some(_))) {
-                        return Err(QueryError::InvalidQuery(format!(
-                            "GRAPH <{name}> names a graph source that is not in the query's \
-                             dataset. Add it with FROM NAMED <{name}> (JSON-LD: \"fromNamed\")"
-                        )));
+                        return Err(crate::r2rml::policy::outside_dataset(name));
                     }
                 }
             }

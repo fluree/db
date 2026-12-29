@@ -657,9 +657,7 @@ impl GraphOperator {
         // ledger_id.
         let is_r2rml_gs = if ctx.r2rml_graph_ids.contains(graph_iri.as_ref()) {
             true
-        } else if ctx.single_db_user_graph_id(&graph_iri).is_some()
-            || ctx.graph_is_native(&graph_iri)
-        {
+        } else if ctx.graph_is_native(&graph_iri) {
             // A registered graph, or a graph loaded as a ledger graph: never
             // R2RML, so skip the per-graph probe.
             false

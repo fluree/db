@@ -3178,7 +3178,8 @@ impl FusedR2rmlAggregateOperator {
         // Only a graph that is an R2RML source has a mapping to load; for one
         // that is (the precomputed set or a probe says so), a failed load fails
         // the query instead of reading the source through the native fallback.
-        // A graph loaded as a ledger graph is never probed.
+        // A graph loaded as a ledger graph, or one the ledger registers, is
+        // never probed.
         // The source is read by its own id, whatever name the graph scope
         // gave it (`ExecutionContext::source_id_for`).
         let source = ctx.source_id_for(&self.graph_iri);
