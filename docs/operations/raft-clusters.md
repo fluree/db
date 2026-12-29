@@ -356,7 +356,7 @@ until then it answers `503`, and the client retries.
 
 ## Backup and restore
 
-`fluree backup` backs up a running cluster into a repository and restores a new cluster from it. The repository can be a folder or an S3 location, and its storage does not have to match the cluster's. See [`fluree backup`](../cli/backup.md) for every option and for what a backup holds.
+`fluree backup` backs up a running cluster into a repository and restores a new cluster from it. The repository can be a folder or an S3 location, and its storage does not have to match the cluster's. See [`fluree backup`](../cli/backup.md) for every option and for what a backup holds, and [Planning backup and recovery](backup-and-recovery.md) for how long backups and restores take and how often to run them.
 
 ### How a backup stays consistent without pausing the cluster
 

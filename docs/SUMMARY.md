@@ -280,6 +280,7 @@
 
 - [Operations](operations/README.md)
   - [Scaling and resilience architecture](operations/scaling-and-resilience.md)
+  - [Planning backup and recovery](operations/backup-and-recovery.md)
   - [Configuration](operations/configuration.md)
   - [Upgrading from 4.2 and earlier](operations/upgrading-from-4.2.md)
   - [Running with Docker](operations/docker.md)
