@@ -9,6 +9,7 @@ description = "Ontology and catalog tools for document extraction: check what an
 [dependencies]
 fluree-graph-ir = { path = "../fluree-graph-ir" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
+fluree-graph-rdfxml = { path = "../fluree-graph-rdfxml" }
 fluree-graph-json-ld = { path = "../fluree-graph-json-ld" }
 fluree-graph-format = { path = "../fluree-graph-format" }
 serde = { workspace = true }

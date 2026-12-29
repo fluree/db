@@ -677,3 +677,145 @@ async fn every_get_labels_list_cells_alike() {
     }
     assert_eq!(bodies.len(), 1, "{bodies:#?}");
 }
+
+const RDF_XML: Option<&str> = Some("application/rdf+xml");
+
+fn rdf_xml(body: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n\
+         \x20        xmlns:ex=\"http://example.org/\">\n{body}\n</rdf:RDF>\n"
+    )
+}
+
+fn named_value(subject: &str, value: &str) -> String {
+    rdf_xml(&format!(
+        "<rdf:Description rdf:about=\"http://example.org/{subject}\">\
+         <ex:name>{value}</ex:name></rdf:Description>"
+    ))
+}
+
+/// An `application/rdf+xml` body writes on every route a Turtle body does
+/// (insert and upsert, by path and by `?ledger=`, `/sync`, Graph Store `PUT`
+/// and `POST`), and a malformed one is a 400 naming the line it failed on.
+#[tokio::test]
+async fn rdf_xml_writes_on_every_rdf_route() {
+    let (_tmp, app) = seeded_app().await;
+    let nt = |uri: String| {
+        let app = app.clone();
+        async move {
+            let (status, body) =
+                send(&app, "GET", &uri, None, "", Some("application/n-triples")).await;
+            assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+            body
+        }
+    };
+    let name = |subject: &str, value: &str| {
+        format!("<http://example.org/{subject}> <http://example.org/name> \"{value}\" .")
+    };
+
+    // Insert, with a collection, which arrives as a list.
+    let listed = rdf_xml(
+        "<rdf:Description rdf:about=\"http://example.org/x\">\
+           <ex:name>X1</ex:name>\
+           <ex:tags rdf:parseType=\"Collection\">\
+             <rdf:Description rdf:about=\"http://example.org/t1\"/>\
+             <rdf:Description rdf:about=\"http://example.org/t2\"/>\
+           </ex:tags>\
+         </rdf:Description>",
+    );
+    let insert = format!("/v1/fluree/insert/{LEDGER}");
+    let (status, body) = send(&app, "POST", &insert, RDF_XML, &listed, None).await;
+    assert_eq!(status, StatusCode::OK, "insert: {body}");
+    let (status, json) = send(&app, "GET", &default_graph(), None, "", JSON_LD).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json.contains("@list"), "the collection is a list: {json}");
+    assert!(nt(default_graph()).await.contains(&name("x", "X1")));
+
+    // Upsert replaces the value.
+    let upsert = format!("/v1/fluree/upsert/{LEDGER}");
+    let (status, body) = send(
+        &app,
+        "POST",
+        &upsert,
+        RDF_XML,
+        &named_value("x", "X2"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "upsert: {body}");
+    let default = nt(default_graph()).await;
+    assert!(default.contains(&name("x", "X2")), "{default}");
+    assert!(!default.contains(&name("x", "X1")), "{default}");
+
+    // The connection-scoped route takes the ledger from `?ledger=`.
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/fluree/insert?ledger={LEDGER}"),
+        RDF_XML,
+        &named_value("y", "Y"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "insert ?ledger=: {body}");
+    assert!(nt(default_graph()).await.contains(&name("y", "Y")));
+
+    // Sync makes the graph exactly the document.
+    let sync = format!(
+        "/v1/fluree/sync/{LEDGER}?graph={}",
+        urlencoding::encode(TOOLS)
+    );
+    for value in ["Z1", "Z2"] {
+        let (status, body) =
+            send(&app, "POST", &sync, RDF_XML, &named_value("z", value), None).await;
+        assert_eq!(status, StatusCode::OK, "sync {value}: {body}");
+    }
+    assert_eq!(nt(named(TOOLS)).await.trim(), name("z", "Z2"));
+
+    // Graph Store PUT replaces a graph; POST adds to it.
+    let (status, body) = send(
+        &app,
+        "PUT",
+        &named(OTHER),
+        RDF_XML,
+        &named_value("w", "W"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT: {body}");
+    let (status, body) = send(
+        &app,
+        "POST",
+        &named(OTHER),
+        RDF_XML,
+        &named_value("v", "V"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "POST: {body}");
+    let other = nt(named(OTHER)).await;
+    assert!(!other.contains("Zed"), "PUT replaced the seed: {other}");
+    assert!(
+        other.contains(&name("w", "W")) && other.contains(&name("v", "V")),
+        "{other}"
+    );
+
+    // A malformed document names its line; the update route takes no RDF.
+    let malformed =
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\n<oops></rdf:RDF>";
+    let (status, body) = send(&app, "POST", &insert, RDF_XML, malformed, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("RDF/XML syntax error at line 3"), "{body}");
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/fluree/update/{LEDGER}"),
+        RDF_XML,
+        &named_value("u", "U"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("RDF/XML"), "{body}");
+}

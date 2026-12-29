@@ -32,9 +32,11 @@ fluree ontology <COMMAND>
 | `check` | Report what an HTTP reader will and won't read of an ontology (and catalog) |
 | `from` | Write an ontology in the shape extraction models read well: from tables (CSV, a workbook, SQL DDL), a semantic layer (Snowflake, Genie, dbt, Apache Ossie), a Neo4j schema, or RDF, optionally sliced |
 
-Ontologies are read as Turtle (`.ttl`) or JSON-LD (`.jsonld`, `.json`); `-`
-reads stdin, and `--input-format turtle|jsonld` says which when the extension
-doesn't. TriG is not read yet: pass the ontology as Turtle, or a saved request
+Ontologies are read as Turtle (`.ttl`, or `.nt`), JSON-LD (`.jsonld`,
+`.json`) or RDF/XML (`.rdf`, `.owl`); `-` reads stdin, and
+`--input-format turtle|jsonld|rdfxml` says which when the extension doesn't.
+With neither, the text is sniffed as the data commands sniff it (an XML
+document is RDF/XML, JSON is JSON-LD, anything else Turtle). TriG is not read yet: pass the ontology as Turtle, or a saved request
 as JSON-LD. `from` also reads tables (`.csv`/`.tsv`, `.xlsx`, `.sql`) and
 semantic layers: a Snowflake semantic view (`.yaml`), a Databricks Genie
 export (`.json`), a dbt project (its `.yml` files or its directory) and an
@@ -171,7 +173,7 @@ estimate from character counts, good to about a tenth.
 | `--seed <CLASSES>` | Check the slice these classes reach instead (see [Slicing](#slicing)) |
 | `--depth <N>` | Steps `--seed` follows (default: 1) |
 | `--json` | Emit the report as JSON |
-| `--input-format <FORMAT>` | `turtle` or `jsonld`, when the extension doesn't say |
+| `--input-format <FORMAT>` | `turtle`, `jsonld` or `rdfxml`, when the extension doesn't say |
 
 Exits 1 when a request would be refused, 0 otherwise (adaptations and advice
 don't fail it).
@@ -260,7 +262,7 @@ Finding codes: `no-ontology`, `no-class`, `no-label`, `owl-machinery`, `catalog-
 
 ```bash
 fluree ontology from <FILE> [--base <IRI>] [--enum-max <N>] [--catalog-out <FILE>] [--comments <FILE>] [--format turtle|jsonld] [-o <FILE>]
-fluree ontology from <FILE.ttl|.jsonld> [--seed <CLASSES>] [--depth <N>] [--format turtle|jsonld] [-o <FILE>]
+fluree ontology from <FILE.ttl|.jsonld|.owl> [--seed <CLASSES>] [--depth <N>] [--format turtle|jsonld] [-o <FILE>]
 ```
 
 The ontology goes to stdout, or to the file `-o` names; a summary of what was
@@ -441,7 +443,7 @@ not an empty ontology.
 | `--enum-max <N>` | Most distinct values an enumerated column may have, for CSV and workbooks (default: 12; 0 never enumerates) |
 | `--catalog-out <FILE>` | Write enumerated columns' records here instead of with the ontology |
 | `--comments <FILE>` | Unity Catalog comments for a Genie export (JSON) |
-| `--input-format <FORMAT>` | `turtle`, `jsonld`, `csv`, `xlsx`, `sql`, `snowflake`, `genie`, `dbt`, `ossie` or `neo4j`, when the extension or contents don't say |
+| `--input-format <FORMAT>` | `turtle`, `jsonld`, `rdfxml`, `csv`, `xlsx`, `sql`, `snowflake`, `genie`, `dbt`, `ossie` or `neo4j`, when the extension or contents don't say |
 | `--format <FORMAT>` | `turtle` (default) or `jsonld` |
 | `-o, --output <FILE>` | Write to this file instead of stdout |
 
@@ -494,7 +496,7 @@ for the hire desk). `check` lists the terms without one.
 
 ### From RDF
 
-An RDF ontology (Turtle or JSON-LD) is written back with what an HTTP reader
+An RDF ontology (Turtle, JSON-LD or RDF/XML) is written back with what an HTTP reader
 reads made explicit:
 
 - SKOS labels and definitions moved into `rdfs:label` and `rdfs:comment` (the
@@ -528,7 +530,7 @@ file are kept, and one with an `rdfs:label` but no SKOS label gets it as
 | `--depth <N>` | Steps `--seed` follows (default: 1) |
 | `--format <FORMAT>` | `turtle` (default) or `jsonld` |
 | `-o, --output <FILE>` | Write to this file instead of stdout |
-| `--input-format <FORMAT>` | `turtle` or `jsonld`, when the extension doesn't say |
+| `--input-format <FORMAT>` | `turtle`, `jsonld` or `rdfxml`, when the extension doesn't say |
 
 ```bash
 fluree ontology from fibo-module.ttl > ontology.ttl

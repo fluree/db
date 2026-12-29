@@ -43,6 +43,10 @@ pub enum TransactError {
     #[error("Turtle parse error: {0}")]
     Turtle(#[from] fluree_graph_turtle::TurtleError),
 
+    /// RDF/XML that does not parse; the error names the line and column.
+    #[error("{0}")]
+    RdfXml(#[from] fluree_graph_rdfxml::RdfXmlError),
+
     /// A graph-scoped write (graph sync, graph insert) whose RDF body puts
     /// statements outside the one graph the request names: a block for
     /// another graph, or the target's statements both in blocks and as

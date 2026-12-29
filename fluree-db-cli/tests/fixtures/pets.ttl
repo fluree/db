@@ -1,0 +1,8 @@
+@prefix ex: <http://example.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:Pet a owl:Class ; rdfs:label "Pet"@en ; owl:unionOf ( ex:Cat ex:Dog ex:Bird ) .
+ex:Cat a owl:Class ; rdfs:label "Cat"@en .
+ex:age a owl:DatatypeProperty ; rdfs:range xsd:integer .
+ex:tom a ex:Cat ; ex:age 3 ; ex:name "Tom" .

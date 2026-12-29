@@ -256,7 +256,8 @@ fn body_kind_tag(kind: BodyKind) -> &'static str {
         | BodyKind::TrigUpsert
         | BodyKind::Sparql
         | BodyKind::Cypher
-        | BodyKind::Retention => "transact",
+        | BodyKind::Retention
+        | BodyKind::RdfDocument => "transact",
         BodyKind::Pushed => "push",
         BodyKind::Revert => "revert",
         BodyKind::Merge => "merge",

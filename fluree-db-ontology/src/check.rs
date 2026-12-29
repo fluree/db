@@ -672,7 +672,7 @@ pub fn thousands(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::read::{parse, RdfFormat};
+    use crate::read::{parse, Syntax};
 
     const PREFIXES: &str = r"@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -682,7 +682,7 @@ mod tests {
         ";
 
     fn report(ttl: &str) -> Report {
-        let parsed = parse(&format!("{PREFIXES}{ttl}"), RdfFormat::Turtle, None).unwrap();
+        let parsed = parse(&format!("{PREFIXES}{ttl}"), Syntax::Turtle, None).unwrap();
         check(&parsed, &CheckOptions::default()).unwrap()
     }
 

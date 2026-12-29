@@ -14,7 +14,7 @@ fluree sync [LEDGER] [DATA] [--graph <IRI>] [OPTIONS]
 | Arguments | Behavior |
 |-----------|----------|
 | (none) | Active ledger; provide data via `-e`, `-f`, or stdin |
-| `<arg>` | Auto-detected: if it looks like data (JSON, Turtle), uses it inline with the active ledger; if it's an existing file, reads from it; otherwise treats it as a ledger name |
+| `<arg>` | Auto-detected: if it looks like data (JSON, Turtle, RDF/XML), uses it inline with the active ledger; if it's an existing file, reads from it; if it holds whitespace, it is inline data (no ledger name does); otherwise it is a ledger name |
 | `<ledger> <data>` | Specified ledger + inline data |
 
 ## Options
@@ -23,9 +23,9 @@ fluree sync [LEDGER] [DATA] [--graph <IRI>] [OPTIONS]
 |--------|-------------|
 | `-g, --graph <IRI>` | Target named graph IRI — the sync scope. The payload never widens or narrows it. Omit it to sync the default graph. |
 | `-l, --ledger <LEDGER>` | Ledger name (defaults to active ledger) |
-| `-e, --expr <EXPR>` | Inline data expression (Turtle, TriG or JSON-LD) |
+| `-e, --expr <EXPR>` | Inline data expression (Turtle, TriG, JSON-LD or RDF/XML) |
 | `-f, --file <FILE>` | Read data from a file |
-| `--format <FORMAT>` | Data format: `turtle` (`nt` for N-Triples), `trig` or `jsonld` (auto-detected if omitted) |
+| `--format <FORMAT>` | Data format: `turtle` (`ttl`), `ntriples` (`nt`), `trig`, `jsonld` or `rdfxml` (`rdf`, `owl`); auto-detected if omitted |
 | `--dry-run` | Compute and report the delta (asserted / retracted counts) without committing |
 | `--allow-empty` | Allow an empty payload, which clears the graph (off by default so a truncated export cannot silently wipe it) |
 | `--json` | Emit the report as JSON — the same shape as the server's dry-run response — instead of a sentence |
@@ -52,6 +52,19 @@ others 415. For that server the CLI converts the Turtle to JSON-LD, sends
 it again, and prints a warning. The conversion loses collection order and
 refuses some IRI schemes (`tag:`, `kb:`), so upgrading the server is the
 better fix.
+
+RDF/XML (a `.rdf` or `.owl` file, `--format rdfxml`, or a body that opens
+like an XML document) is sent as written too, as `application/rdf+xml`;
+it holds the default graph only, and a collection is stored as a list, as
+Turtle's `( … )` is. With `--remote`, a server that predates RDF/XML
+refuses that media type; for that server the CLI converts the RDF/XML to
+Turtle, which holds the same graph, sends that, and prints a notice. A
+server too old for Turtle on `/sync` then gets the JSON-LD conversion
+above.
+
+```bash
+fluree sync mydb --graph http://example.org/graphs/ontology -f ontology.owl
+```
 
 TriG is sent as TriG. It is recognized by a `.trig` name or
 `--format trig`, and also when a body read as Turtle turns out to hold

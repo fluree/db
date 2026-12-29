@@ -173,7 +173,7 @@ async fn write_on_every_path(
             .stage_owned(fluree.ledger(id).await.unwrap())
             .insert_graph_payload(
                 GraphSel::Graph(format!("{EX}g-insert")),
-                GraphPayload::Rdf(&triple),
+                GraphPayload::turtle(&triple),
             )
             .execute()
             .await
@@ -186,7 +186,7 @@ async fn write_on_every_path(
             .stage_owned(fluree.ledger(id).await.unwrap())
             .sync_graph_payload(
                 GraphSel::Graph(format!("{EX}g-sync")),
-                GraphPayload::Rdf(&triple),
+                GraphPayload::turtle(&triple),
                 false,
             )
             .execute()

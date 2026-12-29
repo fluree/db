@@ -48,6 +48,11 @@ pub(crate) fn validate<'py>(
         "jsonld" => ShapesSource::InlineJsonLd(to_jsonld(
             shapes.ok_or_else(|| invalid_request("shapes are missing"))?,
         )?),
+        "rdfxml" => {
+            return Err(invalid_request(
+                "inline shapes are Turtle or JSON-LD; RDF/XML shapes are inserted into a graph and named with shapes_graph=",
+            ))
+        }
         other => return Err(invalid_request(format!("unknown shapes source {other:?}"))),
     };
     check_max_fuel(args.max_fuel)?;

@@ -54,7 +54,7 @@ pub use jsonld::{
 pub use nquads::nquads_to_trig;
 pub use rdf_text::{
     has_graph_blocks, parse_rdf_text, parse_rdf_text_txn, parse_trig_txn, ContentIdentity,
-    Placement, RdfText, RdfTextSummary,
+    Placement, RdfInput, RdfSyntax, RdfText, RdfTextSummary,
 };
 pub use trig_meta::{
     might_contain_graph_block, parse_trig_phase1, resolve_trig_meta, NamedGraphBlock, RawObject,

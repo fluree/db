@@ -40,4 +40,4 @@ pub mod words;
 pub mod write;
 
 pub use check::{check, CheckOptions, Finding, Report};
-pub use read::{parse, Parsed, Quad, RdfFormat, ReadError};
+pub use read::{parse, Parsed, Quad, ReadError, Syntax};

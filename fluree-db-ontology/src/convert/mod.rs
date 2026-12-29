@@ -62,10 +62,15 @@ pub fn is_jsonld(doc: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether a YAML-or-JSON document is JSON: it opens with `{` or `[`.
+pub(crate) fn opens_as_json(text: &str) -> bool {
+    matches!(text.trim_start().chars().next(), Some('{' | '['))
+}
+
 /// A YAML or JSON document as untyped values, for telling sources apart by
 /// their keys (converters read their fields typed: `from_yaml`).
 pub fn parse_document(text: &str) -> Result<serde_json::Value, String> {
-    if crate::read::RdfFormat::sniff(text) == crate::read::RdfFormat::JsonLd {
+    if opens_as_json(text) {
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))
     } else {
         from_yaml(text).map_err(|e| format!("invalid YAML: {e}"))

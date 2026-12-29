@@ -1605,19 +1605,20 @@ impl crate::Fluree {
             .await
     }
 
-    /// [`Self::sync_named_graph_with`] for Turtle, N-Triples or TriG text
-    /// (see [`GraphPayload::Rdf`] for how a TriG body names the graph).
+    /// [`Self::sync_named_graph_with`] for RDF text: Turtle, N-Triples or
+    /// TriG, or RDF/XML (see [`GraphPayload::Rdf`] for how a TriG body names
+    /// the graph).
     pub async fn sync_named_graph_rdf_with(
         &self,
         ledger_id: &str,
         graph_iri: &str,
-        text: &str,
+        input: fluree_db_transact::RdfInput<'_>,
         opts: SyncGraphOpts,
         txn_opts: fluree_db_transact::TxnOpts,
         policy: Option<crate::PolicyContext>,
     ) -> Result<SyncGraphReport> {
         let graph = GraphSel::Graph(graph_iri.to_string());
-        let payload = GraphPayload::Rdf(text);
+        let payload = GraphPayload::Rdf(input);
         self.sync_graph_with(ledger_id, &graph, payload, opts, txn_opts, policy)
             .await
     }

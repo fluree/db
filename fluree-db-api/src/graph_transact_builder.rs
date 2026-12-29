@@ -13,7 +13,7 @@ use crate::tx_builder::{Staged, TransactCore, TransactOperation};
 use crate::view::GraphDb;
 use crate::{ApiError, Fluree, PolicyContext, Result, Tracker, TrackingOptions, TransactResultRef};
 use fluree_db_ledger::IndexConfig;
-use fluree_db_transact::{CommitOpts, Txn, TxnOpts};
+use fluree_db_transact::{CommitOpts, RdfInput, Txn, TxnOpts};
 
 // ============================================================================
 // GraphTransactBuilder
@@ -76,18 +76,28 @@ impl<'a, 'g> GraphTransactBuilder<'a, 'g> {
         self
     }
 
-    /// Set the operation to insert Turtle data.
-    pub fn insert_turtle(mut self, turtle: &'g str) -> Self {
-        self.core
-            .set_operation(TransactOperation::InsertTurtle(turtle));
+    /// Set the operation to insert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn insert_rdf(mut self, input: RdfInput<'g>) -> Self {
+        self.core.set_operation(TransactOperation::InsertRdf(input));
         self
     }
 
-    /// Set the operation to upsert Turtle data.
-    pub fn upsert_turtle(mut self, turtle: &'g str) -> Self {
-        self.core
-            .set_operation(TransactOperation::UpsertTurtle(turtle));
+    /// Set the operation to upsert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn upsert_rdf(mut self, input: RdfInput<'g>) -> Self {
+        self.core.set_operation(TransactOperation::UpsertRdf(input));
         self
+    }
+
+    /// Set the operation to insert Turtle data.
+    pub fn insert_turtle(self, turtle: &'g str) -> Self {
+        self.insert_rdf(RdfInput::turtle(turtle))
+    }
+
+    /// Set the operation to upsert Turtle data.
+    pub fn upsert_turtle(self, turtle: &'g str) -> Self {
+        self.upsert_rdf(RdfInput::turtle(turtle))
     }
 
     /// Set the operation to a SPARQL UPDATE.
