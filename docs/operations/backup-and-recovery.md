@@ -4,16 +4,16 @@ Use this page to decide how to run Fluree in production: how many machines, in h
 
 ## What protects you from what
 
-| What goes wrong | What brings it back | Writes stop for | What is lost |
+| What happens | How you recover | Effect on writes | Data lost |
 | --- | --- | --- | --- |
-| One node of a [three-zone cluster](#a-cluster-across-three-zones), or its whole zone | The other two nodes | 2–5 seconds | Nothing |
-| A planned restart or upgrade | The same, one node at a time | Under a second for a follower, 4 seconds for the leader | Nothing |
-| A mistaken write or delete | [Time travel](../concepts/time-travel.md): the earlier state can still be queried | Not at all | Nothing |
-| A ledger dropped with `--hard` | A restore into a separate cluster | Not at all for other ledgers | That ledger's writes since the last backup |
-| Every node, or the bucket | A restore into a new cluster | [As long as the restore takes](#how-long-a-backup-and-a-restore-take) | Writes since the last backup |
-| The whole region | The same, from a repository in another region | The same, and longer across regions | Writes since the last backup |
+| One node of a [three-zone cluster](#a-cluster-across-three-zones) fails, or its whole zone does | The other two nodes take over by themselves | Writes pause for 2–5 seconds | None |
+| You restart or upgrade a cluster, one node at a time | The other two nodes take over by themselves | Writes pause for under a second when a follower restarts, and for about 4 seconds when the leader does | None |
+| A person or an application changes or deletes the wrong data | Undo the commit with [`fluree branch revert`](../cli/branch.md#fluree-branch-revert), or look up the earlier data with [time travel](../concepts/time-travel.md) | Writes do not stop | None |
+| Someone deletes a ledger with [`fluree drop --hard`](../cli/drop.md) | Restore a backup taken before the drop into a separate cluster | Writes to other ledgers do not stop | What was written to that ledger after that backup |
+| Every node and its disk is lost, or the bucket is | Restore the last backup into a new cluster | Writes stop until the new cluster is up and [the restore is done](#how-long-a-backup-and-a-restore-take) | What was written after the last backup |
+| The whole region is lost | Restore the last backup into a new cluster in the region that holds the repository, which must be a different one | Writes stop until the new cluster is up and [the restore is done](#how-long-a-backup-and-a-restore-take) | What was written after the last backup |
 
-A cluster and a backup do not replace each other. A cluster keeps working when a machine fails, but it replicates a mistake as faithfully as any other write, and its nodes share one store. A backup is a second copy of that store, together with the record of which commit each ledger is at.
+A cluster and a backup do not replace each other. A cluster keeps working when a machine fails, but it carries out a wrong delete on every node like any other write, and its nodes share one store. A backup is a second copy of that store, together with the record of which commit each ledger is at.
 
 ## How often to back up
 
@@ -79,10 +79,10 @@ Time to notice, to decide and to start machines comes on top, and is usually mos
 
 Run three nodes, one in each of three zones of a region, over one shared bucket. A majority must be up to commit, so:
 
-| Nodes | Zones | Keeps committing without |
+| Nodes | Zones | What it can lose and still accept writes |
 | --- | --- | --- |
 | 3 | 3 (1 + 1 + 1) | Any one node, or any one zone |
-| 3 | 2 (2 + 1) | Any one node, but only the zone with one node |
+| 3 | 2 (2 + 1) | Any one node. Losing the zone with two nodes stops writes |
 | 5 | 3 (2 + 2 + 1) | Any two nodes, or any one zone |
 
 Two zones are not enough however many nodes you run: the zone with the majority takes the cluster down with it. Five nodes are for keeping a spare while one is out for an upgrade or a repair.
@@ -91,7 +91,7 @@ Two zones are not enough however many nodes you run: the zone with the majority 
 
 ### What clients see when a node is lost
 
-Writes pause while the other nodes take over: 2–3 seconds for the branches a lost follower was committing, and 4–5 seconds for all of them when the leader is lost. Reads go on at the other nodes. In 80 induced failures no acknowledged write was lost and none ran twice. [How long a failure lasts](raft-clusters.md#how-long-a-failure-lasts) has each case, the rare longer election included.
+Writes pause while the other nodes take over: 2–3 seconds for the branches a lost follower was committing, and 4–5 seconds for all of them when the leader is lost. Reads go on at the other nodes. A leader that was cut off and does not know it has been replaced cannot commit anything, because every commit needs a majority of the nodes to accept it. In 80 induced failures no acknowledged write was lost and none ran twice. [How long a failure lasts](raft-clusters.md#how-long-a-failure-lasts) has each case, the rare longer election included.
 
 "Zero downtime" therefore means that a write may be slow or need a retry for a few seconds, not that no client ever notices. Three things on the client's side decide whether anyone does:
 

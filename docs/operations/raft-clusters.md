@@ -552,14 +552,14 @@ If no leader is currently elected (mid-election), follower nodes return `503 Ser
 
 A cluster of `2f+1` voters keeps committing with `f` of them gone. What clients notice is the pause until the others have taken over. At the default settings, measured with three nodes in three zones of an AWS region:
 
-| What happens | Writes that wait | For about |
+| What happens | Which writes pause | How long they pause |
 | --- | --- | --- |
-| A follower dies, or its network does | those to branches it owned | 2–3 s |
-| The leader dies, or its network does | all | 4–5 s, most of it the election |
-| A follower is stopped cleanly | those to branches it owned | under 0.5 s |
-| The leader is stopped cleanly | all | 4 s |
-| A node whose network failed comes back | all, about half of the time | 4 s: it calls an election |
-| A node still accepts connections but has stopped acknowledging log entries | those to branches it owned | 15 s |
+| A follower fails or loses its network | Writes to the branches it was committing | 2–3 s |
+| The leader fails or loses its network | All writes | 4–5 s, most of it the election |
+| A follower is stopped cleanly | Writes to the branches it was committing | Under 0.5 s |
+| The leader is stopped cleanly | All writes | About 4 s |
+| A node that had lost its network reconnects | In about half of the cases, all writes, because the node forces an election. Otherwise none | About 4 s |
+| A node still accepts connections but has stopped acknowledging log entries | Writes to the branches it was committing | About 15 s |
 
 An election is sometimes held more than once, when the survivors' logs differ or their votes split. One in 44 was, and took 12 s. Taking over a branch also takes longer the further its index is behind: on S3 the new owner reads each unindexed commit first, at about 25 ms each.
 
