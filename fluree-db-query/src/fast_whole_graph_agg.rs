@@ -289,12 +289,17 @@ pub(crate) fn detect_whole_graph_scalar_aggs(query: &Query) -> Option<WholeGraph
             // The batch schema carries the group-key var; rewrite the filter
             // to reference it when the key is the projection alias (identity
             // bind — same value).
-            let filter = key_filter.map(|mut f| {
-                if key != prop_var {
-                    f.substitute_var(prop_var, key);
+            let filter = match key_filter {
+                Some(mut f) => {
+                    if key != prop_var && !f.substitute_var(prop_var, key) {
+                        // The filter cannot be rewritten to the group key:
+                        // decline the fold instead of reading an unbound var.
+                        return None;
+                    }
+                    Some(f)
                 }
-                f
-            });
+                None => None,
+            };
             FoldKind::Histogram {
                 prop_col,
                 count_col,

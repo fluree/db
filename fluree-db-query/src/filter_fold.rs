@@ -38,13 +38,15 @@
 //! engine's join, and it turned a 21-row answer into 35 (#1723).
 //!
 //! The fold runs once over the lowered query (recursing into every sub-SELECT
-//! scope) before operator construction. It only rewrites variables it can
-//! safely rename; eligibility rejects any case where the renamed variable
-//! appears in a pattern [`Pattern::substitute_var`] cannot rewrite (property
-//! paths, search adapters) or in a nested scope.
+//! scope) before operator construction. At a scope level it only rewrites a
+//! variable that appears in a triple, filter or bind; the rename itself
+//! ([`Pattern::substitute_var`]) reports any occurrence it cannot rewrite (a
+//! property path or search adapter inside an `EXISTS`, or a subquery) and the
+//! fold then declines instead of leaving the variable unbound.
 
 use crate::ir::triple::{Ref, Term};
-use crate::ir::{Expression, Function, Pattern, Query, SubqueryPattern};
+use crate::ir::{Expression, Function, Grouping, Pattern, PostValues, Query, SubqueryPattern};
+use crate::sort::SortSpec;
 use crate::var_registry::VarId;
 use fluree_db_core::StatsView;
 
@@ -86,38 +88,11 @@ pub fn fold_equijoin_filters(query: &mut Query, stats: Option<&StatsView>) {
     // skip the top-level scope there (subquery scopes still fold; their SELECT
     // list is always concrete and is rewritten in place).
     if let Some(output_vars) = query.output.projected_vars() {
-        while let Some((drop, keep, idx)) =
-            find_foldable(&query.patterns, Some(&output_vars), stats)
-        {
-            query.patterns.remove(idx);
-            for p in &mut query.patterns {
-                p.substitute_var(drop, keep);
-            }
-            let rename_order_bind: fn(&mut Expression, VarId, VarId) = query
-                .grouping
-                .as_ref()
-                .map_or(Expression::substitute_var, |g| g.group_row_renamer(drop));
-            if let Some(g) = &mut query.grouping {
-                g.substitute_var(drop, keep);
-            }
-            for spec in &mut query.ordering {
-                if spec.var == drop {
-                    spec.var = keep;
-                }
-            }
-            for (v, expr) in &mut query.order_binds {
-                if *v == drop {
-                    *v = keep;
-                }
-                rename_order_bind(expr, drop, keep);
-            }
-            // The post-query VALUES clause lives outside `patterns`; it must be
-            // unified too, or a `VALUES ?y { … }` on the dropped side would be
-            // left referencing a variable the join no longer produces.
-            if let Some(post_values) = &mut query.post_values {
-                post_values.substitute_var(drop, keep);
-            }
+        let mut scope = FoldScope::top(query);
+        while let Some((renamed, _drop, _keep)) = find_foldable(&scope, Some(&output_vars), stats) {
+            scope = renamed;
         }
+        scope.commit_top(query);
     }
 
     for p in &mut query.patterns {
@@ -167,28 +142,127 @@ fn fold_subquery(sq: &mut SubqueryPattern, stats: &StatsView) {
     // Pass the SELECT list as the protected set: when both equated vars are
     // selected, keeping one and renaming the other would collapse two output
     // columns into one — so the survivor rule skips that case.
-    while let Some((drop, keep, idx)) = find_foldable(&sq.patterns, Some(&sq.select), stats) {
-        sq.patterns.remove(idx);
-        // Rewrites SELECT list, remaining WHERE patterns, grouping, ORDER BY,
-        // and expression-ORDER-BY binds in one pass.
-        sq.substitute_var(drop, keep);
+    let mut scope = FoldScope::sub(sq);
+    while let Some((renamed, _drop, _keep)) = find_foldable(&scope, Some(&scope.select), stats) {
+        scope = renamed;
     }
+    scope.commit_sub(sq);
     for p in &mut sq.patterns {
         fold_in_pattern(p, stats);
     }
 }
 
-/// Find the first foldable `FILTER(?x = ?y)` / `sameTerm` in `patterns`.
+/// The pieces of one scope the fold rewrites: WHERE patterns plus the
+/// modifiers that can mention the dropped variable (the subquery SELECT list,
+/// grouping, ORDER BY, expression-ORDER-BY binds, post-query VALUES). A trial
+/// clones this once and renames the whole scope; the caller commits it only
+/// when every part rewrote cleanly.
+#[derive(Clone)]
+struct FoldScope {
+    select: Vec<VarId>,
+    patterns: Vec<Pattern>,
+    grouping: Option<Grouping>,
+    ordering: Vec<SortSpec>,
+    order_binds: Vec<(VarId, Expression)>,
+    post_values: Option<PostValues>,
+}
+
+impl FoldScope {
+    fn top(query: &Query) -> Self {
+        Self {
+            select: Vec::new(),
+            patterns: query.patterns.clone(),
+            grouping: query.grouping.clone(),
+            ordering: query.ordering.clone(),
+            order_binds: query.order_binds.clone(),
+            post_values: query.post_values.clone(),
+        }
+    }
+
+    fn sub(sq: &SubqueryPattern) -> Self {
+        Self {
+            select: sq.select.clone(),
+            patterns: sq.patterns.clone(),
+            grouping: sq.grouping.clone(),
+            ordering: sq.ordering.clone(),
+            order_binds: sq.order_binds.clone(),
+            post_values: None,
+        }
+    }
+
+    fn commit_top(self, query: &mut Query) {
+        query.patterns = self.patterns;
+        query.grouping = self.grouping;
+        query.ordering = self.ordering;
+        query.order_binds = self.order_binds;
+        query.post_values = self.post_values;
+    }
+
+    fn commit_sub(self, sq: &mut SubqueryPattern) {
+        sq.select = self.select;
+        sq.patterns = self.patterns;
+        sq.grouping = self.grouping;
+        sq.ordering = self.ordering;
+        sq.order_binds = self.order_binds;
+    }
+
+    /// Rename `drop` to `keep` throughout the scope. Returns `false` when any
+    /// pattern or expression could not rewrite it; the scope is then partial
+    /// and the caller must keep its original.
+    fn rename(&mut self, drop: VarId, keep: VarId) -> bool {
+        let mut ok = true;
+        for v in &mut self.select {
+            if *v == drop {
+                *v = keep;
+            }
+        }
+        for p in &mut self.patterns {
+            ok &= p.substitute_var(drop, keep);
+        }
+        let rename_order_bind: fn(&mut Expression, VarId, VarId) -> bool = self
+            .grouping
+            .as_ref()
+            .map_or(Expression::substitute_var, |g| g.group_row_renamer(drop));
+        if let Some(g) = &mut self.grouping {
+            ok &= g.substitute_var(drop, keep);
+        }
+        for spec in &mut self.ordering {
+            if spec.var == drop {
+                spec.var = keep;
+            }
+        }
+        for (v, expr) in &mut self.order_binds {
+            if *v == drop {
+                *v = keep;
+            }
+            ok &= rename_order_bind(expr, drop, keep);
+        }
+        // The post-query VALUES clause lives outside `patterns`; it must be
+        // unified too, or a `VALUES ?y { … }` on the dropped side would be
+        // left referencing a variable the join no longer produces.
+        if let Some(pv) = &mut self.post_values {
+            ok &= pv.substitute_var(drop, keep);
+        }
+        ok
+    }
+}
+
+/// Find the first foldable `FILTER(?x = ?y)` / `sameTerm` in `scope.patterns`
+/// whose whole-scope rename succeeds, and return that renamed scope.
 ///
-/// Returns `(drop, keep, filter_index)`: rename `drop` to `keep` and remove the
-/// filter at `filter_index`. `output_vars` (the enclosing scope's projected
-/// variables, when its projection is NOT rewritten — i.e. the top-level query)
-/// constrains the survivor so the dropped variable is never a projected output.
+/// The returned scope has the filter at the fold position removed and `drop`
+/// renamed to `keep` in its patterns and modifiers. A candidate whose rename
+/// reports a miss (a member it cannot rewrite, a subquery, a HAVING/ORDER
+/// BY/VALUES expression) is skipped so a later filter can still fold.
+/// `output_vars` (the enclosing scope's projected variables, when its
+/// projection is NOT rewritten — i.e. the top-level query) constrains the
+/// survivor so the dropped variable is never a projected output.
 fn find_foldable(
-    patterns: &[Pattern],
+    scope: &FoldScope,
     output_vars: Option<&[VarId]>,
     stats: &StatsView,
-) -> Option<(VarId, VarId, usize)> {
+) -> Option<(FoldScope, VarId, VarId)> {
+    let patterns = &scope.patterns;
     for (idx, p) in patterns.iter().enumerate() {
         let Pattern::Filter(expr) = p else {
             continue;
@@ -230,14 +304,27 @@ fn find_foldable(
             (false, false) => (x, y),
         };
 
-        // The dropped variable must appear only in patterns `substitute_var`
-        // can rewrite (triple / filter / bind), never in a property path or
-        // search adapter (where substitution is a no-op).
-        if !drop_safe_to_substitute(patterns, drop) {
+        // The dropped variable may appear only in a triple, or in a filter or
+        // bind, at this scope level. Anything else that mentions it (a
+        // container, property path, search adapter, VALUES, subquery, …) keeps
+        // the fold out of this scope.
+        if !drop_mentions_are_direct(patterns, drop) {
             continue;
         }
 
-        return Some((drop, keep, idx));
+        // Ask the rename itself whether the whole scope rewrites cleanly: one
+        // clone, one rename pass. A pattern member it cannot rewrite (a
+        // property path or search adapter inside an `EXISTS`, a subquery) or a
+        // modifier expression reports a miss here, in release builds too, so
+        // the two cannot drift apart. Skipping only this candidate leaves a
+        // later foldable filter in the scope available.
+        let mut trial = scope.clone();
+        trial.patterns.remove(idx);
+        if !trial.rename(drop, keep) {
+            continue;
+        }
+
+        return Some((trial, drop, keep));
     }
     None
 }
@@ -315,62 +402,14 @@ fn predicate_ref_only(pred: &Ref, stats: &StatsView) -> bool {
     }
 }
 
-/// True if renaming the dropped variable across `patterns` is sound. In the
-/// scope itself it may appear only in a triple, or in a filter or bind (see
-/// [`rename_is_sound_in_embedded`] for an `EXISTS` inside one); any other
-/// pattern that mentions it (property path, search adapter, container,
-/// VALUES, …) makes the fold ineligible.
-fn drop_safe_to_substitute(patterns: &[Pattern], drop: VarId) -> bool {
+/// True if the dropped variable appears only where renaming at this scope is
+/// allowed: a triple, or a filter or bind. Embedded patterns inside those are
+/// checked by the rename itself ([`Pattern::substitute_var`] reports a miss
+/// for a property path, search adapter or subquery that reads `drop`).
+fn drop_mentions_are_direct(patterns: &[Pattern], drop: VarId) -> bool {
     patterns.iter().all(|p| match p {
-        Pattern::Triple(_) => true,
-        Pattern::Filter(expr) | Pattern::Bind { expr, .. } => {
-            rename_is_sound_in_embedded(expr, drop)
-        }
+        Pattern::Triple(_) | Pattern::Filter(_) | Pattern::Bind { .. } => true,
         other => !other.referenced_vars().contains(&drop),
-    })
-}
-
-fn rename_is_sound_in_embedded(expr: &Expression, drop: VarId) -> bool {
-    let mut sound = true;
-    expr.for_each_embedded_patterns(&mut |body| sound &= rename_is_sound_in_body(body, drop));
-    sound
-}
-
-/// An `EXISTS` body is evaluated against the row, so a variable it shares with
-/// the row is the row's through every container, and renaming it there is
-/// sound. Two places are not: a pattern [`Pattern::substitute_var`] leaves as
-/// written, and a subquery, whose unprojected variables are its own, so a
-/// rename could merge two of them.
-fn rename_is_sound_in_body(body: &[Pattern], drop: VarId) -> bool {
-    let nested = |patterns: &[Pattern]| rename_is_sound_in_body(patterns, drop);
-    body.iter().all(|p| match p {
-        Pattern::Triple(_)
-        | Pattern::ListView(_)
-        | Pattern::Values { .. }
-        | Pattern::TermComponents(_) => true,
-        Pattern::Filter(expr) | Pattern::Bind { expr, .. } | Pattern::Unwind { list: expr, .. } => {
-            rename_is_sound_in_embedded(expr, drop)
-        }
-        Pattern::Optional(inner)
-        | Pattern::Minus(inner)
-        | Pattern::Exists(inner)
-        | Pattern::NotExists(inner)
-        | Pattern::Graph {
-            patterns: inner, ..
-        }
-        | Pattern::DefaultGraphSource { patterns: inner }
-        | Pattern::EdgeAnnotation { body: inner, .. } => nested(inner),
-        Pattern::Service(sp) => nested(&sp.patterns),
-        Pattern::Lookup(block) => nested(&block.patterns),
-        Pattern::Union(branches) => branches.iter().all(|branch| nested(branch)),
-        Pattern::Subquery(_)
-        | Pattern::PropertyPath(_)
-        | Pattern::ShortestPath(_)
-        | Pattern::IndexSearch(_)
-        | Pattern::VectorSearch(_)
-        | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => !p.referenced_vars().contains(&drop),
     })
 }
 
@@ -696,6 +735,37 @@ mod tests {
     }
 
     #[test]
+    fn does_not_fold_when_a_post_values_bind_cannot_rename_the_dropped_var() {
+        // The fold relies on the rename's own answer: an occurrence it reports
+        // a miss on (here a subquery in an EXISTS in a VALUES bind) declines
+        // the fold instead of being renamed in part.
+        let mut query = shared_feature_query(Function::Eq);
+        query.post_values = Some(crate::ir::PostValues {
+            vars: Vec::new(),
+            rows: Vec::new(),
+            then: vec![(
+                VarId(9),
+                Expression::Exists {
+                    patterns: vec![Pattern::Subquery(SubqueryPattern::new(
+                        vec![VarId(1)],
+                        vec![dropped_var_reaches_p1()],
+                    ))],
+                    negated: false,
+                },
+            )],
+        });
+        fold_equijoin_filters(&mut query, Some(&stats_with_feature_ref_only(true)));
+
+        // Filter and both variables stay; the dropped var is not renamed.
+        assert_eq!(query.patterns.len(), 3);
+        assert!(query
+            .patterns
+            .iter()
+            .any(|p| matches!(p, Pattern::Filter(_))));
+        assert_eq!(count_input_var(&query), Some(VarId(1)));
+    }
+
+    #[test]
     fn folds_through_a_container_in_an_embedded_exists() {
         let query =
             folded_beside_an_exists(vec![Pattern::Optional(vec![dropped_var_reaches_p1()])]);
@@ -708,5 +778,122 @@ mod tests {
             panic!("the EXISTS filter stays last: {:?}", query.patterns);
         };
         assert_eq!(body[0].referenced_vars(), vec![VarId(0)]);
+    }
+
+    fn eq_filter(a: VarId, b: VarId) -> Pattern {
+        Pattern::Filter(Expression::Call {
+            func: Function::Eq,
+            args: vec![Expression::Var(a), Expression::Var(b)],
+        })
+    }
+
+    fn feature_triple(s: VarId, o: VarId) -> Pattern {
+        Pattern::Triple(TriplePattern::new(
+            Ref::Var(s),
+            Ref::Sid(feature_pred()),
+            Term::Var(o),
+        ))
+    }
+
+    #[test]
+    fn a_declined_filter_does_not_stop_a_later_fold_in_the_scope() {
+        // Two foldable filters: `FILTER(?f1 = ?f2)` drops the higher variable
+        // (?f2 = VarId(1)) and `FILTER(?g1 = ?g2)` drops VarId(7). The first
+        // candidate cannot rename ?f2 because a post-query VALUES bind reads it
+        // inside a subquery; the second must still fold.
+        let (f1, f2) = (VarId(0), VarId(1));
+        let (g1, g2) = (VarId(6), VarId(7));
+        let patterns = vec![
+            feature_triple(VarId(2), f1),
+            feature_triple(VarId(3), f2),
+            eq_filter(f1, f2),
+            feature_triple(VarId(4), g1),
+            feature_triple(VarId(5), g2),
+            eq_filter(g1, g2),
+        ];
+        let mut query = Query {
+            context: ParsedContext::default(),
+            orig_context: None,
+            output: QueryOutput::select_all(vec![f1, g1]),
+            patterns,
+            reasoning: ReasoningConfig::default(),
+            include_system_facts: false,
+            union_default_graph: None,
+            cypher_vocab: None,
+            unmatched_optional: Default::default(),
+            rdf_list_view: false,
+            grouping: None,
+            ordering: Vec::new(),
+            order_binds: Vec::new(),
+            limit: None,
+            offset: None,
+            post_values: Some(crate::ir::PostValues {
+                vars: Vec::new(),
+                rows: Vec::new(),
+                then: vec![(
+                    VarId(9),
+                    Expression::Exists {
+                        patterns: vec![Pattern::Subquery(SubqueryPattern::new(
+                            vec![f2],
+                            vec![dropped_var_reaches_p1()],
+                        ))],
+                        negated: false,
+                    },
+                )],
+            }),
+        };
+        fold_equijoin_filters(&mut query, Some(&stats_with_feature_ref_only(true)));
+
+        assert_eq!(query.patterns.len(), 5);
+        assert!(matches!(query.patterns[2], Pattern::Filter(_)));
+        assert_eq!(query.patterns[1].referenced_vars(), vec![VarId(3), f2]);
+        assert_eq!(query.patterns[3].referenced_vars(), vec![VarId(4), g1]);
+        assert_eq!(query.patterns[4].referenced_vars(), vec![VarId(5), g1]);
+        assert!(query
+            .patterns
+            .iter()
+            .all(|p| !p.referenced_vars().contains(&g2)));
+    }
+
+    #[test]
+    fn a_declined_filter_does_not_stop_a_later_fold_in_a_subquery() {
+        // Same in a subquery scope: the first candidate's rename meets a
+        // property path in an EXISTS filter and is skipped; the second folds.
+        let (f1, f2) = (VarId(0), VarId(1));
+        let (g1, g2) = (VarId(6), VarId(7));
+        let path = Pattern::PropertyPath(crate::ir::PropertyPathPattern::new(
+            Ref::Var(f2),
+            feature_pred(),
+            crate::ir::PathModifier::OneOrMore,
+            Ref::Sid(Sid::new(FEAT, "p1")),
+        ));
+        let sq = SubqueryPattern::new(
+            vec![f1, g1],
+            vec![
+                feature_triple(VarId(2), f1),
+                feature_triple(VarId(3), f2),
+                eq_filter(f1, f2),
+                feature_triple(VarId(4), g1),
+                feature_triple(VarId(5), g2),
+                eq_filter(g1, g2),
+                Pattern::Filter(Expression::Exists {
+                    patterns: vec![path],
+                    negated: false,
+                }),
+            ],
+        );
+        let mut query = shared_feature_query(Function::Eq);
+        query.patterns = vec![Pattern::Subquery(sq)];
+        query.output = QueryOutput::select_all(vec![]);
+        fold_equijoin_filters(&mut query, Some(&stats_with_feature_ref_only(true)));
+
+        let Pattern::Subquery(sq) = &query.patterns[0] else {
+            panic!("the subquery stays");
+        };
+        assert_eq!(sq.patterns.len(), 6);
+        assert!(matches!(sq.patterns[2], Pattern::Filter(_)));
+        assert_eq!(sq.patterns[1].referenced_vars(), vec![VarId(3), f2]);
+        assert_eq!(sq.patterns[3].referenced_vars(), vec![VarId(4), g1]);
+        assert_eq!(sq.patterns[4].referenced_vars(), vec![VarId(5), g1]);
     }
 }

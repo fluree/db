@@ -827,6 +827,68 @@ async fn having_without_grouping_filters() {
     assert_eq!(result.row_count(), 0);
 }
 
+/// HAVING on a non-grouping level cannot see a SELECT alias through an EXISTS
+/// either: the alias is renamed to a fresh variable, and the rename crosses
+/// the subquery boundary. With the old scoped rename the subquery kept the
+/// alias's `VarId` and correlated with it, so only one of two rows survived.
+#[tokio::test]
+async fn having_without_grouping_hides_an_alias_inside_a_subquery() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "grouped-projection/having-alias-subquery:main").await;
+    let insert = json!({
+        "@context": {"ex": "http://example.org/"},
+        "@graph": [
+            {"@id": "ex:s1", "ex:p": {"@id": "ex:v1"}},
+            {"@id": "ex:s2", "ex:p": {"@id": "ex:v2"}},
+            {"@id": "ex:z", "ex:q": {"@id": "ex:v1"}}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &insert).await.expect("seed").ledger;
+    let result = run(
+        &fluree,
+        &ledger,
+        r#"SELECT ?s (?v AS ?a) WHERE { ?s ex:p ?v }
+           HAVING (EXISTS { { SELECT ?a WHERE { ?z ex:q ?a } } })"#,
+    )
+    .await;
+    assert_eq!(
+        sorted(sparql_rows(&result, &ledger)),
+        rows(&json!([
+            {"s": "http://example.org/s1", "a": "http://example.org/v1"},
+            {"s": "http://example.org/s2", "a": "http://example.org/v2"}
+        ])),
+    );
+}
+
+/// The same for a property path inside the HAVING EXISTS: the rename must
+/// reach the path's subject/object slots, not report a miss and leave the
+/// alias correlated with the WHERE bind. `ex:x ex:p ex:zz` is not the object
+/// of any `ex:link` edge, so a correlated path keeps no row; the fresh
+/// unbound path matches the unrelated `ex:a ex:link ex:b` edge.
+#[tokio::test]
+async fn having_without_grouping_hides_an_alias_inside_a_property_path() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "grouped-projection/having-alias-path:main").await;
+    let insert = json!({
+        "@context": {"ex": "http://example.org/"},
+        "@graph": [
+            {"@id": "ex:x", "ex:p": {"@id": "ex:zz"}},
+            {"@id": "ex:a", "ex:link": {"@id": "ex:b"}}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &insert).await.expect("seed").ledger;
+    let result = run(
+        &fluree,
+        &ledger,
+        "SELECT ?s (?v AS ?a) WHERE { ?s ex:p ?v } HAVING (EXISTS { ?z ex:link+ ?a })",
+    )
+    .await;
+    assert_eq!(
+        sorted(sparql_rows(&result, &ledger)),
+        rows(&json!([{"s": "http://example.org/x", "a": "http://example.org/zz"}])),
+    );
+}
+
 /// A trailing VALUES clause joins right after the WHERE, before grouping, as
 /// it did before this change (AJ-27): it restricts the aggregates' input, so
 /// the "VALUES as a parameter" idiom keeps its answers. SPARQL 1.1 §18.2.4.3

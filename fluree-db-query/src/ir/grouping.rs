@@ -580,8 +580,58 @@ impl Grouping {
     /// Rename every occurrence of variable `old` to `new` across GROUP BY keys,
     /// aggregate input/output vars, post-aggregation binds, and HAVING. Used by
     /// the equijoin-filter fold to unify two provably-equal variables.
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    ///
+    /// Returns `false` when an expression evaluated over the group row could
+    /// not rewrite `old` (see [`Expression::substitute_var`]).
+    #[must_use]
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
         let over_group_row = self.group_row_renamer(old);
+        let rename = |v: &mut VarId| {
+            if *v == old {
+                *v = new;
+            }
+        };
+        let mut ok = true;
+        let (aggregation, having, binds) = match self {
+            Self::Implicit {
+                aggregation,
+                having,
+                binds,
+            } => (Some(aggregation), having, binds),
+            Self::Explicit {
+                group_by,
+                aggregation,
+                having,
+                binds,
+            } => {
+                for v in group_by.iter_mut() {
+                    rename(v);
+                }
+                (aggregation.as_mut(), having, binds)
+            }
+        };
+        if let Some(agg) = aggregation {
+            for spec in agg.aggregates.iter_mut() {
+                spec.function.substitute_var(old, new);
+                rename(&mut spec.output_var);
+            }
+        }
+        for (var, expr) in binds {
+            rename(var);
+            ok &= over_group_row(expr, old, new);
+        }
+        if let Some(expr) = having {
+            ok &= over_group_row(expr, old, new);
+        }
+        ok
+    }
+
+    /// Rename every occurrence of `old` to `new` throughout the grouping:
+    /// keys, aggregate inputs and outputs, post-group binds and HAVING,
+    /// including inside subqueries and path/adapter members in embedded
+    /// EXISTS patterns. Only safe when `new` is a fresh variable that nothing
+    /// in the query binds.
+    pub fn substitute_var_fresh(&mut self, old: VarId, new: VarId) {
         let rename = |v: &mut VarId| {
             if *v == old {
                 *v = new;
@@ -613,10 +663,10 @@ impl Grouping {
         }
         for (var, expr) in binds {
             rename(var);
-            over_group_row(expr, old, new);
+            expr.substitute_var_fresh(old, new);
         }
         if let Some(expr) = having {
-            over_group_row(expr, old, new);
+            expr.substitute_var_fresh(old, new);
         }
     }
 
@@ -625,7 +675,7 @@ impl Grouping {
     /// there is correlated with `old` only if the group row binds it (a key,
     /// an aggregate output or a bind); otherwise `old` is free in the body and
     /// keeps its name. Take it before renaming the grouping itself.
-    pub fn group_row_renamer(&self, old: VarId) -> fn(&mut Expression, VarId, VarId) {
+    pub fn group_row_renamer(&self, old: VarId) -> fn(&mut Expression, VarId, VarId) -> bool {
         if self.group_row_binds(old) {
             Expression::substitute_var
         } else {
@@ -883,7 +933,10 @@ pub fn read_as_unbound(
     read.dedup();
     for var in read {
         let unbound = mint(var);
-        expr.substitute_var(var, unbound);
+        // The replacement is fresh (nothing binds it), so the rename can cross
+        // subqueries and rename path/adapter members too; a scoped rename
+        // would leave a HAVING EXISTS reading the alias it must not see.
+        expr.substitute_var_fresh(var, unbound);
     }
 }
 
@@ -1329,6 +1382,42 @@ mod tests {
         assert!(
             !refs.contains(&alias),
             "the alias is read as a fresh, unbound var"
+        );
+    }
+
+    #[test]
+    fn having_as_filter_renames_below_a_subquery_and_a_property_path() {
+        use crate::ir::{PathModifier, Pattern, PropertyPathPattern, Ref, SubqueryPattern};
+        let (alias, fresh) = (VarId(1), VarId(9));
+        let path = Pattern::PropertyPath(PropertyPathPattern::new(
+            Ref::Var(alias),
+            fluree_db_core::Sid::new(100, "link"),
+            PathModifier::OneOrMore,
+            Ref::Var(alias),
+        ));
+        let subquery = Pattern::Subquery(SubqueryPattern::new(
+            vec![alias],
+            vec![Pattern::PropertyPath(PropertyPathPattern::new(
+                Ref::Var(VarId(2)),
+                fluree_db_core::Sid::new(100, "q"),
+                PathModifier::OneOrMore,
+                Ref::Var(alias),
+            ))],
+        ));
+        let having = Expression::Exists {
+            patterns: vec![path, subquery],
+            negated: false,
+        };
+        let Pattern::Filter(filter) =
+            having_as_filter(having, &[alias].into_iter().collect(), &mut |_| fresh)
+        else {
+            panic!("a Filter pattern");
+        };
+        let refs = filter.referenced_vars();
+        assert!(refs.contains(&fresh), "{refs:?}");
+        assert!(
+            !refs.contains(&alias),
+            "the alias is read as the fresh, unbound var everywhere: {refs:?}"
         );
     }
 

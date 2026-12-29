@@ -117,7 +117,29 @@ impl LookupBlock {
         vars.chain(name).collect()
     }
 
-    pub fn substitute_var(&mut self, old: VarId, new: VarId) {
+    #[must_use]
+    pub fn substitute_var(&mut self, old: VarId, new: VarId) -> bool {
+        if self.name == GraphName::Var(old) {
+            self.name = GraphName::Var(new);
+        }
+        for source in &mut self.sources {
+            for ask in &mut source.asks {
+                if ask.subject == Asked::Var(old) {
+                    ask.subject = Asked::Var(new);
+                }
+            }
+        }
+        let mut ok = true;
+        for pattern in &mut self.patterns {
+            ok &= pattern.substitute_var(old, new);
+        }
+        ok
+    }
+
+    /// Rename every occurrence of `old` to `new` throughout the block,
+    /// including inside subqueries and member patterns (see
+    /// [`Pattern::substitute_var_fresh`]). Only safe when `new` is fresh.
+    pub fn substitute_var_fresh(&mut self, old: VarId, new: VarId) {
         if self.name == GraphName::Var(old) {
             self.name = GraphName::Var(new);
         }
@@ -129,7 +151,7 @@ impl LookupBlock {
             }
         }
         for pattern in &mut self.patterns {
-            pattern.substitute_var(old, new);
+            pattern.substitute_var_fresh(old, new);
         }
     }
 }
@@ -1191,7 +1213,7 @@ mod tests {
     #[test]
     fn a_renamed_variable_is_renamed_in_what_is_asked() {
         let mut block = lookup(vec![triple(P, "status", S)]);
-        block.substitute_var(P, B);
+        assert!(block.substitute_var(P, B));
         assert_eq!(subjects_wanted(&block), Some(HashSet::from([B])));
         assert_eq!(block.referenced_vars(), [B, S]);
     }
