@@ -574,3 +574,122 @@ async fn graph_optional_joins_a_variable_bound_outside_the_block() {
         .expect("format");
     assert_eq!(rows, joined, "{q}");
 }
+
+/// Reconciling a GRAPH block against an indexed ledger with IRI values:
+/// `EncodedSid` and decoded IRIs must compare equal in `join_value` and in
+/// the unseeded once-per-batch hash-join, and the multi-ledger whole-batch
+/// path must reconcile `VALUES` with `UNDEF`.
+#[tokio::test]
+async fn graph_reconcile_indexed_ledger_iri_and_whole_batch() {
+    use crate::support::query_sparql;
+    use fluree_db_api::ReindexOptions;
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let alias = "graph/reconcile-indexed";
+    let ledger0 = genesis_ledger(&fluree, alias).await;
+    let txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "@type": "ex:Person", "ex:name": "Ada", "ex:country": {"@id": "ex:uk"}, "ex:knows": {"@id": "ex:p2"}},
+            {"@id": "ex:p2", "@type": "ex:Person", "ex:name": "Bo", "ex:knows": {"@id": "ex:p3"}},
+            {"@id": "ex:p3", "@type": "ex:Person", "ex:name": "Cy", "ex:country": {"@id": "ex:us"}}
+        ]
+    });
+    let _ledger = fluree.insert(ledger0, &txn).await.expect("insert").ledger;
+    fluree
+        .reindex(alias, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let ledger = fluree.ledger(alias).await.expect("load");
+    assert!(
+        ledger.snapshot.range_provider.is_some(),
+        "expected binary range provider after reindex"
+    );
+
+    // 1. VALUES ?k { ex:uk } GRAPH <g> { ?p ex:name ?n OPTIONAL { ?p ex:country ?k } }
+    let q1 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?n ?k WHERE {{ \
+           VALUES ?k {{ ex:uk }} \
+           GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }} \
+         }} ORDER BY ?n"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q1)
+        .await
+        .expect("sparql q1")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format q1");
+    assert_eq!(rows, json!([["Ada", "ex:uk"], ["Bo", "ex:uk"]]), "{q1}");
+
+    // 2. ?s a ex:Person . GRAPH <g> { OPTIONAL { ?s ex:knows+ ?k } }
+    // Exercises both EncodedSid/IRI reconciliation and the unseeded once-per-batch hash-join.
+    let q2 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?s ?k WHERE {{ \
+           ?s a ex:Person . \
+           GRAPH <{alias}> {{ OPTIONAL {{ ?s ex:knows+ ?k }} }} \
+         }} ORDER BY ?s ?k"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q2)
+        .await
+        .expect("sparql q2")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format q2");
+    assert_eq!(
+        rows,
+        json!([["ex:p1", "ex:p2"], ["ex:p1", "ex:p3"], ["ex:p2", "ex:p3"]]),
+        "{q2}"
+    );
+
+    // 3. Multi-ledger whole-batch path (`open_batch_in_graph`) with VALUES UNDEF.
+    let alias2 = "graph/reconcile-indexed-other";
+    let other0 = genesis_ledger(&fluree, alias2).await;
+    let other_txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "ex:label": "L1"},
+            {"@id": "ex:p2", "ex:label": "L2"}
+        ]
+    });
+    let _other = fluree
+        .insert(other0, &other_txn)
+        .await
+        .expect("insert other")
+        .ledger;
+
+    let q3 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?n ?k FROM <{alias}> FROM NAMED <{alias2}> WHERE {{ \
+           VALUES ?k {{ ex:uk }} \
+           GRAPH <{alias2}> {{ \
+             ?p ex:label ?n . \
+             VALUES (?p ?k) {{ (ex:p1 ex:uk) (ex:p2 UNDEF) }} \
+           }} \
+         }} ORDER BY ?n"
+    );
+    let rows = fluree
+        .query_from()
+        .sparql(&q3)
+        .execute_formatted()
+        .await
+        .expect("sparql q3");
+    let bindings: Vec<(&str, &str)> = rows["results"]["bindings"]
+        .as_array()
+        .expect("bindings array")
+        .iter()
+        .map(|b| {
+            (
+                b["n"]["value"].as_str().expect("n"),
+                b["k"]["value"].as_str().expect("k"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bindings,
+        vec![
+            ("L1", "http://example.org/ns/uk"),
+            ("L2", "http://example.org/ns/uk"),
+        ],
+        "{q3}"
+    );
+}
