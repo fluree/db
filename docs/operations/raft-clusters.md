@@ -153,7 +153,7 @@ When the feature is enabled, these CLI/env switches govern Raft mode:
 | `--raft-node-id`        | `FLUREE_RAFT_NODE_ID`          | yes (stable `u64`)       |
 | `--raft-storage-path`   | `FLUREE_RAFT_STORAGE_PATH`     | yes                      |
 | `--raft-listen-addr`    | `FLUREE_RAFT_LISTEN_ADDR`      | yes                      |
-| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS`   | no (default `500`; see [Distance between nodes](#distance-between-nodes)) |
+| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS`   | no (default `500`, from `100` to `5000`; see [Distance between nodes](#distance-between-nodes)) |
 
 `--raft-storage-path` must point at a directory on **durable** local storage (not tmpfs). Losing this directory loses committed transactions for *this* node — though as long as a quorum still has its log, openraft can re-deliver the lost state when the node is re-added with the same id.
 
@@ -167,6 +167,7 @@ enabled      = true
 node_id      = 1
 storage_path = "/var/lib/fluree/raft"
 listen_addr  = "0.0.0.0:9090"
+# rpc_timeout_ms = 500   # the same on every node; raise it only for nodes far apart
 ```
 
 CLI / env override file values; file values override defaults.
@@ -702,20 +703,21 @@ nameservice's `NetworkConfig` embeds both.
 
 | Setting                       | Default        | Source                                              |
 | ----------------------------- | -------------- | --------------------------------------------------- |
-| RPC timeout (vote, append)    | 500 ms         | `RaftTransportConfig::default`                       |
+| RPC timeout (vote)            | 500 ms         | `--raft-rpc-timeout-ms`                              |
+| Append-entries timeout        | 250 ms         | half of `--raft-rpc-timeout-ms`                      |
 | Snapshot install timeout      | 30 s           | `RaftTransportConfig::default`                       |
 | Vote body limit               | 1 MiB          | `RaftTransportConfig::default`                       |
 | Append-entries body limit     | 64 MiB         | `RaftTransportConfig::default`                       |
 | Install-snapshot body limit   | 1 GiB          | `RaftTransportConfig::default`                       |
 | Follower forward body limit   | 64 MiB         | `RaftTransportConfig::default`                       |
-| Connect timeout               | 250 ms         | `HttpClientConfig::default`                          |
+| Connect timeout               | 250 ms         | half of `--raft-rpc-timeout-ms`                      |
 | Pool idle timeout             | 90 s           | `HttpClientConfig::default`                          |
 | Follower → leader forward     | 60 s           | `FORWARD_REQUEST_TIMEOUT`, hard-coded                |
 | Forward hop limit             | 2              | `MAX_FORWARD_HOPS`, hard-coded                       |
 | Per-attempt waiter timeout    | 8 s            | `QueuedTransactor` default                           |
 | Idempotency cache TTL         | 1 h            | `EvictionScheduler` default                          |
 
-These are not currently exposed as server-config flags. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
+Only the timings that follow from [`--raft-rpc-timeout-ms`](#distance-between-nodes) can be set. Larger clusters that hit the per-route body limits should raise the issue with the maintainers rather than patching local builds — the limits are tuned against a buffered HTTP body model and changing them blindly can OOM nodes during catch-up.
 
 ### What survives a leader change
 

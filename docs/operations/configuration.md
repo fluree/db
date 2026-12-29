@@ -646,6 +646,29 @@ fluree server run -- \
   --tx-server-url http://tx.internal:8090
 ```
 
+### Raft Cluster
+
+Run this server as a node of a [Raft cluster](raft-clusters.md), in a build with the `raft` feature:
+
+| Flag | Env Var | Default |
+| --- | --- | --- |
+| `--raft-enabled` | `FLUREE_RAFT_ENABLED` | `false` |
+| `--raft-node-id` | `FLUREE_RAFT_NODE_ID` | none; required. A number no other node has, which never changes |
+| `--raft-storage-path` | `FLUREE_RAFT_STORAGE_PATH` | none; required. A durable local directory for the node's log, apart from `--storage-path` |
+| `--raft-listen-addr` | `FLUREE_RAFT_LISTEN_ADDR` | none; required. A private address: the nodes reach each other on it, without authentication |
+| `--raft-rpc-timeout-ms` | `FLUREE_RAFT_RPC_TIMEOUT_MS` | `500`; `100` to `5000`. How long a node has to answer another. The heartbeat and election timings follow from it, so set the same value on every node, and raise it only for [nodes far apart](raft-clusters.md#distance-between-nodes) |
+
+```toml
+[server.raft]
+enabled = true
+node_id = 1
+storage_path = "/var/lib/fluree/raft"
+listen_addr = "0.0.0.0:9090"
+# rpc_timeout_ms = 500
+```
+
+[Per-node configuration](raft-clusters.md#per-node-configuration) covers what else a node needs. Starting the nodes does not join them: [create the cluster](raft-clusters.md#bootstrapping-a-3-node-cluster) once they run.
+
 ## Authentication Configuration
 
 ### Replication vs Query Access
