@@ -352,9 +352,9 @@ async fn every_rdf_text_lane_stores_iris_the_json_ld_round_trip_refused() {
                 .map(|_| ()),
             "multi-write transaction" | "insert: multi-write transaction" => {
                 let operation = if lane.starts_with("insert") {
-                    TxnOperation::InsertTurtle(doc.clone())
+                    TxnOperation::insert_turtle(doc.clone())
                 } else {
-                    TxnOperation::UpsertTurtle(doc.clone())
+                    TxnOperation::upsert_turtle(doc.clone())
                 };
                 let mut txn = fluree
                     .begin_transaction(&id, TransactionOptions::default())
@@ -433,9 +433,9 @@ async fn graph_payload_lanes_store_iris_the_json_ld_round_trip_refused() {
         );
         let builder = fluree.stage_owned(genesis_ledger(&fluree, &id).await);
         let builder = if lane.starts_with("sync") {
-            builder.sync_graph_payload(graph, GraphPayload::Rdf(body), false)
+            builder.sync_graph_payload(graph, GraphPayload::turtle(body), false)
         } else {
-            builder.insert_graph_payload(graph, GraphPayload::Rdf(body))
+            builder.insert_graph_payload(graph, GraphPayload::turtle(body))
         };
         match builder.execute().await {
             Ok(result) => {
@@ -462,7 +462,7 @@ async fn a_synced_collection_keeps_its_order() {
         .stage_owned(genesis_ledger(&fluree, "it/rdf-sync-list:main").await)
         .sync_graph_payload(
             GraphSel::Graph(g.to_string()),
-            GraphPayload::Rdf(body),
+            GraphPayload::turtle(body),
             false,
         )
         .execute()
@@ -511,7 +511,7 @@ async fn a_graph_synced_through_json_ld_resyncs_from_the_same_text_as_a_no_op() 
         .stage_owned(first.ledger)
         .sync_graph_payload(
             GraphSel::Graph(g.to_string()),
-            GraphPayload::Rdf(doc),
+            GraphPayload::turtle(doc),
             false,
         )
         .execute()
@@ -577,7 +577,7 @@ async fn upsert_and_sync_store_what_insert_stores() {
         .ledger;
     let synced = fluree
         .stage_owned(genesis_ledger(&fluree, "it/rdf-parity-sync:main").await)
-        .sync_graph_payload(GraphSel::Default, GraphPayload::Rdf(PARITY_DOC), false)
+        .sync_graph_payload(GraphSel::Default, GraphPayload::turtle(PARITY_DOC), false)
         .execute()
         .await
         .expect("sync")
@@ -591,6 +591,160 @@ async fn upsert_and_sync_store_what_insert_stores() {
     );
     assert_eq!(facts(&upserted, None).await, expected, "upsert");
     assert_eq!(facts(&synced, None).await, expected, "sync");
+}
+
+/// The document `RDF_XML_DOC` says, in Turtle.
+const RDF_XML_TURTLE: &str = r#"
+@prefix ex: <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:s ex:members ( ex:a ex:b ex:a ) ;
+     a _:c , ex:T ;
+     ex:int 42 ;
+     ex:dec 1.50 ;
+     ex:lang "hello"@en , "bonjour"@fr ;
+     ex:date "2025-01-01"^^xsd:date ;
+     ex:knows [ ex:k "anon" ] ;
+     ex:likes ex:o ~ _:r {| ex:src "wiki" |} .
+_:c ex:label "c" .
+"#;
+
+/// An OWL-tool-shaped RDF/XML document: an entity, `xml:base`, a
+/// collection, typed and language-tagged literals, blank nodes by
+/// `rdf:nodeID` and nested, and an RDF 1.2 annotation.
+const RDF_XML_DOC: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [ <!ENTITY xsd "http://www.w3.org/2001/XMLSchema#"> ]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:ex="http://example.org/" xml:base="http://example.org/"
+         rdf:version="1.2">
+  <ex:T rdf:about="s">
+    <ex:members rdf:parseType="Collection">
+      <rdf:Description rdf:about="a"/>
+      <rdf:Description rdf:about="b"/>
+      <rdf:Description rdf:about="a"/>
+    </ex:members>
+    <rdf:type rdf:nodeID="c"/>
+    <ex:int rdf:datatype="&xsd;integer">42</ex:int>
+    <ex:dec rdf:datatype="&xsd;decimal">1.50</ex:dec>
+    <ex:lang xml:lang="en">hello</ex:lang>
+    <ex:lang xml:lang="fr">bonjour</ex:lang>
+    <ex:date rdf:datatype="&xsd;date">2025-01-01</ex:date>
+    <ex:knows><rdf:Description><ex:k>anon</ex:k></rdf:Description></ex:knows>
+    <ex:likes rdf:resource="o" rdf:annotationNodeID="r"/>
+  </ex:T>
+  <rdf:Description rdf:nodeID="c"><ex:label>c</ex:label></rdf:Description>
+  <rdf:Description rdf:nodeID="r"><ex:src>wiki</ex:src></rdf:Description>
+</rdf:RDF>
+"#;
+
+/// Facts with blank-node labels blanked: the two syntaxes label anonymous
+/// nodes differently.
+async fn unlabeled_facts(ledger: &LedgerState, graph: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = facts(ledger, graph)
+        .await
+        .into_iter()
+        .map(|f| {
+            f.split(' ')
+                .map(|part| if part.starts_with("_:") { "_:" } else { part })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// An RDF/XML document stores what the same document in Turtle stores, on
+/// every lane: the streamed insert, upsert, sync, and a graph insert into a
+/// named graph.
+#[tokio::test]
+async fn rdf_xml_stores_what_turtle_stores_on_every_lane() {
+    let fluree = memory();
+    let xml = fluree_db_api::RdfInput::rdf_xml(RDF_XML_DOC);
+    let g = "http://example.org/g";
+    let expected = unlabeled_facts(
+        &fluree
+            .insert_turtle(
+                genesis_ledger(&fluree, "it/rdfxml-ttl:main").await,
+                RDF_XML_TURTLE,
+            )
+            .await
+            .expect("turtle insert")
+            .ledger,
+        None,
+    )
+    .await;
+    assert!(
+        expected
+            .iter()
+            .any(|f| f.contains("members") && f.ends_with("#2")),
+        "the fixture must hold a list: {expected:#?}"
+    );
+    assert!(
+        expected.iter().any(|f| f.contains("src")),
+        "the fixture must hold an annotation: {expected:#?}"
+    );
+
+    let lane = |name: &'static str| {
+        let fluree = &fluree;
+        async move { genesis_ledger(fluree, &format!("it/rdfxml-{name}:main")).await }
+    };
+    let inserted = fluree
+        .stage_owned(lane("insert").await)
+        .insert_rdf(xml)
+        .execute()
+        .await
+        .expect("insert")
+        .ledger;
+    let upserted = fluree
+        .stage_owned(lane("upsert").await)
+        .upsert_rdf(xml)
+        .execute()
+        .await
+        .expect("upsert")
+        .ledger;
+    let synced = fluree
+        .stage_owned(lane("sync").await)
+        .sync_graph_payload(GraphSel::Default, GraphPayload::Rdf(xml), false)
+        .execute()
+        .await
+        .expect("sync")
+        .ledger;
+    let graph_inserted = fluree
+        .stage_owned(lane("graph").await)
+        .insert_graph_payload(GraphSel::Graph(g.to_string()), GraphPayload::Rdf(xml))
+        .execute()
+        .await
+        .expect("graph insert")
+        .ledger;
+    assert_eq!(unlabeled_facts(&inserted, None).await, expected, "insert");
+    assert_eq!(unlabeled_facts(&upserted, None).await, expected, "upsert");
+    assert_eq!(unlabeled_facts(&synced, None).await, expected, "sync");
+    assert_eq!(
+        unlabeled_facts(&graph_inserted, Some(g)).await,
+        expected,
+        "graph insert"
+    );
+}
+
+/// A malformed RDF/XML insert is an RDF/XML parse error naming its line,
+/// never retried as TriG.
+#[tokio::test]
+async fn a_malformed_rdf_xml_insert_names_its_line() {
+    let fluree = memory();
+    let doc =
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\n<oops></rdf:RDF>";
+    let err = fluree
+        .stage_owned(genesis_ledger(&fluree, "it/rdfxml-err:main").await)
+        .insert_rdf(fluree_db_api::RdfInput::rdf_xml(doc))
+        .execute()
+        .await
+        .map(|_| ())
+        .expect_err("malformed");
+    assert!(
+        matches!(err, fluree_db_api::ApiError::RdfXml(_)),
+        "an RDF/XML parse error: {err:?}"
+    );
+    assert!(err.to_string().contains("line 3"), "{err}");
 }
 
 /// A collection upserted over another replaces it entry by entry, in order.
@@ -684,7 +838,7 @@ async fn a_ledger_id_in_a_graph_block_is_stored_as_written() {
                     .stage_owned(ledger)
                     .sync_graph_payload(
                         GraphSel::Graph(g.to_string()),
-                        GraphPayload::Rdf(&block),
+                        GraphPayload::turtle(&block),
                         false,
                     )
                     .execute()
@@ -1153,9 +1307,9 @@ async fn rdf_text_writes_naming_urn_default_as_a_graph_are_refused() {
         let builder = match lane {
             "TriG insert" => builder.insert_turtle(body),
             "graph insert, TriG block" => {
-                builder.insert_graph_payload(urn_default(), GraphPayload::Rdf(body))
+                builder.insert_graph_payload(urn_default(), GraphPayload::turtle(body))
             }
-            _ => builder.sync_graph_payload(urn_default(), GraphPayload::Rdf(body), false),
+            _ => builder.sync_graph_payload(urn_default(), GraphPayload::turtle(body), false),
         };
         match builder.execute().await {
             Ok(_) => failures.push(format!("{lane}: committed")),
@@ -1243,7 +1397,7 @@ async fn a_refused_urn_default_block_leaves_the_ledger_as_it_was() {
             "sync payload block",
             fluree
                 .stage_owned(seed.clone())
-                .sync_graph_payload(g(), GraphPayload::Rdf(block), false)
+                .sync_graph_payload(g(), GraphPayload::turtle(block), false)
                 .execute()
                 .await,
         ),
@@ -1253,7 +1407,7 @@ async fn a_refused_urn_default_block_leaves_the_ledger_as_it_was() {
                 .stage_owned(seed.clone())
                 .sync_graph_payload(
                     GraphSel::Graph("urn:default".to_string()),
-                    GraphPayload::Rdf(turtle),
+                    GraphPayload::turtle(turtle),
                     false,
                 )
                 .execute()
@@ -1263,7 +1417,7 @@ async fn a_refused_urn_default_block_leaves_the_ledger_as_it_was() {
             "Graph Store insert block",
             fluree
                 .stage_owned(seed.clone())
-                .insert_graph_payload(GraphSel::Default, GraphPayload::Rdf(block))
+                .insert_graph_payload(GraphSel::Default, GraphPayload::turtle(block))
                 .execute()
                 .await,
         ),

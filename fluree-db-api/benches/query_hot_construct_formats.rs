@@ -225,7 +225,7 @@ fn bench_construct_formats(c: &mut Criterion) {
                 .stage(&handle)
                 .insert_graph_payload(
                     GraphSel::Graph(NAMED_GRAPH.to_string()),
-                    GraphPayload::Rdf(&turtle),
+                    GraphPayload::turtle(&turtle),
                 )
                 .execute()
                 .await

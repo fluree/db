@@ -226,9 +226,10 @@ pub use graph_source::{
 pub use graph_transact_builder::{GraphTransactBuilder, StagedGraph};
 #[cfg(not(target_arch = "wasm32"))]
 pub use import::{
-    is_bulk_import_file, scan_directory_format, CreateBuilder, DirectoryFormat,
-    EffectiveImportSettings, GraphImportTarget, ImportBuilder, ImportConfig, ImportError,
-    ImportPhase, ImportResult, ImportSummary, ImportedGraph, RemoteSource,
+    bulk_import_extensions, bulk_import_suffix, is_bulk_import_file, scan_directory_format,
+    CreateBuilder, DirectoryFormat, EffectiveImportSettings, GraphImportTarget, ImportBuilder,
+    ImportConfig, ImportError, ImportPhase, ImportResult, ImportSummary, ImportedGraph,
+    RemoteSource,
 };
 pub use ledger::CreateLedgerOptions;
 pub use ledger_info::{
@@ -467,8 +468,8 @@ pub use fluree_db_query::ir::Query;
 pub use fluree_db_query::parse::ParseError;
 pub use fluree_db_transact::{
     build_commit, lower_sparql_update, lower_sparql_update_ast, CommitOpts, CommitOptsRequest,
-    CommitReceipt, GraphSel, LowerError as SparqlUpdateLowerError, NamespaceRegistry, StagedCommit,
-    TransactError, Txn, TxnOpts, TxnType,
+    CommitReceipt, GraphSel, LowerError as SparqlUpdateLowerError, NamespaceRegistry, RdfInput,
+    RdfSyntax, StagedCommit, TransactError, Txn, TxnOpts, TxnType,
 };
 
 // Re-export SPARQL types (product feature; always enabled)
@@ -533,6 +534,19 @@ pub use fluree_db_core::{
 pub(crate) struct R2rmlProviders<'a> {
     pub(crate) provider: &'a dyn fluree_db_query::r2rml::R2rmlProvider,
     pub(crate) table_provider: &'a dyn fluree_db_query::r2rml::R2rmlTableProvider,
+}
+
+impl<'a> R2rmlProviders<'a> {
+    /// Both roles served by one provider, as [`r2rml_provider!`] builds it.
+    pub(crate) fn of<P>(provider: &'a P) -> Self
+    where
+        P: fluree_db_query::r2rml::R2rmlProvider + fluree_db_query::r2rml::R2rmlTableProvider,
+    {
+        Self {
+            provider,
+            table_provider: provider,
+        }
+    }
 }
 
 use async_trait::async_trait;

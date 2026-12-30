@@ -335,7 +335,7 @@ impl LookupOperator {
         let rewritten = super::rewrite_patterns_for_r2rml_source(
             &scope,
             &self.block.patterns,
-            &source.graph,
+            &source.graph_source_id,
             Some(mapping),
             false,
         )
@@ -508,7 +508,7 @@ async fn viewable(
 ) -> Result<Option<FxHashSet<Arc<str>>>> {
     let asked = source.asks.iter().flat_map(|ask| &ask.predicates).cloned();
     let mut shown: FxHashSet<Arc<str>> = asked.collect();
-    let verdicts = match R2rmlPolicyGate::build(scope, mapping, &source.graph).await? {
+    let verdicts = match R2rmlPolicyGate::build(scope, mapping, &source.graph_source_id).await? {
         None => None,
         Some(mut gate) => {
             gate.static_verdicts(scope, mapping, POLICY_SUBJECT_CAP)

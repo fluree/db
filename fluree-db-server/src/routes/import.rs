@@ -156,30 +156,37 @@ struct MintRequest {
     skolem_namespace: Option<String>,
 }
 
-/// Pipeline-native single-file extensions (importable as staged, and the only
-/// ones that may carry a `.gz`/`.zst` compression suffix).
-const SOURCE_DATA_EXTENSIONS: &[&str] = &[
-    "ttl", "nt", "nq", "trig", "jsonld", "json", "jsonl", "ndjson",
-];
-/// Extensions converted server-side to `.jsonl` shards before import.
+/// Extensions converted server-side to `.jsonl` shards before import. The
+/// converters read plain files only.
 const SOURCE_CONVERT_EXTENSIONS: &[&str] = &["csv", "cypher", "cyp", "cql"];
 
 /// Validate a source upload's filename and return the extension suffix the
-/// staged file must keep (e.g. `ttl`, `ttl.gz`, `csv`, `cypher`) so the bulk
+/// staged file must keep (e.g. `ttl`, `owl.gz`, `csv`, `cypher`) so the bulk
 /// pipeline's extension-based format sniffing sees the real format. Only the
 /// extension decides anything; the client's path never touches the
 /// filesystem, and its last component names the file only inside the job's
 /// own scratch dir ([`SourceImportOptions::file_name`]).
+///
+/// The data formats are the bulk import's own
+/// ([`fluree_db_api::bulk_import_suffix`]), so an upload takes exactly the
+/// files a local import of the same name reads.
 fn source_staged_extension(filename: &str) -> Result<String> {
     let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    if let Some(suffix) = fluree_db_api::bulk_import_suffix(FsPath::new(name)) {
+        return Ok(suffix);
+    }
     let mut parts: Vec<&str> = name.split('.').collect();
-    let compression = match parts.last() {
-        Some(&("gz" | "zst")) => {
-            let c = parts.pop().expect("checked last");
-            Some(c.to_ascii_lowercase())
-        }
-        _ => None,
-    };
+    let compression = parts
+        .last()
+        .filter(|c| {
+            ["gz", "zst", "zstd"]
+                .iter()
+                .any(|k| c.eq_ignore_ascii_case(k))
+        })
+        .map(|c| c.to_ascii_lowercase());
+    if compression.is_some() {
+        parts.pop();
+    }
     let ext = parts
         .last()
         .filter(|e| !e.is_empty() && parts.len() > 1)
@@ -189,17 +196,16 @@ fn source_staged_extension(filename: &str) -> Result<String> {
                 "source filename '{filename}' has no recognizable format extension"
             ))
         })?;
-    let is_data = SOURCE_DATA_EXTENSIONS.contains(&ext.as_str());
-    let is_convert = SOURCE_CONVERT_EXTENSIONS.contains(&ext.as_str());
-    if !is_data && !is_convert {
+    if !SOURCE_CONVERT_EXTENSIONS.contains(&ext.as_str()) {
         return Err(ServerError::bad_request(format!(
-            "unsupported source format '.{ext}'; supported: {} (optionally .gz/.zst), {}",
-            SOURCE_DATA_EXTENSIONS.join("/."),
+            "unsupported source format '.{ext}'; supported: .{} (optionally .gz/.zst), .{}",
+            fluree_db_api::bulk_import_extensions()
+                .collect::<Vec<_>>()
+                .join("/."),
             SOURCE_CONVERT_EXTENSIONS.join("/.")
         )));
     }
     match compression {
-        Some(c) if is_data => Ok(format!("{ext}.{c}")),
         Some(c) => Err(ServerError::bad_request(format!(
             "compressed {ext} is not supported (.{ext}.{c}); upload it uncompressed"
         ))),
@@ -222,10 +228,8 @@ pub(crate) fn source_import_supported(state: &AppState) -> bool {
 
 /// The source formats advertised in discovery (`import.source_formats`).
 pub(crate) fn advertised_source_formats() -> Vec<&'static str> {
-    SOURCE_DATA_EXTENSIONS
-        .iter()
-        .chain(SOURCE_CONVERT_EXTENSIONS)
-        .copied()
+    fluree_db_api::bulk_import_extensions()
+        .chain(SOURCE_CONVERT_EXTENSIONS.iter().copied())
         .collect()
 }
 
@@ -1043,4 +1047,49 @@ async fn import_status_local(state: Arc<AppState>, import_id: String) -> Result<
         body["error"] = serde_json::Value::String(error);
     }
     Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advertised_source_formats, source_staged_extension};
+
+    /// Every format the bulk import reads uploads, plain or compressed in any
+    /// spelling the import accepts, and is advertised.
+    #[test]
+    fn every_bulk_import_format_uploads_and_is_advertised() {
+        let advertised = advertised_source_formats();
+        for ext in fluree_db_api::bulk_import_extensions() {
+            assert!(advertised.contains(&ext), "{ext} not in {advertised:?}");
+            assert_eq!(
+                source_staged_extension(&format!("dir/data.{ext}")).unwrap(),
+                ext
+            );
+            assert_eq!(
+                source_staged_extension(&format!("DATA.{}.GZ", ext.to_uppercase())).unwrap(),
+                format!("{ext}.gz")
+            );
+            assert_eq!(
+                source_staged_extension(&format!("data.{ext}.zstd")).unwrap(),
+                format!("{ext}.zst")
+            );
+        }
+        assert_eq!(source_staged_extension("wine.owl").unwrap(), "owl");
+        assert_eq!(source_staged_extension("pets.rdf.zst").unwrap(), "rdf.zst");
+    }
+
+    /// The converted formats upload plain only; anything else is refused.
+    #[test]
+    fn converted_formats_upload_plain_and_others_are_refused() {
+        assert_eq!(source_staged_extension("people.CSV").unwrap(), "csv");
+        assert_eq!(source_staged_extension("graph.cypher").unwrap(), "cypher");
+        for name in [
+            "people.csv.gz",
+            "people.csv.ZSTD",
+            "data.parquet",
+            "data",
+            "data.gz",
+        ] {
+            assert!(source_staged_extension(name).is_err(), "{name}");
+        }
+    }
 }

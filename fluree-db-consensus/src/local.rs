@@ -177,52 +177,7 @@ impl Committer for LocalCommitter {
             // lock/clone/replace dance is needed here. Each body variant fixes
             // both the parser path and the insert/upsert/update semantics.
             let staged = self.fluree.stage(&ledger_handle);
-            let staged = match &body {
-                TransactionBody::JsonLdInsert(json) => staged.insert(json),
-                TransactionBody::JsonLdUpsert(json) => staged.upsert(json),
-                TransactionBody::JsonLdUpdate(json) => staged.update(json),
-                TransactionBody::JsonLdGraphSync { graph_iri, body } => staged.sync_graph_payload(
-                    crate::graph_sel(graph_iri),
-                    fluree_db_api::GraphPayload::JsonLd(body),
-                    false,
-                ),
-                TransactionBody::RdfGraphSync {
-                    graph_iri,
-                    text,
-                    allow_empty,
-                } => staged.sync_graph_payload(
-                    crate::graph_sel(graph_iri),
-                    fluree_db_api::GraphPayload::Rdf(text),
-                    *allow_empty,
-                ),
-                TransactionBody::GraphInsert { graph_iri, payload } => {
-                    let payload = match payload {
-                        crate::GraphBody::JsonLd(json) => fluree_db_api::GraphPayload::JsonLd(json),
-                        crate::GraphBody::Rdf(text) => fluree_db_api::GraphPayload::Rdf(text),
-                    };
-                    staged.insert_graph_payload(crate::graph_sel(graph_iri), payload)
-                }
-                TransactionBody::TurtleInsert(text) => staged.insert_turtle(text.as_str()),
-                TransactionBody::TurtleUpsert(text) | TransactionBody::TrigUpsert(text) => {
-                    staged.upsert_turtle(text.as_str())
-                }
-                TransactionBody::Sparql(query) => staged.sparql_update(query.as_str()),
-                TransactionBody::Retention { .. } => {
-                    unreachable!("a retention batch commits before staging")
-                }
-                TransactionBody::Cypher { .. } => {
-                    match cypher_txn.expect("cypher_txn is Some for a Cypher body") {
-                        CypherWriteUnderLock::Resolved(resolved) => {
-                            let staged = staged.txn(resolved.primary);
-                            match resolved.followup {
-                                Some(followup) => staged.txn_followup(followup),
-                                None => staged,
-                            }
-                        }
-                        CypherWriteUnderLock::Sequential(input) => staged.cypher_sequential(*input),
-                    }
-                }
-            };
+            let staged = crate::local::stage_body(staged, &body, cypher_txn);
             let mut builder = staged
                 .txn_opts(txn_opts.clone())
                 .commit_opts(commit_opts.clone())
@@ -592,6 +547,95 @@ pub(crate) async fn build_policy_context(
     )
     .await
     .map_err(execution_failure)
+}
+
+/// Point `staged` at `body`'s write. Both commit workers (local and Raft)
+/// stage through this, so a body cannot stage one way on a single node and
+/// another under Raft.
+pub(crate) fn stage_body<'a>(
+    staged: fluree_db_api::RefTransactBuilder<'a>,
+    body: &'a TransactionBody,
+    cypher_txn: Option<CypherWriteUnderLock>,
+) -> fluree_db_api::RefTransactBuilder<'a> {
+    use fluree_db_api::{GraphPayload, RdfInput, RdfSyntax};
+    match body {
+        TransactionBody::JsonLdInsert(json) => staged.insert(json),
+        TransactionBody::JsonLdUpsert(json) => staged.upsert(json),
+        TransactionBody::JsonLdUpdate(json) => staged.update(json),
+        TransactionBody::JsonLdGraphSync { graph_iri, body } => staged.sync_graph_payload(
+            crate::graph_sel(graph_iri),
+            GraphPayload::JsonLd(body),
+            false,
+        ),
+        TransactionBody::RdfGraphSync {
+            graph_iri,
+            text,
+            allow_empty,
+        } => staged.sync_graph_payload(
+            crate::graph_sel(graph_iri),
+            GraphPayload::turtle(text),
+            *allow_empty,
+        ),
+        TransactionBody::GraphInsert { graph_iri, payload } => {
+            let payload = match payload {
+                crate::GraphBody::JsonLd(json) => GraphPayload::JsonLd(json),
+                crate::GraphBody::Rdf(text) => GraphPayload::turtle(text),
+            };
+            staged.insert_graph_payload(crate::graph_sel(graph_iri), payload)
+        }
+        TransactionBody::TurtleInsert(text) => staged.insert_turtle(text),
+        TransactionBody::TurtleUpsert(text) | TransactionBody::TrigUpsert(text) => {
+            staged.upsert_turtle(text)
+        }
+        TransactionBody::RdfDocument {
+            syntax,
+            write,
+            text,
+        } => {
+            let input = RdfInput::new(
+                text,
+                match syntax {
+                    crate::RdfDocumentSyntax::RdfXml => RdfSyntax::RdfXml,
+                },
+            );
+            match write {
+                crate::RdfWrite::Insert => staged.insert_rdf(input),
+                crate::RdfWrite::Upsert => staged.upsert_rdf(input),
+                crate::RdfWrite::GraphSync {
+                    graph_iri,
+                    allow_empty,
+                } => staged.sync_graph_payload(
+                    crate::graph_sel(graph_iri),
+                    GraphPayload::Rdf(input),
+                    *allow_empty,
+                ),
+                crate::RdfWrite::GraphInsert { graph_iri } => staged
+                    .insert_graph_payload(crate::graph_sel(graph_iri), GraphPayload::Rdf(input)),
+            }
+        }
+        TransactionBody::Sparql(query) => staged.sparql_update(query.as_str()),
+        TransactionBody::Retention { .. } => {
+            unreachable!("a retention batch commits without the builder")
+        }
+        TransactionBody::Cypher { .. } => {
+            match cypher_txn.expect("cypher_txn is Some for a Cypher body") {
+                CypherWriteUnderLock::Resolved(resolved) => {
+                    let staged = staged.txn(resolved.primary);
+                    match resolved.followup {
+                        Some(followup) => staged.txn_followup(followup),
+                        None => staged,
+                    }
+                }
+                // Multi-clause plan: the sequential driver stages it
+                // clause-by-clause inside the builder against the locked
+                // state (the worker is the single serialized writer, so the
+                // under-lock contract holds). Under Raft a trailing RETURN
+                // was rejected at submission: the receipt path has no
+                // channel for it.
+                CypherWriteUnderLock::Sequential(input) => staged.cypher_sequential(*input),
+            }
+        }
+    }
 }
 
 /// A Cypher write statement resolved under the serialized commit path:

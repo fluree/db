@@ -778,6 +778,43 @@ async fn source_upload_json_extension_imports_as_jsonld() {
     assert_eq!(handle.snapshot.t, 1);
 }
 
+/// An RDF/XML upload (`.owl`) runs the bulk pipeline, as `create --from` does
+/// locally: the server reads the formats the import reads.
+#[tokio::test]
+async fn source_upload_owl_imports_rdf_xml() {
+    let (_tmp, state) = presign_test_state().await;
+    let dst = "src-owl/data:main";
+    let owl = br#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:ex="http://example.org/ns/">
+  <ex:User rdf:about="http://example.org/ns/alice"><ex:name>Alice</ex:name></ex:User>
+  <ex:User rdf:about="http://example.org/ns/bob"><ex:name>Bob</ex:name></ex:User>
+</rdf:RDF>
+"#
+    .to_vec();
+
+    let final_status = run_source_upload(&state, dst, "people.owl", owl).await;
+    assert_eq!(
+        final_status["status"], "succeeded",
+        "RDF/XML should import: {final_status:?}"
+    );
+    let handle = state.fluree.ledger(dst).await.expect("load imported");
+    let query = json!({
+        "select": ["?name"],
+        "where": { "@id": "?s", "@type": "ex:User", "ex:name": "?name" },
+        "@context": { "ex": "http://example.org/ns/" }
+    });
+    let db = GraphDb::from_ledger_state(&handle);
+    let out = state
+        .fluree
+        .query(&db, &query)
+        .await
+        .expect("query")
+        .to_jsonld(&handle.snapshot)
+        .expect("to_jsonld");
+    assert_eq!(out.as_array().expect("array").len(), 2, "{out}");
+}
+
 #[tokio::test]
 async fn source_upload_cypher_converts_then_imports() {
     let (_tmp, state) = presign_test_state().await;
@@ -920,8 +957,9 @@ async fn discovery_advertises_source_upload_when_presign_enabled() {
     let formats = body["import"]["source_formats"]
         .as_array()
         .expect("source_formats");
-    assert!(formats.iter().any(|f| f == "ttl"), "{formats:?}");
-    assert!(formats.iter().any(|f| f == "cypher"), "{formats:?}");
+    for format in ["ttl", "rdf", "owl", "jsonl", "cypher"] {
+        assert!(formats.iter().any(|f| f == format), "{format}: {formats:?}");
+    }
 }
 
 #[tokio::test]

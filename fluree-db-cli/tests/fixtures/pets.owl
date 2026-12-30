@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [ <!ENTITY xsd "http://www.w3.org/2001/XMLSchema#"> ]>
+<!-- written by hand -->
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:ex="http://example.org/">
+  <owl:Class rdf:about="http://example.org/Pet">
+    <rdfs:label xml:lang="en">Pet</rdfs:label>
+    <owl:unionOf rdf:parseType="Collection">
+      <rdf:Description rdf:about="http://example.org/Cat"/>
+      <rdf:Description rdf:about="http://example.org/Dog"/>
+      <rdf:Description rdf:about="http://example.org/Bird"/>
+    </owl:unionOf>
+  </owl:Class>
+  <owl:Class rdf:about="http://example.org/Cat">
+    <rdfs:label xml:lang="en">Cat</rdfs:label>
+  </owl:Class>
+  <owl:DatatypeProperty rdf:about="http://example.org/age">
+    <rdfs:range rdf:resource="&xsd;integer"/>
+  </owl:DatatypeProperty>
+  <ex:Cat rdf:about="http://example.org/tom">
+    <ex:age rdf:datatype="&xsd;integer">3</ex:age>
+    <ex:name>Tom</ex:name>
+  </ex:Cat>
+</rdf:RDF>

@@ -167,6 +167,26 @@ fn merge_min_t_requirement(requirements: &mut BTreeMap<String, i64>, ledger_id: 
     }
 }
 
+/// `error`, from loading `ledger_id` to wait for a minimum `t` on it, as the
+/// client gets it. A graph source has no `t` to wait for (the requirement
+/// came from an `@t:` pin or a `Fluree-Min-T` header): an id that names one
+/// is refused by that reason, as its view refuses an `@t:` pin, rather than
+/// answered as a missing ledger.
+async fn min_t_refuses_graph_source(
+    state: &AppState,
+    ledger_id: &str,
+    error: ApiError,
+) -> ServerError {
+    if error.is_not_found() {
+        match state.fluree.is_graph_source(ledger_id).await {
+            Ok(true) => return ServerError::Api(ApiError::graph_source_ledger_time()),
+            Ok(false) => {}
+            Err(e) => return ServerError::Api(e),
+        }
+    }
+    ServerError::Api(error)
+}
+
 pub(crate) async fn await_query_min_t_requirements(
     state: &AppState,
     requirements: BTreeMap<String, i64>,
@@ -186,11 +206,9 @@ pub(crate) async fn await_query_min_t_requirements(
     for (ledger_id, min_t) in requirements {
         // `refresh()` does not cold-load. Ensure a cache entry exists before
         // enforcing min_t so first request on a warm process can still wait.
-        state
-            .fluree
-            .ledger_cached(&ledger_id)
-            .await
-            .map_err(ServerError::Api)?;
+        if let Err(e) = state.fluree.ledger_cached(&ledger_id).await {
+            return Err(min_t_refuses_graph_source(state, &ledger_id, e).await);
+        }
 
         let mut delay = Duration::from_millis(25);
         loop {
@@ -390,7 +408,7 @@ impl SparqlParams {
     /// the query routes refuse it as they refuse any SPARQL UPDATE. Any other
     /// form body is left alone.
     pub(crate) fn absorb_form_body(&mut self, credential: &mut MaybeCredential) -> Result<()> {
-        if credential.is_sparql || credential.is_sparql_update || !is_form_encoded(credential) {
+        if credential.syntax != crate::extract::BodySyntax::Form {
             return Ok(());
         }
         let Ok(body) = std::str::from_utf8(&credential.body) else {
@@ -398,7 +416,7 @@ impl SparqlParams {
         };
         let pairs = super::sparql_protocol::decode_pairs(body)?;
         if pairs.iter().any(|(k, _)| k == "update") {
-            credential.is_sparql_update = true;
+            credential.syntax = crate::extract::BodySyntax::SparqlUpdate;
             return Ok(());
         }
         if !pairs.iter().any(|(k, _)| k == "query") {
@@ -407,7 +425,7 @@ impl SparqlParams {
         self.apply_pairs(pairs)?;
         let sparql = self.query.take().unwrap_or_default();
         credential.body = axum::body::Bytes::from(sparql);
-        credential.is_sparql = true;
+        credential.syntax = crate::extract::BodySyntax::SparqlQuery;
         Ok(())
     }
 
@@ -489,16 +507,6 @@ where
     }
 }
 
-/// The SPARQL text of the request, with the protocol dataset applied.
-///
-fn is_form_encoded(credential: &MaybeCredential) -> bool {
-    credential
-        .headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("application/x-www-form-urlencoded"))
-}
-
 /// If a `?query=` URL parameter is present and the credential body is empty,
 /// the query param value is the SPARQL string; otherwise the credential body.
 /// `default-graph-uri` / `named-graph-uri` then replace the query's own
@@ -541,7 +549,7 @@ pub(crate) fn is_sparql_request(
     credential: &MaybeCredential,
     params: &SparqlParams,
 ) -> bool {
-    headers.is_sparql_query() || credential.is_sparql || params.query.is_some()
+    headers.is_sparql_query() || credential.is_sparql() || params.query.is_some()
 }
 
 // ============================================================================
@@ -731,6 +739,16 @@ fn jsonld_query_has_context(query: &JsonValue) -> bool {
     query.get("@context").is_some() || query.get("context").is_some()
 }
 
+/// The default context stored for `ledger_id`; none for an id that names a
+/// graph source, which stores none.
+async fn stored_default_context(state: &AppState, ledger_id: &str) -> Result<Option<JsonValue>> {
+    match state.fluree.get_default_context(ledger_id).await {
+        Ok(ctx) => Ok(ctx),
+        Err(e) if e.is_not_found() && state.fluree.is_graph_source(ledger_id).await? => Ok(None),
+        Err(e) => Err(ServerError::Api(e)),
+    }
+}
+
 pub(crate) async fn inject_default_context_if_requested(
     state: &AppState,
     ledger_id: &str,
@@ -741,12 +759,7 @@ pub(crate) async fn inject_default_context_if_requested(
         return Ok(());
     }
 
-    if let Some(ctx) = state
-        .fluree
-        .get_default_context(ledger_id)
-        .await
-        .map_err(ServerError::Api)?
-    {
+    if let Some(ctx) = stored_default_context(state, ledger_id).await? {
         if let Some(obj) = query.as_object_mut() {
             obj.insert("@context".to_string(), ctx);
         }
@@ -763,11 +776,7 @@ async fn attach_default_context_to_graph(
     if !use_default_context {
         return Ok(graph);
     }
-    let ctx = state
-        .fluree
-        .get_default_context(ledger_id)
-        .await
-        .map_err(ServerError::Api)?;
+    let ctx = stored_default_context(state, ledger_id).await?;
     Ok(graph.with_default_context(ctx))
 }
 
@@ -883,8 +892,8 @@ pub async fn query(
         Some(input_format),
     );
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.query_caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
     let span = tracing::Span::current();
 
@@ -902,7 +911,7 @@ pub async fn query(
         ));
     }
     // SPARQL UPDATE should use the update endpoint, not query
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         let error = ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/query",
         );
@@ -1298,8 +1307,8 @@ pub async fn query_ledger(
         Some(input_format),
     );
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.query_caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
     let span = tracing::Span::current();
 
@@ -1318,7 +1327,7 @@ pub async fn query_ledger(
     }
 
     // SPARQL UPDATE should use the update endpoint, not query
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         let error = ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update/<ledger...> endpoint, not /v1/fluree/query/<ledger...>",
         );
@@ -1637,6 +1646,35 @@ pub async fn query_ledger_tail(
     .await
 }
 
+/// `error`, from loading `ledger` to explain a query against it (unreported:
+/// [`load_ledger_or_missing`]), as the client gets it. Explain plans against
+/// a ledger's own indexes and has no plan for a graph source, which runs a
+/// query in its source engine; a not-found for an id that names one is
+/// refused by that reason ([`ApiError::explain_graph_source`], as the API's
+/// explain refuses a graph source's view), and only a name that is neither
+/// is reported as a missing ledger.
+async fn explain_refuses_graph_source(
+    state: &AppState,
+    ledger: &str,
+    error: ServerError,
+    span: &tracing::Span,
+) -> ServerError {
+    if !matches!(&error, ServerError::Api(e) if e.is_not_found()) {
+        return error;
+    }
+    match state.fluree.is_graph_source(ledger).await {
+        Ok(true) => {
+            set_span_error_code(span, "error:BadRequest");
+            ServerError::Api(ApiError::explain_graph_source(ledger))
+        }
+        Ok(false) => {
+            report_missing_ledger(span, &error);
+            error
+        }
+        Err(e) => ServerError::Api(e),
+    }
+}
+
 /// Explain a query plan with ledger in path.
 ///
 /// POST /:ledger/explain
@@ -1685,8 +1723,8 @@ pub async fn explain_ledger(
     // As `/query`: `analyze=true` runs the query, so it runs under the
     // request's verified identity, timeout and disconnect handling.
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.query_caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
     async move {
         let span = tracing::Span::current();
 
@@ -1705,7 +1743,7 @@ pub async fn explain_ledger(
         }
 
         // SPARQL UPDATE should use the update endpoint, not explain
-        if headers.is_sparql_update() || credential.is_sparql_update {
+        if headers.is_sparql_update() || credential.is_sparql_update() {
             let error = ServerError::bad_request(
                 "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/explain",
             );
@@ -1808,7 +1846,12 @@ pub async fn explain_ledger(
             await_query_min_t_requirements(state.as_ref(), min_t_requirements).await?;
 
             let ledger_id = ledger.clone();
-            let loaded = load_ledger_for_query(&state, &ledger_id, &span).await?;
+            let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+                }
+            };
             let db = match &path.pin {
                 None => fluree_db_api::GraphDb::from_ledger_state(&loaded),
                 Some(pin) => state
@@ -1871,8 +1914,16 @@ pub async fn explain_ledger(
                         .db_at_with_default_context(&ledger, pin.spec.clone())
                         .await
                 }
-            }
-            .map_err(ServerError::Api)?;
+            };
+            let view = match view {
+                Ok(view) => view,
+                Err(e) => {
+                    return Err(
+                        explain_refuses_graph_source(&state, &ledger, ServerError::Api(e), &span)
+                            .await,
+                    )
+                }
+            };
             let view = crate::routes::policy_auth::wrap_authorized_view(&state, view, &headers).await?;
             let result = state
                 .fluree
@@ -1969,7 +2020,12 @@ pub async fn explain_ledger(
             return Ok(Json(result));
         }
 
-        let loaded = load_ledger_for_query(&state, &ledger_id, &span).await?;
+        let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+            }
+        };
         let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
         let db = crate::routes::policy_auth::wrap_jsonld_view(&state, db, &query_json, &headers).await?;
         let result = state
@@ -3360,7 +3416,7 @@ async fn execute_query(
                     return execute_dataset_query(state, ledger_id, query_json, &span).await;
                 }
                 report_missing_ledger(&span, &e);
-                return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
+                return Err(e);
             }
         };
         let graph = state
@@ -3839,16 +3895,16 @@ async fn execute_cypher_ledger(
     // `policy`, `policy-values`, and `default-allow` (same as SPARQL).
     let qc_opts = crate::routes::policy_auth::bound_governance(identity, headers)?;
 
-    let view = match &path.pin {
-        None => state.fluree.db_with_default_context(ledger_id).await,
-        Some(pin) => {
-            state
-                .fluree
-                .db_at_with_default_context(ledger_id, pin.spec.clone())
-                .await
-        }
-    }
-    .map_err(ServerError::Api)?;
+    // The id may name a graph source: Cypher reads one as it does a ledger.
+    let spec = path
+        .pin
+        .as_ref()
+        .map_or(TimeSpec::Latest, |pin| pin.spec.clone());
+    let view = state
+        .fluree
+        .db_with_default_context_or_graph_source(ledger_id, spec)
+        .await
+        .map_err(ServerError::Api)?;
     // Wrap the view with policy when any policy input is present (identity,
     // policy-class, inline policy, etc.), so restricted data is filtered.
     let view = if qc_opts.has_any_policy_inputs() {
@@ -4290,7 +4346,7 @@ async fn execute_sparql_ledger(
                 .into_response());
         }
 
-        // Shared storage mode: use load_ledger_for_query with freshness checking.
+        // Shared storage mode: use load_ledger_or_missing with freshness checking.
         // The alias may name a graph source (Iceberg/R2RML) rather than a ledger;
         // on a clean not-found, resolve it through the graph-source-aware single
         // target path (`graph().query()` auto-enables R2RML), which queries it via
@@ -4373,7 +4429,7 @@ async fn execute_sparql_ledger(
                         .into_response());
                 }
                 report_missing_ledger(&span, &e);
-                return Err(ServerError::Api(ApiError::NotFound(ledger_id.to_string())));
+                return Err(e);
             }
         };
         let graph = attach_default_context_to_graph(
@@ -4653,7 +4709,7 @@ pub async fn explain(
         }
 
         // SPARQL UPDATE should use the update endpoint, not explain
-        if headers.is_sparql_update() || credential.is_sparql_update {
+        if headers.is_sparql_update() || credential.is_sparql_update() {
             let error = ServerError::bad_request(
                 "SPARQL UPDATE requests should use the /v1/fluree/update endpoint, not /v1/fluree/explain",
             );
@@ -4738,7 +4794,12 @@ pub async fn explain(
                 return Ok(Json(result));
             }
 
-            let loaded = load_ledger_for_query(&state, &ledger_id, &span).await?;
+            let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+                }
+            };
             let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
             let db = crate::routes::policy_auth::wrap_authorized_view(&state, db, &headers).await?;
             let result = {
@@ -4836,7 +4897,12 @@ pub async fn explain(
         }
 
         // Execute explain (HEAD fast path)
-        let loaded = load_ledger_for_query(&state, &ledger_id, &span).await?;
+        let loaded = match load_ledger_or_missing(&state, &ledger_id, &span).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                return Err(explain_refuses_graph_source(&state, &ledger_id, e, &span).await)
+            }
+        };
         let db = fluree_db_api::GraphDb::from_ledger_state(&loaded);
         let db = crate::routes::policy_auth::wrap_jsonld_view(&state, db, &query_json, &headers).await?;
         let result = match state.fluree.explain(&db, &query_json).await {
@@ -4860,19 +4926,26 @@ pub async fn explain(
 
 // ===== Peer mode support =====
 
-/// Load a ledger for query execution.
-///
-/// In transaction mode, simply loads the ledger via ledger_cached().
-/// In peer mode, either storage access mode, checks if the local ledger is stale vs SSE
-/// watermarks and reloads if needed using LedgerManager::reload() for coalesced reloading.
-pub(crate) async fn load_ledger_for_query(
+/// [`load_ledger_or_missing`] for a path that also serves graph sources: the
+/// ledger's state, or `None` when no ledger has the id and a graph source
+/// does. A name that is neither keeps the ledger's not-found.
+pub(crate) async fn load_ledger_or_graph_source(
     state: &AppState,
     ledger_id: &str,
     span: &tracing::Span,
-) -> Result<LedgerState> {
-    load_ledger_or_missing(state, ledger_id, span)
-        .await
-        .inspect_err(|e| report_missing_ledger(span, e))
+) -> Result<Option<LedgerState>> {
+    match load_ledger_or_missing(state, ledger_id, span).await {
+        Ok(ledger) => Ok(Some(ledger)),
+        Err(ServerError::Api(e))
+            if e.is_not_found() && state.fluree.is_graph_source(ledger_id).await? =>
+        {
+            Ok(None)
+        }
+        Err(e) => {
+            report_missing_ledger(span, &e);
+            Err(e)
+        }
+    }
 }
 
 /// Marks the request failed for want of a ledger. Does nothing for any other
@@ -4886,10 +4959,16 @@ pub(crate) fn report_missing_ledger(span: &tracing::Span, error: &ServerError) {
     }
 }
 
-/// [`load_ledger_for_query`] for a caller that, finding no such ledger, goes
-/// on to try the name as a graph source. A clean not-found is returned
-/// unreported; the caller reports it with [`report_missing_ledger`] only if
-/// the name turns out to be nothing at all.
+/// Load a ledger for query execution.
+///
+/// In transaction mode, simply loads the ledger via ledger_cached().
+/// In peer mode, either storage access mode, checks if the local ledger is stale vs SSE
+/// watermarks and reloads if needed using LedgerManager::reload() for coalesced reloading.
+///
+/// Every query path can name a graph source as well as a ledger, so a clean
+/// not-found is returned unreported: the caller tries the name as a graph
+/// source and reports it with [`report_missing_ledger`] only if the name turns
+/// out to be nothing at all.
 pub(crate) async fn load_ledger_or_missing(
     state: &AppState,
     ledger_id: &str,
@@ -5280,8 +5359,8 @@ pub async fn multi_query(
     );
 
     let timeout_ms = state.config.query_timeout_ms;
-    let server_identity = headers.server_identity.clone();
-    crate::query_control::run_query_task(timeout_ms, server_identity, move || async move {
+    let caller = headers.query_caller();
+    crate::query_control::run_query_task(timeout_ms, caller, move || async move {
         async move {
             let span = tracing::Span::current();
             tracing::info!(status = "start", "multi-query request received");

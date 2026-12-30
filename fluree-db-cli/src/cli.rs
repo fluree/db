@@ -670,9 +670,10 @@ pub enum Commands {
         ledger: String,
 
         /// Import data from a file or directory.
-        /// Accepts a single .ttl, .nt, .nq, .json, .jsonld, or .jsonl/.ndjson
-        /// file, or a directory of .ttl/.nt/.nq/.trig, .jsonld, or
-        /// .jsonl/.ndjson files (bulk import, bypasses novelty).
+        /// Accepts a single .ttl, .nt, .nq, .rdf/.owl (RDF/XML), .json, .jsonld,
+        /// or .jsonl/.ndjson file, or a directory of .ttl/.nt/.nq/.trig/.rdf/
+        /// .owl, .jsonld, or .jsonl/.ndjson files (bulk import, bypasses
+        /// novelty).
         /// Also accepts `.csv` node/relationship files (neo4j-admin header
         /// convention) and `.cypher`/`.cyp`/`.cql` scripts of CREATE /
         /// MATCH…CREATE statements — a single file or a directory of them.
@@ -826,9 +827,10 @@ pub enum Commands {
         /// Optional ledger name and/or inline data
         ///
         /// With 0 args: uses active ledger; provide data via -e, -f, or stdin.
-        /// With 1 arg: if it looks like data (JSON or Turtle), uses it as
-        ///   inline data with the active ledger; if it's an existing file,
-        ///   reads from it; otherwise treats it as a ledger name.
+        /// With 1 arg: if it looks like data (JSON, Turtle or RDF/XML), uses
+        ///   it as inline data with the active ledger; if it's an existing
+        ///   file, reads from it; if it holds whitespace, it is inline data
+        ///   too (no ledger name does); otherwise it is a ledger name.
         /// With 2 args: first is ledger name, second is inline data.
         #[arg(num_args = 0..=2)]
         #[arg(verbatim_doc_comment)]
@@ -840,7 +842,7 @@ pub enum Commands {
         #[arg(short = 'l', long)]
         ledger: Option<String>,
 
-        /// Inline data expression (Turtle or JSON-LD).
+        /// Inline data expression (Turtle, JSON-LD or RDF/XML).
         #[arg(short = 'e', long = "expr")]
         expr: Option<String>,
 
@@ -848,7 +850,8 @@ pub enum Commands {
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
 
-        /// Data format (turtle, trig or jsonld); auto-detected if omitted
+        /// Data format (turtle, ntriples, trig, jsonld or rdfxml); auto-detected
+        /// from the file extension or the content if omitted
         #[arg(long)]
         format: Option<String>,
 
@@ -917,9 +920,10 @@ pub enum Commands {
         /// Optional ledger name and/or inline data
         ///
         /// With 0 args: uses active ledger; provide data via -e, -f, or stdin.
-        /// With 1 arg: if it looks like data (JSON or Turtle), uses it as
-        ///   inline data with the active ledger; if it's an existing file,
-        ///   reads from it; otherwise treats it as a ledger name.
+        /// With 1 arg: if it looks like data (JSON, Turtle or RDF/XML), uses
+        ///   it as inline data with the active ledger; if it's an existing
+        ///   file, reads from it; if it holds whitespace, it is inline data
+        ///   too (no ledger name does); otherwise it is a ledger name.
         /// With 2 args: first is ledger name, second is inline data.
         #[arg(num_args = 0..=2)]
         #[arg(verbatim_doc_comment)]
@@ -931,7 +935,7 @@ pub enum Commands {
         #[arg(short = 'l', long)]
         ledger: Option<String>,
 
-        /// Inline data expression (Turtle or JSON-LD).
+        /// Inline data expression (Turtle, JSON-LD or RDF/XML).
         #[arg(short = 'e', long = "expr")]
         expr: Option<String>,
 
@@ -939,7 +943,8 @@ pub enum Commands {
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
 
-        /// Data format (turtle, trig or jsonld); auto-detected if omitted
+        /// Data format (turtle, ntriples, trig, jsonld or rdfxml); auto-detected
+        /// from the file extension or the content if omitted
         #[arg(long)]
         format: Option<String>,
 
@@ -956,9 +961,10 @@ pub enum Commands {
     /// Targets the default graph unless --graph names another.
     ///
     /// The target graph is the constant; the SOURCE of the desired contents
-    /// is pluggable. Today the source is RDF text (Turtle or JSON-LD) from a
-    /// file, inline expression, or stdin; the same command shape is where
-    /// mapped sources (R2RML over Iceberg / CSV / Excel) will plug in.
+    /// is pluggable. Today the source is RDF text (Turtle, TriG, JSON-LD or
+    /// RDF/XML) from a file, inline expression, or stdin; the same command
+    /// shape is where mapped sources (R2RML over Iceberg / CSV / Excel) will
+    /// plug in.
     ///
     /// Examples:
     ///   fluree sync mydb -f data.ttl
@@ -982,7 +988,7 @@ pub enum Commands {
         #[arg(short = 'g', long)]
         graph: Option<String>,
 
-        /// Inline data expression (Turtle or JSON-LD).
+        /// Inline data expression (Turtle, JSON-LD or RDF/XML).
         #[arg(short = 'e', long = "expr")]
         expr: Option<String>,
 
@@ -990,7 +996,8 @@ pub enum Commands {
         #[arg(short = 'f', long = "file")]
         file: Option<PathBuf>,
 
-        /// Data format (turtle or jsonld); auto-detected if omitted
+        /// Data format (turtle, ntriples, trig, jsonld or rdfxml); auto-detected
+        /// from the file extension or the content if omitted
         #[arg(long)]
         format: Option<String>,
 
@@ -1100,7 +1107,8 @@ pub enum Commands {
         file: Option<PathBuf>,
 
         /// Output format (json/jsonld, typed-json, cypher-json, table, csv, tsv,
-        /// or ndjson).
+        /// or ndjson; for a CONSTRUCT or DESCRIBE also turtle, ntriples,
+        /// rdfxml, trig or nquads, which write the graph as that syntax).
         ///
         /// Cypher queries default to cypher-json (Neo4j-compatible, native
         /// scalars); pass `--format jsonld` for the RDF JSON-LD form.
@@ -1375,7 +1383,8 @@ pub enum Commands {
     #[command(verbatim_doc_comment)]
     Validate {
         /// Ledger name (with optional :branch) or an RDF data file
-        /// (.ttl / .jsonld / .json). Defaults to the active ledger.
+        /// (.ttl / .nt / .jsonld / .json / .rdf / .owl). Defaults to the active
+        /// ledger.
         #[arg(num_args = 0..=1)]
         target: Option<String>,
 
@@ -1383,7 +1392,7 @@ pub enum Commands {
         #[arg(long)]
         graph: Option<String>,
 
-        /// SHACL shapes file (Turtle or JSON-LD). Replaces the ledger's
+        /// SHACL shapes file (Turtle, JSON-LD or RDF/XML). Replaces the ledger's
         /// attached shapes unless --include-attached is also set.
         #[arg(long, value_name = "FILE")]
         shacl: Option<PathBuf>,
@@ -3508,7 +3517,7 @@ pub enum OntologyAction {
     /// relations; enumerated columns become a class with a catalog record per
     /// value; primary keys are left out.
     ///
-    /// From RDF (Turtle or JSON-LD): the ontology with what the model reads
+    /// From RDF (Turtle, JSON-LD or RDF/XML): the ontology with what the model reads
     /// made explicit: SKOS labels and definitions moved into rdfs:label and
     /// rdfs:comment, identifier-style labels in words, OWL restrictions and
     /// other blank-node constructs dropped, and OWL axioms and annotation
@@ -3549,6 +3558,7 @@ pub enum OntologyAction {
 pub enum OntologyInputFormat {
     Turtle,
     Jsonld,
+    Rdfxml,
 }
 
 /// RDF syntaxes `fluree ontology` writes.
@@ -3612,6 +3622,7 @@ pub struct OntologyFromArgs {
 pub enum OntologyFromFormat {
     Turtle,
     Jsonld,
+    Rdfxml,
     Csv,
     Xlsx,
     Sql,

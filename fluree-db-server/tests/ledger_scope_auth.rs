@@ -818,3 +818,236 @@ async fn tokenless_mcp_applies_the_ledgers_policy_defaults() {
     let model = tool_text(&mcp_tool(&app, "", "get_data_model", json!({"ledger": "gov"})).await);
     assert!(model.contains("- Triples (flakes): 2"), "{model}");
 }
+
+/// A graph name that spells the address of something outside the request's
+/// ledgers reads as a name nothing has: an empty graph, on every query route,
+/// whether the name belongs to a graph source, to an index, or to nothing. A
+/// request that reads the source is told how to name it, which is of use only
+/// then.
+#[cfg(feature = "iceberg")]
+#[tokio::test]
+async fn a_graph_name_outside_the_requests_ledgers_reads_as_an_unknown_name() {
+    let signing_key = SigningKey::from_bytes(&[95; 32]);
+    let issuer = fluree_db_credential::did_from_pubkey(&signing_key.verifying_key().to_bytes());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = ServerConfig {
+        cors_enabled: false,
+        indexing_enabled: false,
+        storage_path: Some(tmp.path().to_path_buf()),
+        data_auth_mode: fluree_db_server::config::DataAuthMode::Required,
+        data_auth_trusted_issuers: vec![issuer.clone()],
+        mcp_enabled: true,
+        mcp_auth_trusted_issuers: vec![issuer],
+        ..Default::default()
+    };
+    let telemetry = TelemetryConfig::with_server_config(&cfg);
+    let state = Arc::new(AppState::new(cfg, telemetry).await.expect("AppState::new"));
+    let app = build_router(state.clone());
+    create_ledger(&app, "open").await;
+    insert_one(
+        &app,
+        "open:main",
+        "ex:a",
+        "A",
+        &write_scoped_token(&["open"], 95),
+    )
+    .await;
+    state
+        .fluree
+        .create_r2rml_graph_source(
+            fluree_db_api::R2rmlCreateConfig::new(
+                "source",
+                "https://example.invalid",
+                "db.people",
+                r#"@prefix rr: <http://www.w3.org/ns/r2rml#> .
+                   <http://example.org/mapping#M> a rr:TriplesMap ;
+                     rr:logicalTable [ rr:tableName "db.people" ] ;
+                     rr:subjectMap [ rr:template "http://example.org/person/{id}" ] ;
+                     rr:predicateObjectMap [
+                       rr:predicate <http://example.org/name> ;
+                       rr:objectMap [ rr:column "name" ] ] ."#,
+            )
+            .with_mapping_media_type("text/turtle"),
+        )
+        .await
+        .expect("register graph source");
+    state
+        .fluree
+        .publisher()
+        .expect("read-write nameservice")
+        .publish_graph_source(
+            "index",
+            "main",
+            fluree_db_nameservice::GraphSourceType::Bm25,
+            "{}",
+            &[],
+        )
+        .await
+        .expect("publish index record");
+
+    let sparql = "application/sparql-query";
+    let jsonld = "application/json";
+    // Each query, as (label, uri, content type, body), over graph `g`.
+    let requests = |g: &str| {
+        let body = "?s <http://example.org/name> ?name";
+        let scopes = [
+            (
+                "GRAPH",
+                format!("SELECT ?name FROM WHERE {{ GRAPH <{g}> {{ {body} }} }}"),
+            ),
+            (
+                "COUNT",
+                format!("SELECT (COUNT(*) AS ?n) FROM WHERE {{ GRAPH <{g}> {{ {body} }} }}"),
+            ),
+            (
+                "VALUES",
+                format!(
+                    "SELECT ?name FROM WHERE {{ VALUES ?g {{ <{g}> }} GRAPH ?g {{ {body} }} }}"
+                ),
+            ),
+        ];
+        let mut out = Vec::new();
+        for (shape, query) in scopes {
+            for route in ["query", "stream/query"] {
+                let on_ledger = format!("/v1/fluree/{route}/open:main");
+                out.push((
+                    format!("{shape} {route} ledger"),
+                    on_ledger.clone(),
+                    sparql,
+                    query.replace("FROM ", ""),
+                ));
+                out.push((
+                    format!("{shape} {route} ledger, FROM"),
+                    on_ledger,
+                    sparql,
+                    query.replace("FROM ", "FROM <open:main> "),
+                ));
+                out.push((
+                    format!("{shape} {route} connection"),
+                    format!("/v1/fluree/{route}"),
+                    sparql,
+                    query.replace("FROM ", "FROM <open:main> "),
+                ));
+            }
+        }
+        out.push((
+            "multi-query".to_string(),
+            "/v1/fluree/multi-query".to_string(),
+            jsonld,
+            json!({"queries": {
+                "sparql": {
+                    "language": "sparql",
+                    "query": format!(
+                        "SELECT ?name FROM <open:main> WHERE {{ GRAPH <{g}> {{ {body} }} }}"
+                    ),
+                },
+                "jsonld": {
+                    "language": "jsonld",
+                    "query": {
+                        "from": "open:main",
+                        "select": ["?name"],
+                        "where": [["graph", g, {"@id": "?s", "http://example.org/name": "?name"}]],
+                    },
+                },
+            }})
+            .to_string(),
+        ));
+        for route in ["query", "stream/query"] {
+            let mut query = json!({
+                "select": ["?name"],
+                "where": [["graph", g, {"@id": "?s", "http://example.org/name": "?name"}]],
+            });
+            out.push((
+                format!("JSON-LD {route} ledger"),
+                format!("/v1/fluree/{route}/open:main"),
+                jsonld,
+                query.to_string(),
+            ));
+            query["from"] = json!("open:main");
+            out.push((
+                format!("JSON-LD {route} connection"),
+                format!("/v1/fluree/{route}"),
+                jsonld,
+                query.to_string(),
+            ));
+        }
+        out
+    };
+    // A response with what varies from run to run taken out.
+    async fn answer(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+        ct: &str,
+        body: String,
+    ) -> (StatusCode, Vec<JsonValue>) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", ct)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let records = String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(|line| {
+                let mut v: JsonValue = serde_json::from_str(line).unwrap_or_else(|_| json!(line));
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("time");
+                    obj.remove("fuel");
+                }
+                if let Some(JsonValue::Object(snapshot)) = v.get_mut("snapshot") {
+                    snapshot.remove("asOf");
+                }
+                v
+            })
+            .filter(|v| v["type"] != json!("heartbeat"))
+            .collect();
+        (status, records)
+    }
+
+    let limited = read_scoped_token(&["open"], 95);
+    let reads_both = read_scoped_token(&["open", "source", "index"], 95);
+    let mut wrong = Vec::new();
+    for name in ["source:main", "urn:fluree:source:main", "index:main"] {
+        for ((label, uri, ct, body), (_, _, _, unknown)) in
+            requests(name).into_iter().zip(requests("nothing:main"))
+        {
+            let expected = answer(&app, &limited, &uri, ct, unknown).await;
+            if expected.0 != StatusCode::OK || format!("{:?}", expected.1).contains("error") {
+                wrong.push(format!("{label}, unknown name: {expected:?}"));
+            }
+            let got = answer(&app, &limited, &uri, ct, body.clone()).await;
+            if got != expected {
+                wrong.push(format!("{label} <{name}>: {got:?}, expected {expected:?}"));
+            }
+            // A constant name is refused with its reason to a request that
+            // reads what it names.
+            if !label.starts_with("VALUES") || name != "index:main" {
+                let told = answer(&app, &reads_both, &uri, ct, body).await;
+                if !format!("{:?}", told.1).contains("raph source") {
+                    wrong.push(format!("{label} <{name}>, reading both: {told:?}"));
+                }
+            }
+        }
+        let query = |g: &str| {
+            json!({"ledger": "open", "query":
+                format!("SELECT ?name WHERE {{ GRAPH <{g}> {{ ?s <http://example.org/name> ?name }} }}")})
+        };
+        let expected = mcp_tool(&app, &limited, "sparql_query", query("nothing:main")).await;
+        assert_ne!(expected["isError"], json!(true), "MCP: {expected}");
+        let got = mcp_tool(&app, &limited, "sparql_query", query(name)).await;
+        if got != expected {
+            wrong.push(format!("MCP <{name}>: {got}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

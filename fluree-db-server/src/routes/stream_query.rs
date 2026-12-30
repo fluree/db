@@ -43,7 +43,7 @@ use crate::routes::query::{
     await_query_min_t_requirements, collect_jsonld_min_t_requirements,
     collect_sparql_min_t_requirements, enforce_bearer_dataset_scope, get_ledger_id,
     has_policy_opts, inject_default_context_if_requested, inject_headers_into_query,
-    is_sparql_request, load_ledger_for_query, normalize_ledger_scoped_from,
+    is_sparql_request, load_ledger_or_graph_source, normalize_ledger_scoped_from,
     requires_dataset_features, resolve_sparql_text, PathLedger, SparqlParams,
 };
 use crate::state::AppState;
@@ -98,6 +98,7 @@ async fn stream_query_connection_inner(
         bearer.0.as_ref(),
         credential.did(),
     )?;
+    let caller = headers.query_caller();
     let span = tracing::Span::current();
 
     let data_auth = state.config.data_auth();
@@ -109,7 +110,7 @@ async fn stream_query_connection_inner(
             "Authentication required (signed request or Bearer token)",
         ));
     }
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         return Err(ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint",
         ));
@@ -151,9 +152,7 @@ async fn stream_query_connection_inner(
         // The auth-layer-verified identity gates `f:overrideControl` on the
         // ledgers' reasoning defaults, so planning carries it too.
         let plan_options = params
-            .bind(crate::query_control::options_for_identity(
-                headers.server_identity.as_ref(),
-            ))
+            .bind(crate::query_control::options_for_caller(&caller))
             .with_sparql_parse(std::sync::Arc::clone(&parsed));
         let dataset = fluree
             .build_stream_dataset_for_sparql_with_options(
@@ -206,8 +205,7 @@ async fn stream_query_connection_inner(
             }
         }
         enforce_bearer_dataset_scope(&query_json, &bearer, credential.is_signed(), &span)?;
-        let plan_options =
-            crate::query_control::options_for_identity(headers.server_identity.as_ref());
+        let plan_options = crate::query_control::options_for_caller(&caller);
         crate::routes::policy_auth::apply_authorization_to_opts(&mut query_json, &headers)?;
         let min_t = collect_jsonld_min_t_requirements(&headers, &query_json, Some(&ledger_id))?;
         await_query_min_t_requirements(state.as_ref(), min_t).await?;
@@ -233,7 +231,7 @@ async fn stream_query_connection_inner(
     };
 
     tracing::info!(status = "start", "connection streaming query started");
-    let mut response = finish_stream(&state, fluree, stream_plan, tracker);
+    let mut response = finish_stream(&state, fluree, stream_plan, tracker, &caller);
     response.headers_mut().extend(warn_headers);
     Ok(response)
 }
@@ -252,6 +250,7 @@ async fn stream_query_inner(
         bearer.0.as_ref(),
         credential.did(),
     )?;
+    let caller = headers.query_caller();
     let span = tracing::Span::current();
 
     // Enforce data auth if configured (Bearer token OR signed request).
@@ -265,7 +264,7 @@ async fn stream_query_inner(
         ));
     }
 
-    if headers.is_sparql_update() || credential.is_sparql_update {
+    if headers.is_sparql_update() || credential.is_sparql_update() {
         return Err(ServerError::bad_request(
             "SPARQL UPDATE requests should use the /v1/fluree/update endpoint",
         ));
@@ -317,9 +316,7 @@ async fn stream_query_inner(
         // (bearer/header), the server default policy class, and the
         // `Fluree-Policy*` / `Fluree-Default-Allow` headers.
         let plan_options = params
-            .bind(crate::query_control::options_for_identity(
-                headers.server_identity.as_ref(),
-            ))
+            .bind(crate::query_control::options_for_caller(&caller))
             .with_sparql_parse(std::sync::Arc::clone(&parsed));
         let identity = headers.identity.clone();
         let qc_opts = crate::routes::policy_auth::bound_governance(identity.as_deref(), &headers)?;
@@ -346,10 +343,20 @@ async fn stream_query_inner(
         );
         await_query_min_t_requirements(state.as_ref(), min_t).await?;
 
-        if qc_opts.has_any_policy_inputs() || has_dataset {
-            // Policy and/or FROM → connection/dataset streaming path (enforces
-            // policy exactly like /query). History range FROM..TO is a distinct
-            // path neither streaming path implements.
+        // The path's ledger, made fresh before its views load; `None` when the
+        // id names a graph source, which streams through the dataset path.
+        let ledger_state = load_ledger_or_graph_source(state.as_ref(), &ledger, &span).await?;
+        let plain = ledger_state.filter(|_| !(qc_opts.has_any_policy_inputs() || has_dataset));
+        if let Some(ledger_state) = plain {
+            // Plain single-ledger SPARQL (no policy, no FROM).
+            let input = OwnedStreamQuery::Sparql(sparql);
+            let plan =
+                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
+            (plan, stream_tracker_from_headers(&headers))
+        } else {
+            // Policy, FROM, or a graph source → connection/dataset streaming
+            // path (enforces policy exactly like /query). History range
+            // FROM..TO is a distinct path neither streaming path implements.
             if dataset_clause.and_then(|d| d.to_graph.as_ref()).is_some() {
                 return Err(ServerError::bad_request(
                     "SPARQL history range (FROM <...> TO <...>) is not supported on the \
@@ -371,8 +378,6 @@ async fn stream_query_inner(
                     fluree_db_api::LedgerRef::parse(&ledger)?,
                 ))
             };
-            // Ensure the head is fresh before view loading.
-            let _ = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
             let dataset = fluree
                 .build_stream_dataset_from_spec(&spec, &qc_opts)
                 .await
@@ -386,13 +391,6 @@ async fn stream_query_inner(
                 StreamPlan::Dataset { dataset, plan },
                 stream_tracker_from_headers(&headers),
             )
-        } else {
-            // Plain single-ledger SPARQL (no policy, no FROM).
-            let input = OwnedStreamQuery::Sparql(sparql);
-            let ledger_state = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
-            let plan =
-                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
-            (plan, stream_tracker_from_headers(&headers))
         }
     } else {
         let mut query_json: JsonValue = credential.body_json()?;
@@ -430,8 +428,7 @@ async fn stream_query_inner(
         }
         inject_headers_into_query(&mut query_json, &headers);
         enforce_bearer_dataset_scope(&query_json, &bearer, credential.is_signed(), &span)?;
-        let plan_options =
-            crate::query_control::options_for_identity(headers.server_identity.as_ref());
+        let plan_options = crate::query_control::options_for_caller(&caller);
         crate::routes::policy_auth::apply_authorization_to_opts(&mut query_json, &headers)?;
 
         // Freshness barrier + stored-default-context injection, before planning,
@@ -448,7 +445,20 @@ async fn stream_query_inner(
 
         let tracker = stream_tracker(Some(&query_json));
 
-        if requires_dataset_features(&query_json) || has_policy_opts(&query_json) {
+        // The path's ledger for a plain query; `None` for a dataset or policy
+        // query, or when the id names a graph source, which streams through
+        // the dataset path with the path id as its default graph.
+        let plain = if requires_dataset_features(&query_json) || has_policy_opts(&query_json) {
+            None
+        } else {
+            load_ledger_or_graph_source(state.as_ref(), &ledger, &span).await?
+        };
+        if let Some(ledger_state) = plain {
+            let input = OwnedStreamQuery::JsonLd(query_json);
+            let plan =
+                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
+            (plan, tracker)
+        } else {
             // Dataset path: give the spec the path ledger as its default graph
             // when the body named no dataset at all, then build the
             // policy-wrapped dataset and plan against it. A `fromNamed`-only
@@ -471,17 +481,11 @@ async fn stream_query_inner(
                 .await
                 .map_err(ServerError::Api)?;
             (StreamPlan::Dataset { dataset, plan }, tracker)
-        } else {
-            let input = OwnedStreamQuery::JsonLd(query_json);
-            let ledger_state = load_ledger_for_query(state.as_ref(), &ledger, &span).await?;
-            let plan =
-                plan_with_ledger_defaults(&state, ledger_state, &input, &plan_options).await?;
-            (plan, tracker)
         }
     };
 
     tracing::info!(status = "start", ledger = %ledger, "streaming query started");
-    let mut response = finish_stream(&state, fluree, stream_plan, tracker);
+    let mut response = finish_stream(&state, fluree, stream_plan, tracker, &caller);
     response.headers_mut().extend(warn_headers);
     Ok(response)
 }
@@ -520,9 +524,10 @@ fn finish_stream(
     fluree: Arc<fluree_db_api::Fluree>,
     stream_plan: StreamPlan,
     tracker: Tracker,
+    caller: &crate::query_control::QueryCaller,
 ) -> Response {
     let options =
-        crate::query_control::current_query_execution_options(state.config.query_timeout_ms);
+        crate::query_control::stream_execution_options(state.config.query_timeout_ms, caller);
     // Cancellation handle shared with the operators: a timeout timer already
     // fires on it; the disconnect guard below also fires it (ClientDisconnected)
     // when the client drops the response stream mid-execution.

@@ -37,6 +37,11 @@ pub(crate) fn bind_authorization(
         .map(std::string::ToString::to_string)
         .or_else(|| principal.and_then(|p| p.identity.clone()))
         .map(fluree_db_core::VerifiedIdentity::new);
+    // A signed request is not limited by a token beside it, as in the routes'
+    // own ledger checks.
+    headers.readable_ledgers = principal
+        .filter(|_| signed_identity.is_none())
+        .and_then(DataPrincipal::readable_ledgers);
 
     let authorization = if let Some(did) = signed_identity {
         Some(CredentialPolicy::Fixed(

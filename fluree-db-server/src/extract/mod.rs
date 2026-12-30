@@ -1,6 +1,7 @@
 //! Request extractors for Fluree-specific headers and content types
 
 mod bearer;
+mod body_syntax;
 mod credential;
 mod credential_policy;
 mod data_bearer;
@@ -10,6 +11,7 @@ mod tracking;
 
 pub(crate) use bearer::extract_bearer_token;
 pub use bearer::{EventsPrincipal, MaybeBearer};
+pub use body_syntax::{BodySyntax, RdfBody};
 pub use credential::{CredentialPayload, ExtractedCredential, MaybeCredential};
 pub(crate) use credential_policy::validate_pragma_selection;
 pub use credential_policy::CredentialPolicy;

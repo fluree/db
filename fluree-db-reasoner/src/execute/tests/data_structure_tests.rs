@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::same_as::SameAsTracker;
+use fluree_db_core::flake::FlakeMeta;
 
 #[test]
 fn test_delta_set_basic() {
@@ -144,4 +145,34 @@ fn test_recanonicalize_no_change_when_already_canonical() {
     if let FlakeValue::Ref(o) = &flake.o {
         assert_eq!(*o, sid(5));
     }
+}
+
+#[test]
+fn test_literals_differing_in_datatype_or_language_are_distinct() {
+    let literal = |dt: u16, lang: Option<&str>, i: Option<i32>| {
+        Flake::new(
+            sid(1),
+            sid(10),
+            FlakeValue::String("a".into()),
+            sid(dt),
+            1,
+            true,
+            FlakeMeta::from_parts(lang, i),
+        )
+    };
+    let mut delta = DeltaSet::new();
+    let mut derived = DerivedSet::new();
+    for flake in [
+        literal(100, None, None),
+        literal(101, None, None),
+        literal(100, Some("en"), None),
+        literal(100, Some("fr"), None),
+    ] {
+        delta.push(flake.clone());
+        assert!(derived.try_add(flake));
+    }
+    assert_eq!(delta.len(), 4);
+    assert!(!derived.try_add(literal(100, None, None)));
+    // List position is not part of literal identity.
+    assert!(!derived.try_add(literal(100, None, Some(0))));
 }

@@ -51,7 +51,7 @@ For N-Triples bodies, parsed as Turtle; accepted wherever Turtle is.
 ```http
 Content-Type: application/rdf+xml
 ```
-RDF/XML is an output format only; it is not accepted as a request body.
+For RDF/XML bodies, as OWL tools write them. Supported wherever Turtle is: `/insert` (fast direct path), `/upsert`, `/sync` and the Graph Store `/data` endpoint. RDF/XML has no named graphs. A malformed body is a `400` whose message names its line and column.
 
 ### Accept
 

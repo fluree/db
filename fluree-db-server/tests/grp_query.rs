@@ -1,3 +1,5 @@
+#[path = "concurrent_first_queries.rs"]
+mod concurrent_first_queries;
 #[path = "cypher_http_integration.rs"]
 mod cypher_http_integration;
 #[cfg(feature = "delta")]
@@ -5,6 +7,8 @@ mod cypher_http_integration;
 mod delta_http_integration;
 #[path = "graph_source_format_gating.rs"]
 mod graph_source_format_gating;
+#[path = "graph_source_request_paths.rs"]
+mod graph_source_request_paths;
 #[path = "graph_source_unmapped.rs"]
 mod graph_source_unmapped;
 #[path = "ledger_route_config_defaults.rs"]

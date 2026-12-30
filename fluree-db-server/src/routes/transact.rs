@@ -23,7 +23,7 @@
 use crate::config::ServerRole;
 use crate::error::{Result, ServerError};
 use crate::extract::tracking_headers;
-use crate::extract::{FlureeHeaders, MaybeCredential, MaybeDataBearer};
+use crate::extract::{BodySyntax, FlureeHeaders, MaybeCredential, MaybeDataBearer, RdfBody};
 use crate::state::AppState;
 use crate::telemetry::{
     create_request_span, extract_request_id, extract_trace_id, set_span_error_code,
@@ -38,8 +38,8 @@ use fluree_db_api::{
     TxnType,
 };
 use fluree_db_consensus::{
-    GraphBody, IdempotencyKey, SubmissionError, TransactionBody, TransactionReceipt,
-    TransactionRequest,
+    GraphBody, IdempotencyKey, RdfDocumentSyntax, RdfWrite, SubmissionError, TransactionBody,
+    TransactionReceipt, TransactionRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -532,24 +532,7 @@ fn maybe_rewrite_form_encoded_update(
     credential: &mut MaybeCredential,
     using: &mut crate::routes::sparql_protocol::UsingParams,
 ) -> Result<()> {
-    // Only act when none of the typed content-type flags are already set
-    if credential.is_sparql_update
-        || credential.is_sparql
-        || credential.is_turtle
-        || credential.is_trig
-    {
-        return Ok(());
-    }
-
-    // Check Content-Type header for form-urlencoded
-    let is_form = credential
-        .headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.contains("application/x-www-form-urlencoded"))
-        .unwrap_or(false);
-
-    if !is_form {
+    if credential.syntax != BodySyntax::Form {
         return Ok(());
     }
 
@@ -573,7 +556,7 @@ fn maybe_rewrite_form_encoded_update(
         }
         using.extend_from_pairs(&crate::routes::sparql_protocol::decode_pairs(body_str)?);
         credential.body = axum::body::Bytes::from(sparql.clone());
-        credential.is_sparql_update = true;
+        credential.syntax = BodySyntax::SparqlUpdate;
     }
     Ok(())
 }
@@ -772,15 +755,7 @@ async fn update_local(
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
     // Detect input format before span creation so otel.name is set at open time
-    let input_format = if credential.is_sparql_update() {
-        "sparql-update"
-    } else if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "update",
@@ -821,12 +796,12 @@ async fn update_local(
             ));
         }
 
-        // Update does not accept Turtle/TriG. Use /insert or /upsert.
-        if credential.is_turtle_or_trig() {
+        // Update does not accept RDF text. Use /insert or /upsert.
+        if credential.rdf().is_some() {
             set_span_error_code(&span, "error:BadRequest");
             return Err(ServerError::bad_request(
-                "Turtle/TriG is not supported on the update endpoint. \
-                 Use /v1/fluree/insert for Turtle inserts, /v1/fluree/upsert for Turtle/TriG upserts, \
+                "RDF text (Turtle, TriG, RDF/XML) is not supported on the update endpoint. \
+                 Use /v1/fluree/insert to insert it, /v1/fluree/upsert to upsert it, \
                  or send JSON-LD/SPARQL UPDATE to /v1/fluree/update.",
             ));
         }
@@ -937,17 +912,7 @@ async fn update_ledger_local(
 
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_sparql_update() {
-        "sparql-update"
-    } else if headers.is_cypher_query() {
-        "cypher"
-    } else if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "update",
@@ -981,7 +946,11 @@ async fn update_ledger_local(
 
         // Cypher write (Content-Type: application/cypher) — ledger from path.
         if headers.is_cypher_query() {
-            tracing::info!(status = "start", format = "cypher", "Cypher write request received");
+            tracing::info!(
+                status = "start",
+                format = "cypher",
+                "Cypher write request received"
+            );
             let cypher = credential.body_string()?;
             return execute_cypher_transact(
                 &state,
@@ -995,12 +964,12 @@ async fn update_ledger_local(
             .await;
         }
 
-        // Update does not accept Turtle/TriG. Use /insert or /upsert.
-        if credential.is_turtle_or_trig() {
+        // Update does not accept RDF text. Use /insert or /upsert.
+        if credential.rdf().is_some() {
             set_span_error_code(&span, "error:BadRequest");
             return Err(ServerError::bad_request(
-                "Turtle/TriG is not supported on the update endpoint. \
-                 Use /v1/fluree/insert for Turtle inserts, /v1/fluree/upsert for Turtle/TriG upserts, \
+                "RDF text (Turtle, TriG, RDF/XML) is not supported on the update endpoint. \
+                 Use /v1/fluree/insert to insert it, /v1/fluree/upsert to upsert it, \
                  or send JSON-LD/SPARQL UPDATE to /v1/fluree/update.",
             ));
         }
@@ -1091,13 +1060,7 @@ async fn insert_local(
 
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "insert",
@@ -1110,51 +1073,17 @@ async fn insert_local(
     async move {
         let span = tracing::Span::current();
 
-        // Check if this is a Turtle or TriG request
-        if credential.is_turtle_or_trig() {
-            let format = if credential.is_trig() {
-                "trig"
-            } else {
-                "turtle"
-            };
-            tracing::info!(
-                status = "start",
-                format = format,
-                "insert transaction requested"
-            );
-
-            let turtle = match credential.body_string() {
-                Ok(s) => s,
-                Err(e) => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!(error = %e, "invalid UTF-8 in Turtle/TriG body");
-                    return Err(e);
-                }
-            };
-
-            // For Turtle/TriG, ledger must come from query param or header
-            let ledger_id = match query_params.ledger.as_ref().or(headers.ledger.as_ref()) {
-                Some(ledger) => {
-                    span.record("ledger_id", ledger.as_str());
-                    ledger.clone()
-                }
-                None => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!("missing ledger ID for Turtle/TriG insert");
-                    return Err(ServerError::MissingLedger);
-                }
-            };
-
-            enforce_write_access(&state, &ledger_id, bearer.as_ref(), &credential)?;
-            let author = effective_author(&credential, bearer.as_ref());
-            return execute_turtle_transaction(
+        if let Some(rdf) = credential.rdf() {
+            return rdf_write(
                 &state,
-                &ledger_id,
-                TurtleOp::Insert,
-                &turtle,
+                None,
+                &query_params,
+                RdfOp::Insert,
+                rdf,
                 &credential,
                 &headers,
-                author.as_deref(),
+                bearer.as_ref(),
+                &span,
             )
             .await;
         }
@@ -1245,13 +1174,7 @@ async fn upsert_local(
 
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "upsert",
@@ -1264,51 +1187,17 @@ async fn upsert_local(
     async move {
         let span = tracing::Span::current();
 
-        // Check if this is a Turtle or TriG request
-        if credential.is_turtle_or_trig() {
-            let format = if credential.is_trig() {
-                "trig"
-            } else {
-                "turtle"
-            };
-            tracing::info!(
-                status = "start",
-                format = format,
-                "upsert transaction requested"
-            );
-
-            let turtle = match credential.body_string() {
-                Ok(s) => s,
-                Err(e) => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!(error = %e, "invalid UTF-8 in Turtle/TriG body");
-                    return Err(e);
-                }
-            };
-
-            // For Turtle/TriG, ledger must come from query param or header
-            let ledger_id = match query_params.ledger.as_ref().or(headers.ledger.as_ref()) {
-                Some(ledger) => {
-                    span.record("ledger_id", ledger.as_str());
-                    ledger.clone()
-                }
-                None => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!("missing ledger ID for Turtle/TriG upsert");
-                    return Err(ServerError::MissingLedger);
-                }
-            };
-
-            enforce_write_access(&state, &ledger_id, bearer.as_ref(), &credential)?;
-            let author = effective_author(&credential, bearer.as_ref());
-            return execute_turtle_transaction(
+        if let Some(rdf) = credential.rdf() {
+            return rdf_write(
                 &state,
-                &ledger_id,
-                TurtleOp::Upsert,
-                &turtle,
+                None,
+                &query_params,
+                RdfOp::Upsert,
+                rdf,
                 &credential,
                 &headers,
-                author.as_deref(),
+                bearer.as_ref(),
+                &span,
             )
             .await;
         }
@@ -1409,13 +1298,7 @@ async fn sync_local(
     )?;
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
     let span = create_request_span(
         "sync",
         request_id.as_deref(),
@@ -1440,7 +1323,7 @@ async fn sync_local(
             }
         };
 
-        if credential.is_turtle_or_trig() {
+        if let Some(rdf) = credential.rdf() {
             let text = credential.body_string()?;
             // An RDF body carries no `ledger` / `from` key.
             let ledger_id = match path_ledger {
@@ -1450,13 +1333,13 @@ async fn sync_local(
             span.record("ledger_id", ledger_id.as_str());
             enforce_write_access(&state, &ledger_id, bearer.as_ref(), &credential)?;
             let author = effective_author(&credential, bearer.as_ref());
-            let op = TurtleOp::Graph {
+            let op = RdfOp::Graph {
                 graph: &graph,
                 write: GraphWrite::Sync,
                 allow_empty: query_params.allow_empty,
             };
             if query_params.dry_run {
-                // Turtle/TriG bodies carry no `opts`: policy comes from the
+                // RDF bodies carry no `opts`: policy comes from the
                 // headers alone, as it does for the committed run.
                 let governance = crate::routes::policy_auth::bound_governance(
                     headers.identity.as_deref(),
@@ -1466,7 +1349,7 @@ async fn sync_local(
                     &state,
                     &ledger_id,
                     &graph,
-                    fluree_db_api::GraphPayload::Rdf(&text),
+                    fluree_db_api::GraphPayload::Rdf(rdf.input(&text)),
                     query_params.allow_empty,
                     TxnOpts::default(),
                     &governance,
@@ -1474,10 +1357,11 @@ async fn sync_local(
                 .await?;
                 return Ok(report);
             }
-            return execute_turtle_transaction(
+            return execute_rdf_transaction(
                 &state,
                 &ledger_id,
                 op,
+                rdf,
                 &text,
                 &credential,
                 &headers,
@@ -1658,13 +1542,7 @@ async fn insert_ledger_local(
 
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "insert",
@@ -1677,38 +1555,17 @@ async fn insert_ledger_local(
     async move {
         let span = tracing::Span::current();
 
-        // Check if this is a Turtle or TriG request
-        if credential.is_turtle_or_trig() {
-            let format = if credential.is_trig() {
-                "trig"
-            } else {
-                "turtle"
-            };
-            tracing::info!(
-                status = "start",
-                format = format,
-                "ledger insert transaction requested"
-            );
-
-            let turtle = match credential.body_string() {
-                Ok(s) => s,
-                Err(e) => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!(error = %e, "invalid UTF-8 in Turtle/TriG body");
-                    return Err(e);
-                }
-            };
-
-            enforce_write_access(&state, &ledger, bearer.as_ref(), &credential)?;
-            let author = effective_author(&credential, bearer.as_ref());
-            return execute_turtle_transaction(
+        if let Some(rdf) = credential.rdf() {
+            return rdf_write(
                 &state,
-                &ledger,
-                TurtleOp::Insert,
-                &turtle,
+                Some(&ledger),
+                &query_params,
+                RdfOp::Insert,
+                rdf,
                 &credential,
                 &headers,
-                author.as_deref(),
+                bearer.as_ref(),
+                &span,
             )
             .await;
         }
@@ -1813,13 +1670,7 @@ async fn upsert_ledger_local(
 
     let request_id = extract_request_id(&credential.headers, &state.telemetry_config);
 
-    let input_format = if credential.is_trig() {
-        "trig"
-    } else if credential.is_turtle_or_trig() {
-        "turtle"
-    } else {
-        "json-ld"
-    };
+    let input_format = credential.input_format();
 
     let span = create_request_span(
         "upsert",
@@ -1832,38 +1683,17 @@ async fn upsert_ledger_local(
     async move {
         let span = tracing::Span::current();
 
-        // Check if this is a Turtle or TriG request
-        if credential.is_turtle_or_trig() {
-            let format = if credential.is_trig() {
-                "trig"
-            } else {
-                "turtle"
-            };
-            tracing::info!(
-                status = "start",
-                format = format,
-                "ledger upsert transaction requested"
-            );
-
-            let turtle = match credential.body_string() {
-                Ok(s) => s,
-                Err(e) => {
-                    set_span_error_code(&span, "error:BadRequest");
-                    tracing::warn!(error = %e, "invalid UTF-8 in Turtle/TriG body");
-                    return Err(e);
-                }
-            };
-
-            enforce_write_access(&state, &ledger, bearer.as_ref(), &credential)?;
-            let author = effective_author(&credential, bearer.as_ref());
-            return execute_turtle_transaction(
+        if let Some(rdf) = credential.rdf() {
+            return rdf_write(
                 &state,
-                &ledger,
-                TurtleOp::Upsert,
-                &turtle,
+                Some(&ledger),
+                &query_params,
+                RdfOp::Upsert,
+                rdf,
                 &credential,
                 &headers,
-                author.as_deref(),
+                bearer.as_ref(),
+                &span,
             )
             .await;
         }
@@ -2127,21 +1957,21 @@ pub(crate) async fn execute_transaction(
     .await
 }
 
-// ===== Turtle/TriG execution =====
+// ===== RDF text execution =====
 
-/// Compute transaction ID from Turtle/TriG string
-fn compute_tx_id_turtle(turtle: &str) -> String {
-    let hash = Sha256::digest(turtle.as_bytes());
+/// Compute transaction ID from RDF text
+fn compute_tx_id_rdf(text: &str) -> String {
+    let hash = Sha256::digest(text.as_bytes());
     format!("fluree:tx:sha256:{}", hex::encode(hash))
 }
 
-/// Operation kind for the Turtle/TriG transaction path.
+/// Operation kind for the RDF text transaction path.
 ///
-/// Narrower than [`TxnType`] — Turtle bodies cannot represent an update
-/// (SPARQL UPDATE is the update path for RDF text), so the variant is
-/// excluded at the type level rather than checked at runtime.
+/// Narrower than [`TxnType`]: RDF text cannot represent an update (SPARQL
+/// UPDATE is the update path for RDF text), so the variant is excluded at the
+/// type level rather than checked at runtime.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TurtleOp<'a> {
+pub(crate) enum RdfOp<'a> {
     Insert,
     Upsert,
     /// A write scoped to one graph. `allow_empty` confirms that an empty
@@ -2162,48 +1992,157 @@ fn graph_iri(graph: &GraphSel) -> Option<String> {
     }
 }
 
-/// Execute a Turtle/TriG transaction
+/// The consensus body of an RDF text write. Turtle and TriG read GRAPH
+/// blocks from either content type, so only an upsert tells them apart.
+fn rdf_transaction_body(op: RdfOp<'_>, rdf: RdfBody, text: &str) -> TransactionBody {
+    let text = text.to_string();
+    if rdf == RdfBody::RdfXml {
+        let write = match op {
+            RdfOp::Insert => RdfWrite::Insert,
+            RdfOp::Upsert => RdfWrite::Upsert,
+            RdfOp::Graph {
+                graph,
+                write: GraphWrite::Sync,
+                allow_empty,
+            } => RdfWrite::GraphSync {
+                graph_iri: graph_iri(graph),
+                allow_empty,
+            },
+            RdfOp::Graph {
+                graph,
+                write: GraphWrite::Insert,
+                ..
+            } => RdfWrite::GraphInsert {
+                graph_iri: graph_iri(graph),
+            },
+        };
+        return TransactionBody::RdfDocument {
+            syntax: RdfDocumentSyntax::RdfXml,
+            write,
+            text,
+        };
+    }
+    match op {
+        RdfOp::Graph {
+            graph,
+            write: GraphWrite::Sync,
+            allow_empty,
+        } => TransactionBody::RdfGraphSync {
+            graph_iri: graph_iri(graph),
+            text,
+            allow_empty,
+        },
+        RdfOp::Graph {
+            graph,
+            write: GraphWrite::Insert,
+            ..
+        } => TransactionBody::GraphInsert {
+            graph_iri: graph_iri(graph),
+            payload: GraphBody::Rdf(text),
+        },
+        RdfOp::Upsert if rdf == RdfBody::Trig => TransactionBody::TrigUpsert(text),
+        RdfOp::Upsert => TransactionBody::TurtleUpsert(text),
+        RdfOp::Insert => TransactionBody::TurtleInsert(text),
+    }
+}
+
+/// An insert or upsert whose body is RDF text: the one path every insert
+/// and upsert route takes for a Turtle, TriG or RDF/XML body. `ledger_id` is
+/// the route's ledger, or `None` when the request names it in the `ledger`
+/// parameter or header (an RDF body has no `ledger` key).
+#[allow(clippy::too_many_arguments)]
+async fn rdf_write(
+    state: &AppState,
+    ledger_id: Option<&str>,
+    query_params: &TransactQueryParams,
+    op: RdfOp<'_>,
+    rdf: RdfBody,
+    credential: &MaybeCredential,
+    headers: &FlureeHeaders,
+    bearer: Option<&crate::extract::DataPrincipal>,
+    span: &tracing::Span,
+) -> Result<Response> {
+    tracing::info!(
+        status = "start",
+        format = rdf.label(),
+        op = ?op,
+        "RDF transaction requested"
+    );
+    let text = match credential.body_string() {
+        Ok(s) => s,
+        Err(e) => {
+            set_span_error_code(span, "error:BadRequest");
+            tracing::warn!(error = %e, "invalid UTF-8 in RDF body");
+            return Err(e);
+        }
+    };
+    let ledger_id = match ledger_id
+        .or(query_params.ledger.as_deref())
+        .or(headers.ledger.as_deref())
+    {
+        Some(ledger) => {
+            span.record("ledger_id", ledger);
+            ledger
+        }
+        None => {
+            set_span_error_code(span, "error:BadRequest");
+            tracing::warn!("missing ledger ID for an RDF transaction");
+            return Err(ServerError::MissingLedger);
+        }
+    };
+    enforce_write_access(state, ledger_id, bearer, credential)?;
+    let author = effective_author(credential, bearer);
+    execute_rdf_transaction(
+        state,
+        ledger_id,
+        op,
+        rdf,
+        &text,
+        credential,
+        headers,
+        author.as_deref(),
+    )
+    .await
+}
+
+/// Execute an RDF text transaction: insert, upsert, or a write to one graph
+/// (`/sync`, Graph Store `PUT`/`POST`), in any [`RdfBody`] syntax.
 ///
-/// This function handles both:
-/// - text/turtle: Standard Turtle format (insert, upsert or sync)
-/// - application/trig: TriG format with GRAPH blocks for named graphs (insert, upsert or sync)
+/// - **Insert** (`/insert`): pure insert. Turtle parses directly to flakes;
+///   a TriG body (detected by the API, under either Turtle content type)
+///   lands its GRAPH blocks in their named graphs. RDF/XML parses directly
+///   to flakes.
+/// - **Upsert** (`/upsert`): for each (subject, predicate) pair, existing
+///   values are retracted before new values are asserted; TriG GRAPH blocks
+///   land in their graphs.
+/// - **Graph writes**: the body replaces or adds to one graph's contents
+///   (see `fluree_db_api::GraphPayload::Rdf`).
 ///
-/// # Insert vs Upsert Semantics
-///
-/// - **Insert with Turtle/TriG** (`/insert`): Pure insert. Turtle parses directly to flakes;
-///   a TriG body (detected by the API, under either content type) lands its GRAPH blocks in
-///   their named graphs. Both travel as `TransactionBody::TurtleInsert`.
-/// - **Upsert with Turtle/TriG** (`/upsert`): Uses `upsert_turtle` which handles GRAPH blocks
-///   and supports named graph ingestion. For each (subject, predicate) pair, existing values
-///   are retracted before new values are asserted.
-/// - **Graph writes with Turtle/TriG** (`/sync`, Graph Store `PUT`/`POST`): the body replaces
-///   or adds to one graph's contents (see `fluree_db_api::GraphPayload::Rdf`).
-pub(crate) async fn execute_turtle_transaction(
+/// Turtle-family bodies keep their consensus bodies; RDF/XML travels as
+/// `TransactionBody::RdfDocument`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_rdf_transaction(
     state: &AppState,
     ledger_id: &str,
-    op: TurtleOp<'_>,
-    turtle: &str,
+    op: RdfOp<'_>,
+    rdf: RdfBody,
+    text: &str,
     credential: &MaybeCredential,
     headers: &FlureeHeaders,
     _author: Option<&str>,
 ) -> Result<Response> {
-    let is_trig = credential.is_trig();
-
-    // Create execution span
-    let format = if is_trig { "trig" } else { "turtle" };
     let span = tracing::debug_span!(
         "transact_execute",
         ledger_id = ledger_id,
         op = ?op,
-        format = format,
+        format = rdf.label(),
         tracker_time = tracing::field::Empty,
         tracker_fuel = tracing::field::Empty,
     );
     async move {
         let span = tracing::Span::current();
 
-        // Compute tx-id from Turtle string
-        let tx_id = compute_tx_id_turtle(turtle);
+        let tx_id = compute_tx_id_rdf(text);
 
         tracing::debug!(tx_id = %tx_id, "computed transaction ID");
 
@@ -2218,7 +2157,7 @@ pub(crate) async fn execute_turtle_transaction(
             }
         };
 
-        // Turtle/TriG bodies carry no `opts`, so all policy inputs come from
+        // RDF bodies carry no `opts`, so all policy inputs come from
         // the fluree-identity / fluree-policy / fluree-policy-class /
         // fluree-policy-values / fluree-default-allow headers — the same
         // header-only path the SPARQL UPDATE route uses. The consensus layer
@@ -2239,30 +2178,7 @@ pub(crate) async fn execute_turtle_transaction(
 
         // Tracking is header-driven and applies to every format.
         let tracking = tracking_from_headers(headers);
-        // Sync, insert and upsert all read GRAPH blocks from either content
-        // type.
-        let body = match op {
-            TurtleOp::Graph {
-                graph,
-                write: GraphWrite::Sync,
-                allow_empty,
-            } => TransactionBody::RdfGraphSync {
-                graph_iri: graph_iri(graph),
-                text: turtle.to_string(),
-                allow_empty,
-            },
-            TurtleOp::Graph {
-                graph,
-                write: GraphWrite::Insert,
-                ..
-            } => TransactionBody::GraphInsert {
-                graph_iri: graph_iri(graph),
-                payload: GraphBody::Rdf(turtle.to_string()),
-            },
-            TurtleOp::Upsert if is_trig => TransactionBody::TrigUpsert(turtle.to_string()),
-            TurtleOp::Upsert => TransactionBody::TurtleUpsert(turtle.to_string()),
-            TurtleOp::Insert => TransactionBody::TurtleInsert(turtle.to_string()),
-        };
+        let body = rdf_transaction_body(op, rdf, text);
         let request = TransactionRequest {
             idempotency_key: extract_idempotency_key(&credential.headers)?,
             ledger_id: ledger_id.to_string(),

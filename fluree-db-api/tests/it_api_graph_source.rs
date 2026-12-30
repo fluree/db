@@ -780,7 +780,7 @@ async fn a_block_that_may_miss_its_subjects_is_refused_first() {
     .replace("FROM NAMED <payee-api:main>", "FROM NAMED <more:main>");
     let error = refused(&world, "no from named", &unnamed).await;
     assert!(
-        error.contains("Add it with FROM NAMED <payee-api:main>"),
+        error.contains("SPARQL: FROM NAMED <payee-api:main>"),
         "{error}"
     );
 
@@ -1528,6 +1528,54 @@ async fn the_source_alone_answers_for_subjects_given_to_it() {
     // 1 and 4 have a status, 3 too, and 2 has the tag; 1 has no balance.
     assert_eq!(rows.as_array().unwrap().len(), 5, "{rows}");
     assert_eq!(world.asked().len(), 5 + 5);
+}
+
+/// A source is asked only for its own data, under any spelling of its address.
+/// A system graph kept beside it shares its id and holds none of that data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_is_asked_by_any_spelling_and_its_system_graphs_never() {
+    let world = world(4).await;
+    let block = |graph: &str| {
+        format!("SELECT ?payee ?s WHERE {{ {LOCAL} GRAPH {graph} {{ ?payee ex:status ?s }} }}")
+    };
+    let from = "FROM <payments:main>";
+
+    let config = "payee-api:main#config";
+    for graph in ["?g".to_string(), format!("<{config}>")] {
+        let rows = run(&world.fluree, &sparql(from, config, &block(&graph))).await;
+        assert_eq!(rows.unwrap(), Vec::<String>::new(), "GRAPH {graph}");
+        assert_eq!(world.asked(), Vec::<String>::new(), "GRAPH {graph}");
+    }
+
+    let own = "payee-api:main";
+    let expected = run(
+        &world.fluree,
+        &sparql(from, own, &block(&format!("<{own}>"))),
+    )
+    .await;
+    let expected = expected.unwrap();
+    assert_eq!(expected.len(), 4);
+    world.asked();
+    let spelled = "urn:fluree:payee-api:main";
+    let by_urn = sparql(from, spelled, &block(&format!("<{spelled}>")));
+    assert_eq!(run(&world.fluree, &by_urn).await.unwrap(), expected);
+    assert!(!world.asked().is_empty());
+
+    let view = world.fluree.db_or_graph_source(own).await.unwrap();
+    for graph in [own, spelled] {
+        let query = format!(
+            "PREFIX ex: <{PAY}> SELECT ?payee ?s WHERE {{ {} GRAPH <{graph}> {{ ?payee ex:status ?s }} }}",
+            payees(&[1, 2])
+        );
+        let answer = world.fluree.query(&view, query.as_str()).await;
+        let answer = answer.unwrap().to_sparql_json(&view.snapshot).unwrap();
+        assert_eq!(rows_of(&answer).len(), 2, "GRAPH <{graph}>");
+        assert_eq!(world.asked(), ["/payees/1", "/payees/2"], "GRAPH <{graph}>");
+    }
+
+    let outside = sparql(from, "more:main", &block(&format!("<{spelled}>")));
+    let error = refused(&world, "outside the dataset", &outside).await;
+    assert!(error.contains("is not in the query's dataset"), "{error}");
 }
 
 /// Every other way to read a source reads it as a whole, which an API is not.

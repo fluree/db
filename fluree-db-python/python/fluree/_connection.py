@@ -73,7 +73,7 @@ def _close(txn: Any) -> None:
 
 Query = Union[str, dict[str, Any]]
 Data = Union[str, dict[str, Any], list[Any], "os.PathLike[str]"]
-Format = _Literal["jsonld", "turtle", "trig"]
+Format = _Literal["jsonld", "turtle", "trig", "rdfxml"]
 ExportFormat = _Literal["turtle", "trig", "ntriples", "nquads", "jsonld"]
 Language = _Literal["sparql", "cypher", "jsonld"]
 SelectLanguage = _Literal["sparql", "cypher"]
@@ -94,6 +94,7 @@ _EXPORT_SUFFIXES: dict[str, ExportFormat] = {
 }
 
 _TURTLE_SUFFIXES = {".ttl", ".nt", ".trig"}
+_RDFXML_SUFFIXES = {".rdf", ".owl"}
 _JSON_SUFFIXES = {".jsonld", ".json"}
 _SPARQL_SUFFIXES = {".rq", ".ru", ".sparql"}
 _CYPHER_SUFFIXES = {".cypher", ".cyp", ".cql"}
@@ -511,7 +512,7 @@ class Ledger:
         return Ledger(self._connection, self._id, {**(self._policy or {}), **opts})
 
     def insert(self, data: Data, *, format: Format | None = None, message: str | None = None) -> Commit:
-        """Add data: JSON-LD (a dict, list, or JSON text), Turtle, or TriG.
+        """Add data: JSON-LD (a dict, list, or JSON text), Turtle, TriG, or RDF/XML.
 
         A path is read as a file, its format taken from the extension unless
         ``format`` is given. ``message`` is recorded with the commit, and
@@ -628,8 +629,8 @@ class Ledger:
         unchanged ones left alone. History keeps every earlier state.
 
         ``graph`` is a named graph's IRI; by default the default graph is
-        synced. ``data`` is as for :meth:`insert`, and Turtle, N-Triples or
-        TriG text.
+        synced. ``data`` is as for :meth:`insert`: JSON-LD, or Turtle,
+        N-Triples, TriG or RDF/XML text.
 
         Empty ``data`` would clear the graph, so it is refused unless
         ``allow_empty`` is set. With ``dry_run`` nothing is committed and the
@@ -1873,6 +1874,8 @@ def _rdf_payload(data: Data, format: Format | None) -> tuple[str, Any]:
                 format = "jsonld"
             elif suffix in _TURTLE_SUFFIXES:
                 format = "turtle"
+            elif suffix in _RDFXML_SUFFIXES:
+                format = "rdfxml"
             else:
                 raise InvalidRequestError(f"cannot tell the format of {path.name}; pass format=")
         data = path.read_text(encoding="utf-8")
@@ -1883,8 +1886,12 @@ def _rdf_payload(data: Data, format: Format | None) -> tuple[str, Any]:
     if isinstance(data, str):
         if format == "jsonld" or (format is None and _looks_like_json(data)):
             return "jsonld", json.loads(data)
+        if format == "rdfxml":
+            return "rdfxml", data
         return "turtle", data
-    raise TypeError(f"cannot insert {type(data).__name__}; pass JSON-LD, Turtle, or a path")
+    raise TypeError(
+        f"cannot insert {type(data).__name__}; pass JSON-LD, Turtle, RDF/XML, or a path"
+    )
 
 
 def _update_payload(

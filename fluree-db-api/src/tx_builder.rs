@@ -34,11 +34,11 @@ use fluree_db_core::{
 use fluree_db_ledger::{IndexConfig, LedgerState, StagedLedger};
 use fluree_db_nameservice::NsRecord;
 use fluree_db_novelty::Novelty;
-use fluree_db_transact::GraphSel;
 use fluree_db_transact::{
     lower_sparql_update_request, CommitOpts, NamespaceRegistry, TransactError, Txn, TxnOpts,
     TxnType,
 };
+use fluree_db_transact::{GraphSel, RdfInput};
 use rustc_hash::FxHashSet;
 use std::collections::HashMap;
 
@@ -49,18 +49,24 @@ pub enum GraphPayload<'a> {
     /// An insert-shaped JSON-LD document. `"@graph": []` is an explicitly
     /// empty graph.
     JsonLd(&'a serde_json::Value),
-    /// Turtle, N-Triples or TriG text. Default-graph triples are the target
-    /// graph's triples; for a named target, a TriG body may instead hold them
-    /// in `GRAPH` blocks naming it, but not both, and no other graph.
-    Rdf(&'a str),
+    /// RDF text: Turtle, N-Triples or TriG, or RDF/XML. Default-graph
+    /// triples are the target graph's triples; for a named target, a TriG
+    /// body may instead hold them in `GRAPH` blocks naming it, but not both,
+    /// and no other graph.
+    Rdf(RdfInput<'a>),
 }
 
-impl GraphPayload<'_> {
+impl<'a> GraphPayload<'a> {
+    /// Turtle, N-Triples or TriG text.
+    pub fn turtle(text: &'a str) -> Self {
+        GraphPayload::Rdf(RdfInput::turtle(text))
+    }
+
     /// The payload as stored for `store_raw_txn`.
     pub(crate) fn raw_txn(&self) -> serde_json::Value {
         match self {
             GraphPayload::JsonLd(data) => (*data).clone(),
-            GraphPayload::Rdf(text) => serde_json::Value::String((*text).to_string()),
+            GraphPayload::Rdf(input) => serde_json::Value::String(input.text.to_string()),
         }
     }
 
@@ -429,8 +435,8 @@ pub(crate) enum TransactOperation<'a> {
     InsertJson(&'a JsonValue),
     UpsertJson(&'a JsonValue),
     UpdateJson(&'a JsonValue),
-    InsertTurtle(&'a str),
-    UpsertTurtle(&'a str),
+    InsertRdf(RdfInput<'a>),
+    UpsertRdf(RdfInput<'a>),
     /// A write scoped to one graph: a sync or a graph insert.
     Graph(GraphOp<'a>),
 }
@@ -467,8 +473,8 @@ impl TransactOperation<'_> {
             TransactOperation::InsertJson(_) => TxnType::Insert,
             TransactOperation::UpsertJson(_) => TxnType::Upsert,
             TransactOperation::UpdateJson(_) => TxnType::Update,
-            TransactOperation::InsertTurtle(_) => TxnType::Insert,
-            TransactOperation::UpsertTurtle(_) => TxnType::Upsert,
+            TransactOperation::InsertRdf(_) => TxnType::Insert,
+            TransactOperation::UpsertRdf(_) => TxnType::Upsert,
             TransactOperation::Graph(op) => op.txn_type(),
         }
     }
@@ -489,7 +495,7 @@ impl TransactOperation<'_> {
             // RDF text is parsed once, into templates, by the staging path
             // (`stage_turtle_insert_with_opts`, `stage_rdf_text_tracked`);
             // reading it here would re-encode it as JSON-LD.
-            TransactOperation::InsertTurtle(_) | TransactOperation::UpsertTurtle(_) => Err(
+            TransactOperation::InsertRdf(_) | TransactOperation::UpsertRdf(_) => Err(
                 ApiError::internal("RDF text must be staged through its own lane, not as JSON-LD"),
             ),
         }
@@ -787,18 +793,28 @@ impl<'a> OwnedTransactBuilder<'a> {
         self
     }
 
-    /// Set the operation to insert Turtle data.
-    pub fn insert_turtle(mut self, turtle: &'a str) -> Self {
-        self.core
-            .set_operation(TransactOperation::InsertTurtle(turtle));
+    /// Set the operation to insert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn insert_rdf(mut self, input: RdfInput<'a>) -> Self {
+        self.core.set_operation(TransactOperation::InsertRdf(input));
         self
     }
 
-    /// Set the operation to upsert Turtle data.
-    pub fn upsert_turtle(mut self, turtle: &'a str) -> Self {
-        self.core
-            .set_operation(TransactOperation::UpsertTurtle(turtle));
+    /// Set the operation to upsert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn upsert_rdf(mut self, input: RdfInput<'a>) -> Self {
+        self.core.set_operation(TransactOperation::UpsertRdf(input));
         self
+    }
+
+    /// Set the operation to insert Turtle data.
+    pub fn insert_turtle(self, turtle: &'a str) -> Self {
+        self.insert_rdf(RdfInput::turtle(turtle))
+    }
+
+    /// Set the operation to upsert Turtle data.
+    pub fn upsert_turtle(self, turtle: &'a str) -> Self {
+        self.upsert_rdf(RdfInput::turtle(turtle))
     }
 
     /// Set the operation to a graph sync: make `graph_iri`'s contents
@@ -1018,18 +1034,28 @@ impl<'a> RefTransactBuilder<'a> {
         self
     }
 
-    /// Set the operation to insert Turtle data.
-    pub fn insert_turtle(mut self, turtle: &'a str) -> Self {
-        self.core
-            .set_operation(TransactOperation::InsertTurtle(turtle));
+    /// Set the operation to insert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn insert_rdf(mut self, input: RdfInput<'a>) -> Self {
+        self.core.set_operation(TransactOperation::InsertRdf(input));
         self
     }
 
-    /// Set the operation to upsert Turtle data.
-    pub fn upsert_turtle(mut self, turtle: &'a str) -> Self {
-        self.core
-            .set_operation(TransactOperation::UpsertTurtle(turtle));
+    /// Set the operation to upsert RDF text (Turtle, N-Triples, TriG or
+    /// RDF/XML, as `input` says).
+    pub fn upsert_rdf(mut self, input: RdfInput<'a>) -> Self {
+        self.core.set_operation(TransactOperation::UpsertRdf(input));
         self
+    }
+
+    /// Set the operation to insert Turtle data.
+    pub fn insert_turtle(self, turtle: &'a str) -> Self {
+        self.insert_rdf(RdfInput::turtle(turtle))
+    }
+
+    /// Set the operation to upsert Turtle data.
+    pub fn upsert_turtle(self, turtle: &'a str) -> Self {
+        self.upsert_rdf(RdfInput::turtle(turtle))
     }
 
     /// Set the operation to a graph sync: make `graph_iri`'s contents
@@ -1220,13 +1246,14 @@ fn remap_sid(sid: &mut Sid, remap: &HashMap<u16, u16>) {
 }
 
 pub(crate) enum OpPlan<'a> {
-    InsertTurtle(&'a str),
+    /// RDF text inserted on the direct flake path.
+    InsertRdf(RdfInput<'a>),
     /// RDF text staged as templates (an upsert), parsed against whichever
     /// state it is staged on: parsing allocates namespace codes relative to
     /// that state's table.
     Rdf {
         txn_type: TxnType,
-        text: &'a str,
+        input: RdfInput<'a>,
     },
     /// A SPARQL UPDATE request, parsed and lowered against whichever state
     /// it is staged on — lowering allocates namespace codes relative to
@@ -1244,10 +1271,10 @@ impl<'a> OpPlan<'a> {
     /// Pre-parse a [`TransactOperation`] into an [`OpPlan`].
     pub(crate) fn from_op(op: TransactOperation<'a>) -> Result<Self> {
         match op {
-            TransactOperation::InsertTurtle(turtle) => Ok(OpPlan::InsertTurtle(turtle)),
-            TransactOperation::UpsertTurtle(text) => Ok(OpPlan::Rdf {
+            TransactOperation::InsertRdf(input) => Ok(OpPlan::InsertRdf(input)),
+            TransactOperation::UpsertRdf(input) => Ok(OpPlan::Rdf {
                 txn_type: TxnType::Upsert,
-                text,
+                input,
             }),
             TransactOperation::Graph(op) => Ok(OpPlan::Graph(op)),
             _ => {
@@ -1528,12 +1555,12 @@ impl Fluree {
         let namespace = ledger_state.storage_namespace();
         let tracker_ref = tracker.is_enabled().then_some(tracker);
 
-        // Direct flake path for InsertTurtle (bypass JSON-LD / IR).
-        if let TransactOperation::InsertTurtle(turtle) = op {
+        // Direct flake path for an RDF text insert (bypass JSON-LD / IR).
+        if let TransactOperation::InsertRdf(input) = op {
             let stage_result = self
-                .stage_turtle_insert_with_opts(
+                .stage_rdf_insert_with_opts(
                     ledger_state,
-                    turtle,
+                    input,
                     core.txn_opts,
                     Some(index_config),
                     tracker_ref,
@@ -1544,25 +1571,25 @@ impl Fluree {
             let commit_opts = self.maybe_spawn_txn_upload(
                 core.commit_opts,
                 &namespace,
-                serde_json::Value::String(turtle.to_string()),
+                serde_json::Value::String(input.text.to_string()),
                 store_raw_txn,
             );
             return Ok((stage_result, TxnType::Insert, commit_opts, None));
         }
 
         // RDF text upsert: parsed once into templates.
-        if let TransactOperation::UpsertTurtle(text) = op {
+        if let TransactOperation::UpsertRdf(input) = op {
             let commit_opts = self.maybe_spawn_txn_upload(
                 core.commit_opts,
                 &namespace,
-                serde_json::Value::String(text.to_string()),
+                serde_json::Value::String(input.text.to_string()),
                 store_raw_txn,
             );
             let stage_result = self
                 .stage_rdf_text_tracked(
                     ledger_state,
                     TxnType::Upsert,
-                    text,
+                    input,
                     core.txn_opts,
                     Some(index_config),
                     tracker_ref,
@@ -1663,17 +1690,17 @@ impl Fluree {
                     .await?;
                 Ok((stage_result, txn_type, commit_opts_base.clone()))
             }
-            OpPlan::InsertTurtle(turtle) => {
+            OpPlan::InsertRdf(input) => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
                     &namespace,
-                    serde_json::Value::String((*turtle).to_string()),
+                    serde_json::Value::String(input.text.to_string()),
                     store_raw_txn,
                 );
                 let stage_result = self
-                    .stage_turtle_insert_with_opts(
+                    .stage_rdf_insert_with_opts(
                         ledger_state,
-                        turtle,
+                        *input,
                         txn_opts,
                         Some(index_config),
                         tracker_ref,
@@ -1683,18 +1710,18 @@ impl Fluree {
                     .await?;
                 Ok((stage_result, TxnType::Insert, commit_opts))
             }
-            OpPlan::Rdf { txn_type, text } => {
+            OpPlan::Rdf { txn_type, input } => {
                 let commit_opts = self.maybe_spawn_txn_upload(
                     commit_opts_base.clone(),
                     &namespace,
-                    serde_json::Value::String((*text).to_string()),
+                    serde_json::Value::String(input.text.to_string()),
                     store_raw_txn,
                 );
                 let stage_result = self
                     .stage_rdf_text_governed(
                         ledger_state,
                         *txn_type,
-                        text,
+                        *input,
                         txn_opts,
                         Some(index_config),
                         tracker_ref,

@@ -964,60 +964,7 @@ impl Worker {
         };
 
         let staged = self.staging.fluree.stage(&ledger_handle);
-        let staged = match &body {
-            TransactionBody::JsonLdInsert(json) => staged.insert(json),
-            TransactionBody::JsonLdUpsert(json) => staged.upsert(json),
-            TransactionBody::JsonLdUpdate(json) => staged.update(json),
-            TransactionBody::JsonLdGraphSync { graph_iri, body } => staged.sync_graph_payload(
-                crate::graph_sel(graph_iri),
-                fluree_db_api::GraphPayload::JsonLd(body),
-                false,
-            ),
-            TransactionBody::RdfGraphSync {
-                graph_iri,
-                text,
-                allow_empty,
-            } => staged.sync_graph_payload(
-                crate::graph_sel(graph_iri),
-                fluree_db_api::GraphPayload::Rdf(text),
-                *allow_empty,
-            ),
-            TransactionBody::GraphInsert { graph_iri, payload } => {
-                let payload = match payload {
-                    crate::GraphBody::JsonLd(json) => fluree_db_api::GraphPayload::JsonLd(json),
-                    crate::GraphBody::Rdf(text) => fluree_db_api::GraphPayload::Rdf(text),
-                };
-                staged.insert_graph_payload(crate::graph_sel(graph_iri), payload)
-            }
-            TransactionBody::TurtleInsert(text) => staged.insert_turtle(text.as_str()),
-            TransactionBody::TurtleUpsert(text) | TransactionBody::TrigUpsert(text) => {
-                staged.upsert_turtle(text.as_str())
-            }
-            TransactionBody::Sparql(query) => staged.sparql_update(query.as_str()),
-            TransactionBody::Retention { .. } => {
-                unreachable!("a retention batch stages before the builder")
-            }
-            TransactionBody::Cypher { .. } => {
-                match cypher_txn.expect("cypher_txn is Some for a Cypher body") {
-                    crate::local::CypherWriteUnderLock::Resolved(resolved) => {
-                        let staged = staged.txn(resolved.primary);
-                        match resolved.followup {
-                            Some(followup) => staged.txn_followup(followup),
-                            None => staged,
-                        }
-                    }
-                    // Multi-clause plan: the sequential driver stages it
-                    // clause-by-clause inside the builder against the locked
-                    // state (the worker is the single serialized writer, so
-                    // the under-lock contract holds). A trailing RETURN was
-                    // rejected at submission — the Raft receipt path has no
-                    // channel for it.
-                    crate::local::CypherWriteUnderLock::Sequential(input) => {
-                        staged.cypher_sequential(*input)
-                    }
-                }
-            }
-        };
+        let staged = crate::local::stage_body(staged, &body, cypher_txn);
 
         let mut builder = staged
             .txn_opts(txn_opts)

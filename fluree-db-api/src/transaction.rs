@@ -51,7 +51,7 @@ use crate::{
 };
 use fluree_db_core::ContentId;
 use fluree_db_ledger::{IndexConfig, LedgerState};
-use fluree_db_transact::{CommitOpts, TransactError, TxnOpts, TxnType};
+use fluree_db_transact::{CommitOpts, RdfInput, RdfSyntax, TransactError, TxnOpts, TxnType};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,23 +65,43 @@ pub enum TxnOperation {
     Upsert(JsonValue),
     /// JSON-LD `where` / `delete` / `insert` update.
     Update(JsonValue),
-    /// Turtle or TriG insert.
-    InsertTurtle(String),
-    /// Turtle or TriG upsert.
-    UpsertTurtle(String),
+    /// RDF text insert: Turtle, N-Triples or TriG, or RDF/XML.
+    InsertRdf { text: String, syntax: RdfSyntax },
+    /// RDF text upsert: Turtle, N-Triples or TriG, or RDF/XML.
+    UpsertRdf { text: String, syntax: RdfSyntax },
     /// SPARQL UPDATE, which may itself hold several `;`-separated operations,
     /// with optional parameters (see [`fluree_db_sparql::substitute_params`]).
     SparqlUpdate(String, Option<fluree_db_sparql::ParamMap>),
 }
 
 impl TxnOperation {
+    /// A Turtle, N-Triples or TriG insert.
+    pub fn insert_turtle(text: impl Into<String>) -> Self {
+        Self::InsertRdf {
+            text: text.into(),
+            syntax: RdfSyntax::Turtle,
+        }
+    }
+
+    /// A Turtle, N-Triples or TriG upsert.
+    pub fn upsert_turtle(text: impl Into<String>) -> Self {
+        Self::UpsertRdf {
+            text: text.into(),
+            syntax: RdfSyntax::Turtle,
+        }
+    }
+
     fn plan(&self) -> Result<OpPlan<'_>> {
         Ok(match self {
             Self::Insert(json) => OpPlan::from_op(TransactOperation::InsertJson(json))?,
             Self::Upsert(json) => OpPlan::from_op(TransactOperation::UpsertJson(json))?,
             Self::Update(json) => OpPlan::from_op(TransactOperation::UpdateJson(json))?,
-            Self::InsertTurtle(turtle) => OpPlan::from_op(TransactOperation::InsertTurtle(turtle))?,
-            Self::UpsertTurtle(turtle) => OpPlan::from_op(TransactOperation::UpsertTurtle(turtle))?,
+            Self::InsertRdf { text, syntax } => {
+                OpPlan::from_op(TransactOperation::InsertRdf(RdfInput::new(text, *syntax)))?
+            }
+            Self::UpsertRdf { text, syntax } => {
+                OpPlan::from_op(TransactOperation::UpsertRdf(RdfInput::new(text, *syntax)))?
+            }
             Self::SparqlUpdate(sparql, params) => OpPlan::Sparql(sparql, params.as_ref()),
         })
     }
@@ -91,10 +111,10 @@ impl TxnOperation {
     /// payload already; a SPARQL request's operations would share one id.
     fn pinned_skolem_txn_id(&self) -> Option<String> {
         match self {
-            Self::Insert(_) | Self::Update(_) | Self::InsertTurtle(_) => {
+            Self::Insert(_) | Self::Update(_) | Self::InsertRdf { .. } => {
                 Some(cypher_write::fresh_skolem_txn_id())
             }
-            Self::Upsert(_) | Self::UpsertTurtle(_) | Self::SparqlUpdate(..) => None,
+            Self::Upsert(_) | Self::UpsertRdf { .. } | Self::SparqlUpdate(..) => None,
         }
     }
 }

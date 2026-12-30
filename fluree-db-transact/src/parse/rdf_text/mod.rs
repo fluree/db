@@ -32,6 +32,52 @@ mod locate;
 pub use locate::has_graph_blocks;
 use locate::{locate, Located, SegmentKind};
 
+/// The syntax of an RDF text payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RdfSyntax {
+    /// Turtle and the syntaxes its reader covers: N-Triples, and TriG's
+    /// graph blocks where the write allows them.
+    #[default]
+    Turtle,
+    /// RDF/XML (`application/rdf+xml`): default-graph statements only.
+    RdfXml,
+}
+
+impl RdfSyntax {
+    /// The syntax's name in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            RdfSyntax::Turtle => "Turtle",
+            RdfSyntax::RdfXml => "RDF/XML",
+        }
+    }
+}
+
+/// RDF text with the syntax it is written in. The two travel together from
+/// where a request's syntax is known (a media type, a file extension) to the
+/// parser, so no lane can read one syntax's text with another's reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdfInput<'a> {
+    pub text: &'a str,
+    pub syntax: RdfSyntax,
+}
+
+impl<'a> RdfInput<'a> {
+    pub fn new(text: &'a str, syntax: RdfSyntax) -> Self {
+        Self { text, syntax }
+    }
+
+    /// Turtle, N-Triples or TriG text.
+    pub fn turtle(text: &'a str) -> Self {
+        Self::new(text, RdfSyntax::Turtle)
+    }
+
+    /// RDF/XML text.
+    pub fn rdf_xml(text: &'a str) -> Self {
+        Self::new(text, RdfSyntax::RdfXml)
+    }
+}
+
 /// Where a document's statements land.
 #[derive(Clone, Copy, Debug)]
 pub enum Placement<'a> {
@@ -64,7 +110,7 @@ pub struct RdfTextSummary {
     pub statements: usize,
 }
 
-/// Parse `text` into a [`Txn`] of `txn_type`.
+/// Parse `input` into a [`Txn`] of `txn_type`.
 ///
 /// Upsert gets a blank-node skolem scope derived from the document's
 /// content (see [`TemplateSink`]'s content identity) unless `opts` already
@@ -72,7 +118,7 @@ pub struct RdfTextSummary {
 /// nodes. A graph-scoped [`Placement::Into`] write registers its target
 /// graph; a sync additionally gets `sync_graph`.
 pub fn parse_rdf_text_txn(
-    text: &str,
+    input: RdfInput<'_>,
     txn_type: TxnType,
     placement: Placement<'_>,
     sync: bool,
@@ -80,7 +126,7 @@ pub fn parse_rdf_text_txn(
     ns: &mut NamespaceRegistry,
 ) -> Result<(Txn, RdfTextSummary)> {
     let parsed = parse_rdf_text(
-        text,
+        input,
         placement,
         ContentIdentity::for_txn(txn_type, &opts),
         ns,
@@ -180,13 +226,28 @@ impl ContentIdentity {
     }
 }
 
-/// Parse `text` into templates under `placement`.
+/// Parse `input` into templates under `placement`.
+///
+/// RDF/XML has no graph blocks: its statements land in the default graph,
+/// or all in the graph a [`Placement::Into`] write names. A
+/// `parseType="Collection"` is read as list items, as Turtle's `( … )` is.
 pub fn parse_rdf_text(
-    text: &str,
+    input: RdfInput<'_>,
     placement: Placement<'_>,
     identity: ContentIdentity,
     ns: &mut NamespaceRegistry,
 ) -> Result<RdfText> {
+    let text = input.text;
+    if input.syntax == RdfSyntax::RdfXml {
+        let mut sink = identity.sink(ns);
+        sink.set_scope(default_scope(placement));
+        fluree_graph_rdfxml::parse(text, &mut sink)?;
+        let statements = sink.statements();
+        return Ok(RdfText {
+            parts: sink.into_parts()?,
+            statements,
+        });
+    }
     if !might_contain_graph_block(text) {
         let mut sink = identity.sink(ns);
         sink.set_scope(default_scope(placement));
@@ -556,8 +617,13 @@ mod tests {
 
     fn parse_ok(text: &str, placement: Placement<'_>) -> (RdfText, NamespaceRegistry) {
         let mut ns = NamespaceRegistry::new();
-        let parsed = parse_rdf_text(text, placement, ContentIdentity::Compute, &mut ns)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let parsed = parse_rdf_text(
+            RdfInput::turtle(text),
+            placement,
+            ContentIdentity::Compute,
+            &mut ns,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         (parsed, ns)
     }
 
@@ -575,9 +641,89 @@ mod tests {
 
     fn err(text: &str, placement: Placement<'_>) -> String {
         let mut ns = NamespaceRegistry::new();
-        parse_rdf_text(text, placement, ContentIdentity::Skip, &mut ns)
-            .expect_err("should be refused")
-            .to_string()
+        parse_rdf_text(
+            RdfInput::turtle(text),
+            placement,
+            ContentIdentity::Skip,
+            &mut ns,
+        )
+        .expect_err("should be refused")
+        .to_string()
+    }
+
+    /// `input`'s templates, rendered and sorted, with blank-node labels
+    /// blanked: two syntaxes label anonymous nodes differently.
+    fn rendered_input(input: RdfInput<'_>, placement: Placement<'_>) -> Vec<String> {
+        let mut ns = NamespaceRegistry::new();
+        let parsed = parse_rdf_text(input, placement, ContentIdentity::Skip, &mut ns)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut out: Vec<String> = parsed
+            .parts
+            .templates
+            .iter()
+            .map(|t| {
+                let line = render(&ns, t);
+                line.split(' ')
+                    .map(|w| if w.starts_with("_:") { "_:b" } else { w })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// RDF/XML lowers to the templates the equivalent Turtle does: typed
+    /// nodes, language tags, datatypes, nested blank nodes, and a collection
+    /// as list items.
+    #[test]
+    fn rdf_xml_writes_what_the_equivalent_turtle_does() {
+        let ttl = r#"@prefix ex: <http://example.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:Term a owl:Class ;
+    ex:label "term"@en ;
+    ex:count "3"^^xsd:integer ;
+    ex:restriction [ ex:onProperty ex:code ] ;
+    owl:unionOf ( ex:A ex:B ) .
+"#;
+        let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:ex="http://example.org/" xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Class rdf:about="http://example.org/Term">
+    <ex:label xml:lang="en">term</ex:label>
+    <ex:count rdf:datatype="http://www.w3.org/2001/XMLSchema#integer">3</ex:count>
+    <ex:restriction rdf:parseType="Resource">
+      <ex:onProperty rdf:resource="http://example.org/code"/>
+    </ex:restriction>
+    <owl:unionOf rdf:parseType="Collection">
+      <rdf:Description rdf:about="http://example.org/A"/>
+      <rdf:Description rdf:about="http://example.org/B"/>
+    </owl:unionOf>
+  </owl:Class>
+</rdf:RDF>"#;
+        for placement in [
+            Placement::AsWritten,
+            Placement::Into(Some("http://example.org/g")),
+        ] {
+            let turtle = rendered_input(RdfInput::turtle(ttl), placement);
+            let rdf_xml = rendered_input(RdfInput::rdf_xml(xml), placement);
+            assert_eq!(turtle.len(), 7, "{turtle:#?}");
+            assert_eq!(rdf_xml, turtle);
+        }
+    }
+
+    #[test]
+    fn an_rdf_xml_error_names_its_line() {
+        let mut ns = NamespaceRegistry::new();
+        let e = parse_rdf_text(
+            RdfInput::rdf_xml("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<oops></rdf:RDF>"),
+            Placement::AsWritten,
+            ContentIdentity::Skip,
+            &mut ns,
+        )
+        .expect_err("malformed");
+        assert!(matches!(e, TransactError::RdfXml(_)), "{e:?}");
+        assert!(e.to_string().contains("line 2"), "{e}");
     }
 
     #[test]
@@ -821,8 +967,13 @@ mod tests {
              <http://example.org/evil> .",
         ] {
             let mut ns = NamespaceRegistry::new();
-            let e = parse_rdf_text(doc, Placement::AsWritten, ContentIdentity::Skip, &mut ns)
-                .expect_err("reserved predicate");
+            let e = parse_rdf_text(
+                RdfInput::turtle(doc),
+                Placement::AsWritten,
+                ContentIdentity::Skip,
+                &mut ns,
+            )
+            .expect_err("reserved predicate");
             assert!(
                 matches!(e, TransactError::UnsupportedFeature(_))
                     && e.to_string().contains("system-controlled predicate"),
@@ -1043,10 +1194,17 @@ mod tests {
         let doc = format!("{EX}_:b ex:p 1 .\n");
         let identity = |txn_type, opts: TxnOpts| {
             let mut ns = NamespaceRegistry::new();
-            parse_rdf_text_txn(&doc, txn_type, Placement::AsWritten, false, opts, &mut ns)
-                .expect("parse")
-                .1
-                .content_id
+            parse_rdf_text_txn(
+                RdfInput::turtle(&doc),
+                txn_type,
+                Placement::AsWritten,
+                false,
+                opts,
+                &mut ns,
+            )
+            .expect("parse")
+            .1
+            .content_id
         };
         assert!(identity(TxnType::Upsert, TxnOpts::default()).is_some());
         assert!(identity(TxnType::Insert, TxnOpts::default()).is_none());
@@ -1054,7 +1212,7 @@ mod tests {
         let mut ns = NamespaceRegistry::new();
         let no_blank = format!("{EX}ex:s ex:p 1 .\n");
         let (_, summary) = parse_rdf_text_txn(
-            &no_blank,
+            RdfInput::turtle(&no_blank),
             TxnType::Upsert,
             Placement::AsWritten,
             false,
