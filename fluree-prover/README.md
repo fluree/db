@@ -46,7 +46,8 @@ containerized build compiles the guest at the same paths with the same toolchain
 runs, so a guest image id depends only on the guest's sources, its `Cargo.lock` and the pinned
 builder image: building this directory at a release's commit gives the id that release pins.
 Any change to `fluree-db-redaction` that reaches the guest changes the id: add the new id to
-`REDACT_IMAGE_IDS`, and remove an old one only when no stored proof uses it.
+`REDACT_IMAGE_IDS`, and remove an old one only when no stored proof uses it or when a soundness
+advisory invalidates the prior verifier control root.
 
 `cargo run --release -p fluree-prover-methods --example image_id` prints the id without
 building the prover. `.github/workflows/prover-build.yml` builds the guest once, builds each
