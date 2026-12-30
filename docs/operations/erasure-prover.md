@@ -172,7 +172,7 @@ fluree prover install --force
 
 Then restart the server. With Docker, moving to the new release's `-erasure` tag does both at once.
 
-Erasures already published keep working across upgrades: their proofs are verified against every image the release still accepts, and no prover is needed to read them.
+Erasures already published keep working across upgrades when their proof system remains accepted: their proofs are verified against every image the release still accepts, and no prover is needed to read them. Erasures proved by 5.0.1 to 5.0.3 use RISC Zero 3.1.0 and are not accepted by this release (GHSA-2hwm-f3w3-mqh4): reading an erased commit, reindexing and archiving fail until it is resolved.
 
 A job that was `proving` when the server stopped resumes when it starts again.
 

@@ -8,12 +8,13 @@ use risc0_zkvm::{InnerReceipt, Receipt, VerifierContext};
 
 /// Image ids of the redaction guest whose proofs this build accepts. A new
 /// guest adds its id here; an id is removed only when no stored proof uses
-/// it. See `fluree-prover/README.md` for the build each one records.
+/// it or when a soundness advisory invalidates the prior verifier control
+/// root. See `fluree-prover/README.md` for the build each one records.
 pub const REDACT_IMAGE_IDS: &[[u32; 8]] = &[
-    // Transform version 1: risc0 3.1.0, guest builder r0.1.97.0 (by digest).
+    // Transform version 1: risc0 3.2.0, guest builder r0.1.97.0 (by digest).
     [
-        0xc54e6dbc, 0xa8927ae3, 0x87fe51e3, 0x8f2bbe7b, 0xb9caeceb, 0xf7c0360f, 0xc20f1f3c,
-        0x1dd477d7,
+        0x020aec84, 0x19822981, 0x07fdd7af, 0x93490aaa, 0xe082de7a, 0x57980cd6, 0x07327ad4,
+        0xcb7566c1,
     ],
 ];
 
