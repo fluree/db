@@ -1812,3 +1812,24 @@ async fn a_sources_iris_meet_those_of_values_and_other_ledgers() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// An API graph source nested inside another GRAPH block still receives the
+/// outer subject binding in its seed so Lookup can fetch each payee.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_graph_keeps_outer_subject_seeded_for_api_lookup() {
+    let world = world(6).await;
+    let query = "SELECT ?payee ?n ?s WHERE { \
+                 ?payee ex:displayName ?n . \
+                 GRAPH <more:main> { G{ ?payee ex:status ?s } } \
+                 }";
+    let from = "FROM <payments:main> FROM NAMED <more:main>";
+    let oracle = run(&world.fluree, &sparql(from, "payee-twin:main", query))
+        .await
+        .expect("oracle");
+    assert!(!oracle.is_empty());
+    let actual = run(&world.fluree, &sparql(from, "payee-api:main", query))
+        .await
+        .expect("api");
+    assert_eq!(actual, oracle);
+    assert!(!world.asked().is_empty());
+}

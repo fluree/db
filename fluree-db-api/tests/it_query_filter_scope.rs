@@ -370,3 +370,326 @@ async fn filter_sees_a_value_a_later_triple_fills_after_an_optional() {
         }
     }
 }
+
+/// A GRAPH or local SERVICE block that binds a shared variable only under
+/// OPTIONAL is joined with the value bound outside it, not evaluated with that
+/// value already set (fluree/db#2521).
+#[tokio::test]
+async fn graph_optional_joins_a_variable_bound_outside_the_block() {
+    use crate::support::{query_jsonld, query_sparql};
+    let alias = "filter-scope/graph-optional:main";
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, alias).await;
+    let txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "ex:name": "Ada", "ex:country": "UK"},
+            {"@id": "ex:p2", "ex:name": "Cy", "ex:country": "US"},
+            {"@id": "ex:p3", "ex:name": "Bo"},
+            {"@id": "ex:q", "ex:wants": "UK"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &txn).await.expect("seed").ledger;
+
+    let values = "VALUES ?k { \"UK\" }";
+    let block = format!("GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}");
+    let body = "{ ?p ex:name ?n OPTIONAL { ?p ex:country ?k } }";
+    let service = format!("SERVICE <fluree:ledger:{alias}> {body}");
+    let some_k = "VALUES (?p ?k) { (ex:p3 \"x\") (ex:p1 UNDEF) (ex:p3 UNDEF) }";
+    let no_k = "?q ex:wants ?w OPTIONAL { ?q ex:none ?k }";
+    let always = "{ ?p ex:name ?n . ?p ex:country ?k }";
+    let joined = json!([["Ada", "UK"], ["Bo", "UK"]]);
+    for (select, body, expected) in [
+        ("?n ?k", format!("{values} {block}"), joined.clone()),
+        (
+            "?n ?k",
+            format!("ex:q ex:wants ?k . {block}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} {block} FILTER(?k = \"UK\" && ?n != \"x\")"),
+            joined.clone(),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "{values} GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} \
+                 BIND(COALESCE(?k, \"unset\") AS ?c) }}"
+            ),
+            json!([["Ada", "UK"], ["Bo", "unset"]]),
+        ),
+        (
+            "?n ?k",
+            format!("GRAPH <{alias}> {{ {values} ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }}"),
+            json!([["Ada", "UK"], ["Bo", "UK"], ["Cy", "UK"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{values} GRAPH <{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"),
+            json!([["Ada", "UK"]]),
+        ),
+        // A FILTER beside the block reads the joined row.
+        (
+            "?n ?k",
+            format!("{some_k} {block} FILTER(!BOUND(?k))"),
+            json!([["Bo", null]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} OPTIONAL {{ {block} FILTER(!BOUND(?k)) }}"),
+            json!([[null, null], [null, "x"], ["Bo", null]]),
+        ),
+        // A variable that names a nested GRAPH still reaches it.
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 GRAPH ?h {{ ?p ex:country ?c }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 OPTIONAL {{ GRAPH ?h {{ ?p ex:country ?c }} }} }}"
+            ),
+            json!([["Ada", "UK"], ["Bo", null], ["Cy", "US"]]),
+        ),
+        // So does a variable that names a SERVICE endpoint, here by the short
+        // ledger alias, or a GRAPH inside a SERVICE body.
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?ep {{ \"fluree:ledger:filter-scope/graph-optional\" }} \
+                 GRAPH <{alias}> {{ ?p ex:name ?n SERVICE ?ep {{ ?p ex:country ?c }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?c",
+            format!(
+                "VALUES ?h {{ <{alias}> }} GRAPH <{alias}> {{ ?p ex:name ?n \
+                 SERVICE <fluree:ledger:{alias}> {{ GRAPH ?h {{ ?p ex:country ?c }} }} }}"
+            ),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        // A local SERVICE joins as a GRAPH does.
+        ("?n ?k", format!("{values} {service}"), joined.clone()),
+        (
+            "?n ?k",
+            format!("ex:q ex:wants ?k . {service}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} SERVICE SILENT <fluree:ledger:{alias}> {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("VALUES (?ep ?k) {{ (\"fluree:ledger:{alias}\" \"UK\") }} SERVICE ?ep {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} SERVICE ?ep {body}"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{values} {service} FILTER(?k = \"UK\")"),
+            joined.clone(),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} {service} FILTER(!BOUND(?k))"),
+            json!([["Bo", null]]),
+        ),
+        (
+            "?n ?k",
+            format!(
+                "{values} SERVICE <fluree:ledger:{alias}> {{ ?p ex:name ?n . ?p ex:country ?k }}"
+            ),
+            json!([["Ada", "UK"]]),
+        ),
+        // What the block binds fills a variable the outer row leaves unbound.
+        (
+            "?n ?k",
+            format!("{no_k} GRAPH <{alias}> {always}"),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{no_k} SERVICE <fluree:ledger:{alias}> {always}"),
+            json!([["Ada", "UK"], ["Cy", "US"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} GRAPH <{alias}> {always}"),
+            json!([["Ada", "UK"]]),
+        ),
+        (
+            "?n ?k",
+            format!("{some_k} SERVICE <fluree:ledger:{alias}> {always}"),
+            json!([["Ada", "UK"]]),
+        ),
+    ] {
+        let q = format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ {body} }} ORDER BY {select}"
+        );
+        let rows = query_sparql(&fluree, &ledger, &q)
+            .await
+            .expect("sparql")
+            .to_jsonld(&ledger.snapshot)
+            .expect("format");
+        assert_eq!(rows, expected, "{q}");
+    }
+
+    // The merge drops Cy, so the block must not be cut short by the LIMIT.
+    let q = format!(
+        "PREFIX ex: <http://example.org/ns/> SELECT ?n WHERE {{ {values} {block} }} LIMIT 2"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q)
+        .await
+        .expect("sparql")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format");
+    assert_eq!(rows.as_array().map(Vec::len), Some(2), "{q}");
+
+    let q = json!({
+        "@context": ctx(),
+        "select": ["?n", "?k"],
+        "where": [["graph", alias,
+            {"@id": "?p", "ex:name": "?n"},
+            ["optional", {"@id": "?p", "ex:country": "?k"}]]],
+        "values": ["?k", ["UK"]],
+        "orderBy": "?n"
+    });
+    let rows = query_jsonld(&fluree, &ledger, &q)
+        .await
+        .expect("jsonld")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format");
+    assert_eq!(rows, joined, "{q}");
+}
+
+/// Reconciling a GRAPH block against an indexed ledger with IRI values:
+/// `EncodedSid` and decoded IRIs must compare equal in `join_value` and in
+/// the unseeded once-per-batch hash-join, and the multi-ledger whole-batch
+/// path must reconcile `VALUES` with `UNDEF`.
+#[tokio::test]
+async fn graph_reconcile_indexed_ledger_iri_and_whole_batch() {
+    use crate::support::query_sparql;
+    use fluree_db_api::ReindexOptions;
+
+    let fluree = FlureeBuilder::memory().build_memory();
+    let alias = "graph/reconcile-indexed";
+    let ledger0 = genesis_ledger(&fluree, alias).await;
+    let txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "@type": "ex:Person", "ex:name": "Ada", "ex:country": {"@id": "ex:uk"}, "ex:knows": {"@id": "ex:p2"}},
+            {"@id": "ex:p2", "@type": "ex:Person", "ex:name": "Bo", "ex:knows": {"@id": "ex:p3"}},
+            {"@id": "ex:p3", "@type": "ex:Person", "ex:name": "Cy", "ex:country": {"@id": "ex:us"}}
+        ]
+    });
+    let _ledger = fluree.insert(ledger0, &txn).await.expect("insert").ledger;
+    fluree
+        .reindex(alias, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let ledger = fluree.ledger(alias).await.expect("load");
+    assert!(
+        ledger.snapshot.range_provider.is_some(),
+        "expected binary range provider after reindex"
+    );
+
+    // 1. VALUES ?k { ex:uk } GRAPH <g> { ?p ex:name ?n OPTIONAL { ?p ex:country ?k } }
+    let q1 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?n ?k WHERE {{ \
+           VALUES ?k {{ ex:uk }} \
+           GRAPH <{alias}> {{ ?p ex:name ?n OPTIONAL {{ ?p ex:country ?k }} }} \
+         }} ORDER BY ?n"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q1)
+        .await
+        .expect("sparql q1")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format q1");
+    assert_eq!(rows, json!([["Ada", "ex:uk"], ["Bo", "ex:uk"]]), "{q1}");
+
+    // 2. ?s a ex:Person . GRAPH <g> { OPTIONAL { ?s ex:knows+ ?k } }
+    // Exercises both EncodedSid/IRI reconciliation and the unseeded once-per-batch hash-join.
+    let q2 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?s ?k WHERE {{ \
+           ?s a ex:Person . \
+           GRAPH <{alias}> {{ OPTIONAL {{ ?s ex:knows+ ?k }} }} \
+         }} ORDER BY ?s ?k"
+    );
+    let rows = query_sparql(&fluree, &ledger, &q2)
+        .await
+        .expect("sparql q2")
+        .to_jsonld(&ledger.snapshot)
+        .expect("format q2");
+    assert_eq!(
+        rows,
+        json!([["ex:p1", "ex:p2"], ["ex:p1", "ex:p3"], ["ex:p2", "ex:p3"]]),
+        "{q2}"
+    );
+
+    // 3. Multi-ledger whole-batch path (`open_batch_in_graph`) with VALUES UNDEF.
+    let alias2 = "graph/reconcile-indexed-other";
+    let other0 = genesis_ledger(&fluree, alias2).await;
+    let other_txn = json!({
+        "@context": ctx(),
+        "@graph": [
+            {"@id": "ex:p1", "ex:label": "L1"},
+            {"@id": "ex:p2", "ex:label": "L2"}
+        ]
+    });
+    let _other = fluree
+        .insert(other0, &other_txn)
+        .await
+        .expect("insert other")
+        .ledger;
+
+    let q3 = format!(
+        "PREFIX ex: <http://example.org/ns/> \
+         SELECT ?n ?k FROM <{alias}> FROM NAMED <{alias2}> WHERE {{ \
+           VALUES ?k {{ ex:uk }} \
+           GRAPH <{alias2}> {{ \
+             ?p ex:label ?n . \
+             VALUES (?p ?k) {{ (ex:p1 ex:uk) (ex:p2 UNDEF) }} \
+           }} \
+         }} ORDER BY ?n"
+    );
+    let rows = fluree
+        .query_from()
+        .sparql(&q3)
+        .execute_formatted()
+        .await
+        .expect("sparql q3");
+    let bindings: Vec<(&str, &str)> = rows["results"]["bindings"]
+        .as_array()
+        .expect("bindings array")
+        .iter()
+        .map(|b| {
+            (
+                b["n"]["value"].as_str().expect("n"),
+                b["k"]["value"].as_str().expect("k"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bindings,
+        vec![
+            ("L1", "http://example.org/ns/uk"),
+            ("L2", "http://example.org/ns/uk"),
+        ],
+        "{q3}"
+    );
+}
