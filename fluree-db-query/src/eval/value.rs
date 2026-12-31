@@ -697,6 +697,22 @@ impl ComparableValue {
                     fluree_graph_ir::canonical_xsd_double(d),
                 ))),
                 FlakeValue::Boolean(b) => Some(ComparableValue::String(Arc::from(b.to_string()))),
+                FlakeValue::GYear(g) => Some(ComparableValue::String(Arc::from(g.to_string()))),
+                FlakeValue::GYearMonth(gm) => {
+                    Some(ComparableValue::String(Arc::from(gm.to_string())))
+                }
+                FlakeValue::GMonth(gm) => Some(ComparableValue::String(Arc::from(gm.to_string()))),
+                FlakeValue::GDay(gd) => Some(ComparableValue::String(Arc::from(gd.to_string()))),
+                FlakeValue::GMonthDay(gmd) => {
+                    Some(ComparableValue::String(Arc::from(gmd.to_string())))
+                }
+                FlakeValue::Duration(d) => Some(ComparableValue::String(Arc::from(d.to_string()))),
+                FlakeValue::DayTimeDuration(dt) => {
+                    Some(ComparableValue::String(Arc::from(dt.to_string())))
+                }
+                FlakeValue::YearMonthDuration(y) => {
+                    Some(ComparableValue::String(Arc::from(y.to_string())))
+                }
                 _ => None,
             },
         }
