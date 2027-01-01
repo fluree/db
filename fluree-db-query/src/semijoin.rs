@@ -507,7 +507,7 @@ fn keyed<'a>(
             None => std::borrow::Cow::Borrowed(b),
         })
         .collect();
-    CompositeGroupKey::normalized(bindings.iter().map(|b| b.as_ref()), norm)
+    CompositeGroupKey::normalized(bindings.iter().map(AsRef::as_ref), norm)
 }
 
 #[async_trait]
