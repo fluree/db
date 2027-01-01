@@ -8,7 +8,9 @@
 //!
 //! The scan is deterministic: longest whole-word match over every label,
 //! case-folded, and a second pass over Snowball stems so an inflected form
-//! ("cities", "Acme's") still finds its entry. Nothing here needs a model.
+//! ("cities", "Acme's") still finds its entry. A subscript digit is the
+//! digit (`CO₂` is `CO2`); a superscript one ends its word (`Acme¹` is
+//! Acme with a note). Nothing here needs a model.
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use serde_json::{json, Value};
@@ -152,7 +154,7 @@ impl Gazetteer {
                 if label.chars().count() < 2 {
                     continue;
                 }
-                patterns.push(label.to_lowercase());
+                patterns.push(fold_case(label));
                 owners.push(i);
             }
         }
@@ -319,15 +321,23 @@ pub fn normalize_name(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+        .chars()
+        .map(fold_char)
+        .collect()
 }
 
-/// Character-preserving lowercase: a character whose lowercase form is
-/// longer (`İ`) keeps its place, so offsets in the folded text are offsets
-/// in the original.
 fn fold_case(text: &str) -> String {
-    text.chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect()
+    text.chars().map(fold_char).collect()
+}
+
+/// A character as names are compared: lowercase, a subscript digit as the
+/// digit. One in, one out, even where the lowercase form is longer (`İ`),
+/// so offsets in the folded text are offsets in the original.
+pub(crate) fn fold_char(c: char) -> char {
+    match c {
+        '₀'..='₉' => char::from(b'0' + (c as u32 - '₀' as u32) as u8),
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
 }
 
 /// Longest whole-word match over a set of patterns, each owned by an entry.
@@ -372,8 +382,18 @@ impl Scanner {
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// A raised digit is a note's number or a power, not part of the word it
+/// follows.
+pub(crate) fn is_word_char(c: char) -> bool {
+    (c.is_alphanumeric() && !is_superscript_digit(c)) || c == '_'
+}
+
+fn is_superscript_digit(c: char) -> bool {
+    matches!(c, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹')
+}
+
+fn is_gap(c: char) -> bool {
+    !is_word_char(c) && !is_superscript_digit(c)
 }
 
 fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
@@ -410,7 +430,8 @@ fn algorithm_for(lang: &str) -> Option<rust_stemmers::Algorithm> {
 
 /// `text` with every word replaced by its stem and every run of
 /// non-word characters by one space, plus, per character of the result,
-/// the span of the original it stands for. A match in the projection maps
+/// the span of the original it stands for. A superscript digit is kept, so
+/// the label "m²" is not found in "5 m.". A match in the projection maps
 /// back to whole words of the original, so "capital cities" is found by
 /// the label "capital city" and reported at its real offsets.
 fn stem_projection(st: &rust_stemmers::Stemmer, text: &str) -> (String, Vec<(usize, usize)>) {
@@ -420,8 +441,14 @@ fn stem_projection(st: &rust_stemmers::Stemmer, text: &str) -> (String, Vec<(usi
     let mut i = 0;
     while i < chars.len() {
         let start = i;
-        if !is_word_char(chars[i]) {
-            while i < chars.len() && !is_word_char(chars[i]) {
+        if is_superscript_digit(chars[i]) {
+            out.push(chars[i]);
+            spans.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        if is_gap(chars[i]) {
+            while i < chars.len() && is_gap(chars[i]) {
                 i += 1;
             }
             out.push(' ');
@@ -529,6 +556,40 @@ mod tests {
     fn partial_words_do_not_match() {
         let g = gaz();
         assert!(g.scan("Acmeville is not Acme").len() == 1);
+    }
+
+    /// What `text` mentions, as written, for entities labelled `labels`.
+    fn surfaces(labels: &[&str], text: &str) -> Vec<String> {
+        let mut b = GazetteerBuilder::default();
+        for label in labels {
+            b.add_rows(&[json!([format!("ex:{label}"), label, null])], "rdfs:label");
+        }
+        let found = b.build("en").scan(text);
+        found.into_iter().map(|m| m.surface).collect()
+    }
+
+    #[test]
+    fn a_subscript_digit_is_the_digit() {
+        for label in ["CO2", "CO₂"] {
+            assert_eq!(surfaces(&[label], "less CO2, more CO₂."), ["CO2", "CO₂"]);
+        }
+        assert_eq!(surfaces(&["H2SO4"], "0.5 % H₂SO₄ in water"), ["H₂SO₄"]);
+        assert!(surfaces(&["CO"], "CO₂ only").is_empty());
+        assert_eq!(normalize_name("CO₂  Emissions"), "co2 emissions");
+    }
+
+    #[test]
+    fn a_superscript_digit_ends_the_word() {
+        assert_eq!(
+            surfaces(&["Acme"], "by Acme¹ and Acme²³."),
+            ["Acme", "Acme"]
+        );
+        assert_eq!(
+            surfaces(&["capital city"], "capital cities⁴"),
+            ["capital cities"]
+        );
+        assert_eq!(surfaces(&["m²"], "5 m² or 5 m."), ["m²"]);
+        assert!(surfaces(&["Acme"], "Acme1").is_empty());
     }
 
     #[test]

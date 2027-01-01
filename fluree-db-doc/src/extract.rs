@@ -22,7 +22,7 @@
 
 use crate::cache::DocCache;
 use crate::chunk::Chunk;
-use crate::gazetteer::{normalize_name, Gazetteer, Mention};
+use crate::gazetteer::{fold_char, is_word_char, normalize_name, Gazetteer, Mention};
 use crate::llm::{LlmClient, Part, Request};
 use crate::model::{Model, Verdict};
 use crate::prompt;
@@ -903,11 +903,7 @@ fn locate<'a>(
     excerpt: Option<&str>,
     names: impl Iterator<Item = &'a str> + Clone,
 ) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = text.chars().collect();
-    let folded: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    let folded: Vec<char> = text.chars().map(fold_char).collect();
     let mut spans = Vec::new();
 
     let excerpt_spans: Vec<(usize, usize)> = excerpt
@@ -942,7 +938,7 @@ fn fold(s: &str) -> Vec<char> {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .map(fold_char)
         .collect()
 }
 
@@ -953,7 +949,6 @@ fn find_collapsed(hay: &[char], needle: &[char]) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return out;
     }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut start = 0;
     while start < hay.len() {
         let mut h = start;
@@ -972,8 +967,8 @@ fn find_collapsed(hay: &[char], needle: &[char]) -> Vec<(usize, usize)> {
             }
         }
         if n == needle.len() {
-            let before_ok = start == 0 || !is_word(hay[start - 1]);
-            let after_ok = h >= hay.len() || !is_word(hay[h]);
+            let before_ok = start == 0 || !is_word_char(hay[start - 1]);
+            let after_ok = h >= hay.len() || !is_word_char(hay[h]);
             if before_ok && after_ok {
                 out.push((start, h));
                 start = h;
@@ -1510,5 +1505,14 @@ mod tests {
         let fallback = locate(text, Some("not in text"), ["reynard"].into_iter());
         assert_eq!(fallback.len(), 2);
         assert!(locate(text, None, ["nobody"].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn locate_matches_a_name_retyped_without_its_raised_and_lowered_digits() {
+        let text = "Acme¹ cut its CO₂ output.";
+        let spans = locate(text, Some("its CO2 output"), ["CO2"].into_iter());
+        assert_eq!(spans, vec![(14, 17)]);
+        let spans = locate(text, Some("Acme cut its"), ["Acme"].into_iter());
+        assert_eq!(spans, vec![(0, 4)]);
     }
 }

@@ -51,7 +51,7 @@ const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
 /// Analyzer version constant — bump when the analyzer changes to invalidate cached deltas.
-const ANALYZER_VERSION: u8 = 1;
+const ANALYZER_VERSION: u8 = 2;
 
 // =============================================================================
 // Novelty delta types

@@ -2,7 +2,7 @@
 //!
 //! Implements the text analysis pipeline used for BM25 scoring and fulltext
 //! arena building:
-//! 1. Lowercase (in tokenizer)
+//! 1. Lowercase, a subscript digit as the digit (in tokenizer)
 //! 2. Split on `[^\w]+` (regex word split)
 //! 3. Stopword filtering (language-specific)
 //! 4. Snowball stemming (language-specific)
@@ -172,6 +172,23 @@ static WORD_SPLIT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"[^\w]+").expect("Invalid regex")
 });
 
+/// `text` in lowercase, with a subscript digit as the digit, so `CO₂` and
+/// `CO2` are one term. A superscript digit is left as it is: not being
+/// `\w`, it parts a note's number from its word (`reported¹`).
+fn fold(text: &str) -> String {
+    let lowercased = text.to_lowercase();
+    if lowercased.is_ascii() || !lowercased.contains(|c| matches!(c, '₀'..='₉')) {
+        return lowercased;
+    }
+    lowercased
+        .chars()
+        .map(|c| match c {
+            '₀'..='₉' => char::from(b'0' + (c as u32 - '₀' as u32) as u8),
+            _ => c,
+        })
+        .collect()
+}
+
 /// Default Unicode-aware tokenizer: lowercase, then split on `[^\w]+`.
 ///
 /// The tokenizer is language-agnostic — it relies only on Unicode word
@@ -183,11 +200,8 @@ pub struct DefaultEnglishTokenizer;
 
 impl Tokenizer for DefaultEnglishTokenizer {
     fn tokenize(&self, text: &str) -> Vec<Token> {
-        // Lowercase first.
-        let lowercased = text.to_lowercase();
-
         WORD_SPLIT
-            .split(&lowercased)
+            .split(&fold(text))
             .filter(|s| !s.is_empty())
             .map(|s| Token::new(s.to_string()))
             .collect()
@@ -402,7 +416,7 @@ static ENGLISH_STEMMER: Lazy<Stemmer> = Lazy::new(|| Stemmer::create(Algorithm::
 ///
 /// Pipeline: lowercase → split on `[^\w]+` → stopword removal → Snowball stem → count.
 pub fn analyze_to_term_freqs(text: &str) -> HashMap<String, u32> {
-    let lowered = text.to_lowercase();
+    let lowered = fold(text);
     let mut freqs = HashMap::new();
     for token in WORD_SPLIT.split(&lowered) {
         if token.is_empty() {
@@ -511,6 +525,23 @@ mod tests {
         assert_eq!(tokens[0].text, "test123");
         assert_eq!(tokens[1].text, "hello_world");
         assert_eq!(tokens[2].text, "foo42bar");
+    }
+
+    #[test]
+    fn subscript_digits_are_digits_and_superscript_digits_end_the_word() {
+        let analyzer = Analyzer::english_default();
+        for (text, terms) in [
+            ("CO2 and CO₂", vec!["co2", "co2"]),
+            ("H₂SO₄", vec!["h2so4"]),
+            ("as reported¹", vec!["report"]),
+        ] {
+            assert_eq!(analyzer.analyze_to_strings(text), terms, "{text}");
+            assert_eq!(
+                analyze_to_term_freqs(text),
+                analyzer.analyze_to_term_freqs(text),
+                "{text}"
+            );
+        }
     }
 
     #[test]

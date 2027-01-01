@@ -6106,6 +6106,50 @@ fn doc_ingest_entities_alone_scan_without_a_model_and_model_needs_an_llm() {
         .stderr(predicate::str::contains("nowhere: no such ledger"));
 }
 
+/// A parser writes lowered digits as subscripts; an entity label and a search
+/// are typed with plain ones.
+#[test]
+fn doc_subscript_digits_match_plain_ones_in_entities_and_search() {
+    let tmp = TempDir::new().unwrap();
+    fluree_cmd(&tmp).arg("init").assert().success();
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(
+        docs.join("climate.md"),
+        "# Climate\n\nThe plant halved its CO₂ output.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("gases.ttl"),
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n\
+         ex:co2 a ex:Gas ; skos:prefLabel \"CO2\" .\n",
+    )
+    .unwrap();
+
+    fluree_cmd(&tmp)
+        .args([
+            "doc",
+            "ingest",
+            "docs",
+            "-l",
+            "plants",
+            "--entities",
+            "gases.ttl",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 mention(s) of 1 entity (0 new)"));
+
+    for text in ["CO2", "CO₂"] {
+        fluree_cmd(&tmp)
+            .args(["doc", "search", text, "-l", "plants", "--mode", "text"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("climate.md"));
+    }
+}
+
 /// `--catalog` is another name for `--entities`; `--ontology` took over
 /// `--model` outright, so an ontology passed as `--model` is not read as one.
 #[test]
