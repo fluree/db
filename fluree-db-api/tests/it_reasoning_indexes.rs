@@ -1691,6 +1691,53 @@ async fn same_as_answers_match_query_time() {
     }
 }
 
+/// Adding or removing an `owl:equivalentProperty` pair changes what the
+/// program derives, and a refreshed index follows it both ways.
+#[tokio::test]
+async fn owl2rl_equivalent_property_pair_refreshes_a_reasoning_index() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "reasoning-indexes/equivalent-property:main";
+    let ledger = ledger_with(
+        &fluree,
+        id,
+        json!({"@context": ctx(), "@id": "ex:b1", "ex:author": {"@id": "ex:ann"}}),
+    )
+    .await;
+    let query = json!({
+        "@context": ctx(),
+        "select": "?a",
+        "where": {"@id": "ex:b1", "ex:writtenBy": "?a"},
+        "reasoning": "owl2rl"
+    });
+    let index = fluree
+        .register_reasoning_index(id, &json!({"reasoning": "owl2rl"}))
+        .await
+        .unwrap();
+    let (generation, _) = published(fluree.refresh_reasoning_index(id, &index).await.unwrap());
+    assert_eq!(generation, 1);
+    assert!(rows(&fluree, id, &query).await.0.is_empty());
+
+    let pair = json!({
+        "@id": "ex:author",
+        "owl:equivalentProperty": {"@id": "ex:writtenBy"}
+    });
+    let mut insert = pair.clone();
+    insert["@context"] = ctx();
+    let ledger = fluree.insert(ledger, &insert).await.unwrap().ledger;
+    let (generation, _) = published(fluree.refresh_reasoning_index(id, &index).await.unwrap());
+    assert_eq!(generation, 2);
+    let (got, served) = rows(&fluree, id, &query).await;
+    assert!(served.is_some(), "the index serves the query");
+    assert_eq!(got, vec![json!("ex:ann")]);
+
+    retract(&fluree, ledger, pair).await;
+    let (generation, _) = published(fluree.refresh_reasoning_index(id, &index).await.unwrap());
+    assert_eq!(generation, 3);
+    let (got, served) = rows(&fluree, id, &query).await;
+    assert!(served.is_some(), "the index serves the query");
+    assert!(got.is_empty(), "{got:?}");
+}
+
 /// eq-rep-s and eq-rep-o give each member of an equality set every member's
 /// facts, at query time and from an index. Both lanes once gave them only to
 /// one member, and agreed.
