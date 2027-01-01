@@ -1421,3 +1421,153 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
     assert!(idx.contains(ledger_id, "http://example.org/doc2"));
     assert!(!idx.contains(ledger_id, "http://example.org/doc1"));
 }
+
+/// A vector search whose `f:resultId` is already bound by the pattern around
+/// it (issue #2680) matches the hits naming the bound subject, in `optional`,
+/// `union` and `exists`, unindexed and indexed, over one ledger and over a
+/// dataset that spans two.
+#[tokio::test]
+async fn vector_search_over_an_already_bound_result_variable() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let docs = "vector/bound-docs:main";
+    let other = "vector/bound-other:main";
+    let l0 = support::genesis_ledger(&fluree, docs).await;
+    let _ = fluree
+        .insert(
+            l0,
+            &json!({
+                "@context": { "ex":"http://example.org/" },
+                "@graph": [
+                    { "@id":"ex:d1", "@type":"ex:Doc", "ex:embedding": {"@value":[1.0,0.0,0.0],"@type":"@vector"} },
+                    { "@id":"ex:d2", "@type":"ex:Doc", "ex:embedding": {"@value":[0.9,0.1,0.0],"@type":"@vector"} },
+                    { "@id":"ex:d3", "@type":"ex:Doc", "ex:embedding": {"@value":[0.0,1.0,0.0],"@type":"@vector"} }
+                ]
+            }),
+        )
+        .await
+        .expect("insert docs");
+    let o0 = support::genesis_ledger(&fluree, other).await;
+    let _ = fluree
+        .insert(
+            o0,
+            &json!({
+                "@context": { "ex":"http://example.org/" },
+                "@graph": [{ "@id":"ex:n1", "@type":"ex:Note" }]
+            }),
+        )
+        .await
+        .expect("insert other");
+
+    let created = fluree
+        .create_vector_index(VectorCreateConfig::new(
+            "bound-vec",
+            docs,
+            json!({
+                "@context": { "ex":"http://example.org/" },
+                "where": [{ "@id":"?x", "@type":"ex:Doc" }],
+                "select": { "?x": ["@id", "ex:embedding"] }
+            }),
+            "ex:embedding",
+            3,
+        ))
+        .await
+        .expect("create index");
+
+    // Cosine similarity ≥ 0.9 to [1,0,0]: d1 and d2 (d3 is orthogonal).
+    let search = json!({
+        "f:graphSource": &created.graph_source_id,
+        "f:queryVector": [1.0, 0.0, 0.0],
+        "f:distanceMetric": "cosine",
+        "f:searchLimit": 10,
+        "f:searchResult": {"f:resultId": "?doc", "f:resultScore": "?score"}
+    });
+    let near = json!({"@id": "?doc", "@type": "ex:Doc"});
+
+    for indexed in [false, true] {
+        if indexed {
+            support::build_and_publish_index(&fluree, docs).await;
+            support::build_and_publish_index(&fluree, other).await;
+        }
+        for dataset in [
+            json!({"from": docs}),
+            json!({"from": docs, "fromNamed": [other]}),
+        ] {
+            let run = |label: &'static str, where_: serde_json::Value, select: serde_json::Value| {
+                let mut query = json!({
+                    "@context": { "ex":"http://example.org/", "f": "https://ns.flur.ee/db#" },
+                    "where": where_,
+                    "select": select,
+                    "orderBy": ["?doc"]
+                });
+                for (key, value) in dataset.as_object().expect("dataset keys") {
+                    query[key] = value.clone();
+                }
+                let fluree = &fluree;
+                let dataset = dataset.clone();
+                async move {
+                    fluree
+                        .query_from()
+                        .jsonld(&query)
+                        .execute_formatted()
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} (indexed {indexed}, {dataset}): {e}")
+                        })
+                }
+            };
+
+            // Every doc has a hit id; a bound result variable keeps the rows
+            // of the outer pattern and the search scores the docs it returns.
+            let rows = run(
+                "optional",
+                json!([near.clone(), ["optional", search.clone()]]),
+                json!(["?doc", "?score"]),
+            )
+            .await;
+            let rows = rows.as_array().expect("rows");
+            assert_eq!(rows.len(), 3, "optional (indexed {indexed}, {dataset}): {rows:?}");
+            for (row, id) in rows.iter().zip(["ex:d1", "ex:d2", "ex:d3"]) {
+                assert_eq!(row[0], id, "optional (indexed {indexed}, {dataset}): {rows:?}");
+                assert!(
+                    row[1].is_number(),
+                    "optional score of {id} (indexed {indexed}, {dataset}): {rows:?}"
+                );
+            }
+
+            let rows = run(
+                "union",
+                json!([near.clone(), ["union", search.clone(), {"@id": "?doc", "@type": "ex:Doc"}]]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert!(
+                ids.contains(&json!("ex:d1")) && ids.contains(&json!("ex:d3")),
+                "union (indexed {indexed}, {dataset}): {ids:?}"
+            );
+
+            let rows = run(
+                "exists",
+                json!([near.clone(), ["exists", search.clone()]]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids.len(),
+                3,
+                "exists with an unbounded-radius search keeps every doc (indexed {indexed}, {dataset}): {ids:?}"
+            );
+        }
+    }
+}
