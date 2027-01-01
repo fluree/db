@@ -215,6 +215,13 @@ enum PendingLeaflet {
         history: Vec<HistEntryV2>,
         source_idx: u32,
     },
+    /// History of a segment (predicate or object type) that has no rows in
+    /// this update: a zero-row leaflet with that segment's constant and keys
+    /// drawn from the history itself.
+    HistoryOnly {
+        history: Vec<HistEntryV2>,
+        source_idx: u32,
+    },
 }
 
 impl PendingLeaflet {
@@ -222,7 +229,7 @@ impl PendingLeaflet {
         match self {
             Self::Copied { source_idx } => dir.entries[*source_idx as usize].row_count as usize,
             Self::Rows { records, .. } => records.len(),
-            Self::Emptied { .. } => 0,
+            Self::Emptied { .. } | Self::HistoryOnly { .. } => 0,
         }
     }
 
@@ -230,7 +237,7 @@ impl PendingLeaflet {
     /// object type (OPST). `None` when a copied leaflet does not record it.
     fn segment(&self, dir: &DecodedLeafDirV3, order: RunSortOrder) -> Option<u32> {
         match (self, order.base()) {
-            (Self::Emptied { .. }, _) => None,
+            (Self::Emptied { .. } | Self::HistoryOnly { .. }, _) => None,
             (Self::Copied { source_idx }, RunSortOrder::Psot | RunSortOrder::Post) => {
                 dir.entries[*source_idx as usize].p_const
             }
@@ -340,6 +347,16 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
                 encoded: EncodedLeafletInfo::Encoded(empty_encoded_leaflet_with_keys(
                     &dir.entries[source_idx as usize],
                 )),
+                source_idx,
+                history,
+            },
+            // A segment with no rows here: its constant and keys come from
+            // its own history, as a full rebuild writes them.
+            PendingLeaflet::HistoryOnly {
+                history,
+                source_idx,
+            } => ProcessedLeafletV3 {
+                encoded: EncodedLeafletInfo::Encoded(history_only_leaflet(&history, input.order)),
                 source_idx,
                 history,
             },
@@ -630,16 +647,7 @@ fn merge_leaflet(
         return Ok(());
     }
 
-    // 4. Empty-after-retract keeps its history.
-    if merged.is_empty() {
-        pending.push(PendingLeaflet::Emptied {
-            history,
-            source_idx,
-        });
-        return Ok(());
-    }
-
-    // 5. Split by segmentation + row count. Rows that all sort after the
+    // 4. Split by segmentation + row count. Rows that all sort after the
     //    leaflet's own are an append: the next ones will follow them, so the
     //    leaflets before the last are left full.
     let appended = match batch.row_count.checked_sub(1) {
@@ -650,20 +658,68 @@ fn merge_leaflet(
     };
     let chunks = split_by_segmentation_and_size(&merged, order, leaflet_target_rows, appended);
 
-    if chunks.len() == 1 {
-        // Common case: no split, all history stays with the single chunk.
+    // 5. Place the history. In a segmented order a fact belongs with the
+    //    leaflets of its own predicate (or object type), never with a
+    //    neighbour's: readers skip a leaflet by its constant.
+    if segment_of(order, 0, 0).is_none() {
+        // SPOT / GSPO: no segments.
+        if chunks.is_empty() {
+            pending.push(PendingLeaflet::Emptied {
+                history,
+                source_idx,
+            });
+        } else if chunks.len() == 1 {
+            // Common case: no split, all history stays with the single chunk.
+            pending.push(PendingLeaflet::Rows {
+                records: merged,
+                history,
+                source_idx,
+            });
+        } else {
+            let partitioned = partition_history_to_chunks(&chunks, &history, order);
+            for (chunk, chunk_history) in chunks.iter().zip(partitioned) {
+                pending.push(PendingLeaflet::Rows {
+                    records: chunk.to_vec(),
+                    history: chunk_history,
+                    source_idx,
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    let source_segment = match order.base() {
+        RunSortOrder::Opst => entry.o_type_const.map(u32::from),
+        _ => entry.p_const,
+    };
+    let placed = place_segmented_history(&chunks, &history, order);
+    let mut history_only = placed.history_only.into_iter().peekable();
+    for (i, (chunk, chunk_history)) in chunks.iter().zip(placed.chunk_history).enumerate() {
+        while let Some((_, group)) = history_only.next_if(|(before, _)| *before <= i) {
+            pending.push(PendingLeaflet::HistoryOnly {
+                history: group,
+                source_idx,
+            });
+        }
         pending.push(PendingLeaflet::Rows {
-            records: merged,
-            history,
+            records: chunk.to_vec(),
+            history: chunk_history,
             source_idx,
         });
-    } else {
-        // Multiple chunks: partition history entries by chunk key boundaries.
-        let partitioned = partition_history_to_chunks(&chunks, &history, order);
-        for (chunk, chunk_history) in chunks.iter().zip(partitioned) {
-            pending.push(PendingLeaflet::Rows {
-                records: chunk.to_vec(),
-                history: chunk_history,
+    }
+    for (_, group) in history_only {
+        // With no rows left, the source segment keeps its leaflet's own keys.
+        let seg = group
+            .first()
+            .and_then(|h| segment_of(order, h.p_id, h.o_type));
+        if chunks.is_empty() && seg.is_some() && seg == source_segment {
+            pending.push(PendingLeaflet::Emptied {
+                history: group,
+                source_idx,
+            });
+        } else {
+            pending.push(PendingLeaflet::HistoryOnly {
+                history: group,
                 source_idx,
             });
         }
@@ -757,6 +813,10 @@ fn pending_rows(
             source_idx,
         } => Ok((records, history, source_idx)),
         PendingLeaflet::Emptied {
+            history,
+            source_idx,
+        }
+        | PendingLeaflet::HistoryOnly {
             history,
             source_idx,
         } => Ok((Vec::new(), history, source_idx)),
@@ -867,6 +927,126 @@ fn find_segment_end(records: &[RunRecordV2], start: usize, order: RunSortOrder) 
             // SPOT / GSPO: no segmentation — entire slice is one segment.
             records.len()
         }
+    }
+}
+
+/// What a segmented order (PSOT, POST, OPST) keeps in one leaflet: the
+/// predicate, or the object type. `None` for orders without segments.
+fn segment_of(order: RunSortOrder, p_id: u32, o_type: u16) -> Option<u32> {
+    match order.base() {
+        RunSortOrder::Psot | RunSortOrder::Post => Some(p_id),
+        RunSortOrder::Opst => Some(u32::from(o_type)),
+        _ => None,
+    }
+}
+
+/// History placed against the chunks of a segmented order.
+struct PlacedHistory {
+    /// History of each chunk, in chunk order.
+    chunk_history: Vec<Vec<HistEntryV2>>,
+    /// History of segments with no chunk, as `(index of the first chunk after
+    /// it, entries)`, in key order.
+    history_only: Vec<(usize, Vec<HistEntryV2>)>,
+}
+
+/// Place each history entry with a chunk of its own segment, or in a
+/// history-only group when none of the chunks belongs to it.
+fn place_segmented_history(
+    chunks: &[&[RunRecordV2]],
+    history: &[HistEntryV2],
+    order: RunSortOrder,
+) -> PlacedHistory {
+    let mut chunk_history: Vec<Vec<HistEntryV2>> = (0..chunks.len()).map(|_| Vec::new()).collect();
+    let mut groups: std::collections::BTreeMap<u32, Vec<HistEntryV2>> =
+        std::collections::BTreeMap::new();
+    let cmp = cmp_v2_for_order(order);
+    let seg_of_chunk = |c: &&[RunRecordV2]| segment_of(order, c[0].p_id, c[0].o_type);
+
+    for entry in history {
+        let seg = segment_of(order, entry.p_id, entry.o_type).unwrap_or(0);
+        let lo = chunks.partition_point(|c| seg_of_chunk(c).is_some_and(|s| s < seg));
+        let hi = lo + chunks[lo..].partition_point(|c| seg_of_chunk(c) == Some(seg));
+        if lo == hi {
+            groups.entry(seg).or_default().push(*entry);
+            continue;
+        }
+        let entry_rec = RunRecordV2 {
+            s_id: entry.s_id,
+            o_key: entry.o_key,
+            p_id: entry.p_id,
+            t: 0,
+            o_i: entry.o_i,
+            o_type: entry.o_type,
+            g_id: entry.g_id,
+        };
+        // Inside the segment's own chunks, the first record of each chunk
+        // after the first is the boundary.
+        let idx = lo
+            + chunks[lo + 1..hi]
+                .partition_point(|c| cmp(&entry_rec, &c[0]) != std::cmp::Ordering::Less);
+        chunk_history[idx].push(*entry);
+    }
+
+    let history_only = groups
+        .into_iter()
+        .map(|(seg, group)| {
+            let before = chunks.partition_point(|c| seg_of_chunk(c).is_some_and(|s| s < seg));
+            (before, group)
+        })
+        .collect();
+    PlacedHistory {
+        chunk_history,
+        history_only,
+    }
+}
+
+/// A zero-row leaflet for the history of one segment: the constant of the
+/// segment and keys spanning the history, as `LeafWriter` writes it in a
+/// full rebuild.
+fn history_only_leaflet(
+    history: &[HistEntryV2],
+    order: RunSortOrder,
+) -> fluree_db_binary_index::format::leaflet::EncodedLeaflet {
+    let mut first_key = [0xFFu8; ORDERED_KEY_V2_SIZE];
+    let mut last_key = [0u8; ORDERED_KEY_V2_SIZE];
+    let mut key = [0u8; ORDERED_KEY_V2_SIZE];
+    for entry in history {
+        let rec = RunRecordV2 {
+            s_id: entry.s_id,
+            o_key: entry.o_key,
+            p_id: entry.p_id,
+            t: entry.t,
+            o_i: entry.o_i,
+            o_type: entry.o_type,
+            g_id: entry.g_id,
+        };
+        write_ordered_key_v2(order, &rec, &mut key);
+        first_key = first_key.min(key);
+        last_key = last_key.max(key);
+    }
+    let first = history.first();
+    fluree_db_binary_index::format::leaflet::EncodedLeaflet {
+        row_count: 0,
+        lead_group_count: 0,
+        first_key,
+        last_key,
+        live_edges: None,
+        p_const: match order.base() {
+            RunSortOrder::Post | RunSortOrder::Psot => first.map(|h| h.p_id),
+            _ => None,
+        },
+        o_type_const: match order.base() {
+            RunSortOrder::Opst => first.map(|h| h.o_type),
+            _ => first.and_then(|f| {
+                history
+                    .iter()
+                    .all(|h| h.o_type == f.o_type)
+                    .then_some(f.o_type)
+            }),
+        },
+        flags: 0,
+        column_refs: Vec::new(),
+        payload: Vec::new(),
     }
 }
 
@@ -1308,6 +1488,183 @@ mod tests {
         assert_eq!(leaves.len(), 1, "test helper expects single leaf");
         let leaf = &leaves[0];
         (leaf.leaf_bytes.clone(), leaf.sidecar_bytes.clone())
+    }
+
+    fn typed_rec(s_id: u64, p_id: u32, o_type: OType, val: i64, t: u32) -> RunRecordV2 {
+        RunRecordV2 {
+            o_type: o_type.as_u16(),
+            ..rec2(s_id, p_id, val, t)
+        }
+    }
+
+    /// Update `leaf` with `novelty` (`(record, op)`) and `superseded` (asserts
+    /// replaced by a newer event), in `order`.
+    fn update_segmented(
+        leaf: &(Vec<u8>, Option<Vec<u8>>),
+        order: RunSortOrder,
+        novelty: &[(RunRecordV2, u8)],
+        superseded: &[(RunRecordV2, u8)],
+    ) -> NewLeafBlob {
+        let (records, ops): (Vec<_>, Vec<_>) = novelty.iter().copied().unzip();
+        let (sup, sup_ops): (Vec<_>, Vec<_>) = superseded.iter().copied().unzip();
+        let input = LeafUpdateInput {
+            pool: Default::default(),
+            leaf_bytes: &leaf.0,
+            novelty: &records,
+            novelty_ops: &ops,
+            superseded: &sup,
+            superseded_ops: &sup_ops,
+            order,
+            g_id: 0,
+            zstd_level: 1,
+            leaflet_target_rows: 100,
+            leaf_target_rows: 10000,
+            sidecar_bytes: leaf.1.as_deref(),
+            history_drop: None,
+            rewrite_history: false,
+        };
+        let mut output = update_leaf(&input).unwrap();
+        assert_eq!(output.leaves.len(), 1);
+        output.leaves.remove(0)
+    }
+
+    /// `(segment constant, segment of each history entry)` per leaflet.
+    fn leaflet_segments(leaf: &NewLeafBlob, order: RunSortOrder) -> Vec<(Option<u32>, Vec<u32>)> {
+        let header = decode_leaf_header_v3(&leaf.info.leaf_bytes).unwrap();
+        let dir = decode_leaf_dir_v3_with_base(&leaf.info.leaf_bytes, &header).unwrap();
+        dir.entries
+            .iter()
+            .map(|e| {
+                let constant = match order.base() {
+                    RunSortOrder::Opst => e.o_type_const.map(u32::from),
+                    _ => e.p_const,
+                };
+                let history = load_existing_history(e, leaf.info.sidecar_bytes.as_deref())
+                    .unwrap()
+                    .iter()
+                    .map(|h| segment_of(order, h.p_id, h.o_type).unwrap())
+                    .collect();
+                (constant, history)
+            })
+            .collect()
+    }
+
+    /// A property new since the last index, whose first value was replaced
+    /// inside the window: the replaced value sorts before the live one, so it
+    /// used to land in the leaflet of the property before it.
+    #[test]
+    fn replaced_value_of_a_new_property_stays_with_its_property() {
+        for order in [RunSortOrder::Psot, RunSortOrder::Post] {
+            let leaf = build_test_leaf(&[rec2(1, 1, 10, 1)], order);
+            let updated = update_segmented(
+                &leaf,
+                order,
+                &[(rec2(5, 2, 5, 3), 0), (rec2(5, 2, 9, 3), 1)],
+                &[(rec2(5, 2, 5, 2), 1)],
+            );
+            let segments = leaflet_segments(&updated, order);
+            assert_eq!(
+                segments,
+                vec![(Some(1), vec![]), (Some(2), vec![2, 2])],
+                "{order:?}: history of p=2 belongs to the leaflet of p=2"
+            );
+        }
+    }
+
+    /// Same, when every row of the leaflet is retracted in the window, so that
+    /// no chunk is left and the history of the new property has no leaflet.
+    #[test]
+    fn history_of_a_property_with_no_rows_gets_its_own_leaflet() {
+        let order = RunSortOrder::Psot;
+        let leaf = build_test_leaf(&[rec2(1, 1, 10, 1)], order);
+        let updated = update_segmented(
+            &leaf,
+            order,
+            &[(rec2(1, 1, 10, 4), 0), (rec2(5, 2, 5, 3), 0)],
+            &[(rec2(5, 2, 5, 2), 1)],
+        );
+        let segments = leaflet_segments(&updated, order);
+        assert_eq!(
+            segments,
+            vec![(Some(1), vec![1, 1]), (Some(2), vec![2, 2])],
+            "each property keeps its history under its own constant"
+        );
+        assert_eq!(updated.info.total_rows, 0);
+    }
+
+    /// Rows of the new property sort after the old one's, and the replaced
+    /// value of a property already in the leaf sorts before the leaf's rows:
+    /// it stays with that property.
+    #[test]
+    fn replaced_value_of_a_known_property_stays_in_its_leaflet() {
+        let order = RunSortOrder::Psot;
+        let leaf = build_test_leaf(&[rec2(1, 1, 10, 1), rec2(9, 2, 10, 1)], order);
+        let updated = update_segmented(
+            &leaf,
+            order,
+            &[(rec2(5, 2, 5, 3), 0), (rec2(5, 2, 9, 3), 1)],
+            &[(rec2(5, 2, 5, 2), 1)],
+        );
+        let segments = leaflet_segments(&updated, order);
+        assert_eq!(
+            segments,
+            vec![(Some(1), vec![]), (Some(2), vec![2, 2])],
+            "history of p=2 stays with p=2"
+        );
+    }
+
+    /// OPST segments by object type: a replaced value of a type new to the
+    /// leaf is filed with its own type, not the one sorting before it.
+    #[test]
+    fn replaced_value_of_a_new_object_type_stays_with_its_type() {
+        let order = RunSortOrder::Opst;
+        let (a, b) = (OType::XSD_INTEGER, OType::XSD_BOOLEAN);
+        let (lo, hi) = if a.as_u16() < b.as_u16() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let leaf = build_test_leaf(&[typed_rec(1, 1, lo, 10, 1)], order);
+        let updated = update_segmented(
+            &leaf,
+            order,
+            &[
+                (typed_rec(5, 2, hi, 5, 3), 0),
+                (typed_rec(5, 2, hi, 9, 3), 1),
+            ],
+            &[(typed_rec(5, 2, hi, 5, 2), 1)],
+        );
+        let segments = leaflet_segments(&updated, order);
+        let (lo, hi) = (u32::from(lo.as_u16()), u32::from(hi.as_u16()));
+        assert_eq!(segments, vec![(Some(lo), vec![]), (Some(hi), vec![hi, hi])]);
+    }
+
+    /// OPST, every row retracted: the history of the other type keeps a leaflet.
+    #[test]
+    fn history_of_an_object_type_with_no_rows_gets_its_own_leaflet() {
+        let order = RunSortOrder::Opst;
+        let (a, b) = (OType::XSD_INTEGER, OType::XSD_BOOLEAN);
+        let (lo, hi) = if a.as_u16() < b.as_u16() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let leaf = build_test_leaf(&[typed_rec(1, 1, lo, 10, 1)], order);
+        let updated = update_segmented(
+            &leaf,
+            order,
+            &[
+                (typed_rec(1, 1, lo, 10, 4), 0),
+                (typed_rec(5, 2, hi, 5, 3), 0),
+            ],
+            &[(typed_rec(5, 2, hi, 5, 2), 1)],
+        );
+        let segments = leaflet_segments(&updated, order);
+        let (lo, hi) = (u32::from(lo.as_u16()), u32::from(hi.as_u16()));
+        assert_eq!(
+            segments,
+            vec![(Some(lo), vec![lo, lo]), (Some(hi), vec![hi, hi])]
+        );
     }
 
     #[test]
