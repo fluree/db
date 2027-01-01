@@ -1984,6 +1984,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chardetng"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13de944a44b5064ee5d3a5ceccc49a41bfec50f2580e66f82e87703acdb88b53"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3875,6 +3886,7 @@ version = "5.0.3"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
+ "cfb",
  "fluree-doc-docx",
  "fluree-doc-email",
  "fluree-doc-html",
@@ -4646,8 +4658,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-docx"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4656,19 +4668,20 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-email"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "cfb",
  "encoding_rs",
  "fluree-doc-html",
  "fluree-doc-model",
+ "fluree-doc-rtf",
 ]
 
 [[package]]
 name = "fluree-doc-html"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "encoding_rs",
  "fluree-doc-model",
@@ -4678,8 +4691,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-markdown"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-html",
  "fluree-doc-model",
@@ -4688,9 +4701,11 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-model"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
+ "chardetng",
+ "encoding_rs",
  "serde",
  "serde_json",
  "sha2",
@@ -4698,8 +4713,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-ooxml"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-model",
  "quick-xml 0.36.2",
@@ -4708,8 +4723,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-pdf"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "flate2",
  "fluree-doc-markdown",
@@ -4730,8 +4745,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-pptx"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",
@@ -4740,17 +4755,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluree-doc-rtf"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
+dependencies = [
+ "encoding_rs",
+ "fluree-doc-model",
+]
+
+[[package]]
 name = "fluree-doc-transcript"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-model",
 ]
 
 [[package]]
 name = "fluree-doc-vision"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "serde",
  "serde_json",
@@ -4758,8 +4782,8 @@ dependencies = [
 
 [[package]]
 name = "fluree-doc-xlsx"
-version = "0.1.0"
-source = "git+https://github.com/fluree/fluree-doc-parse?rev=720cedd3cddf731eda167815fda1d1c0ddcc9437#720cedd3cddf731eda167815fda1d1c0ddcc9437"
+version = "1.1.0"
+source = "git+https://github.com/fluree/fluree-doc-parse?rev=0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15#0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15"
 dependencies = [
  "fluree-doc-model",
  "fluree-doc-ooxml",

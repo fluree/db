@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// The pinned `fluree-doc-parse` revision (see the workspace `Cargo.toml`).
 /// Part of every parse-cache fingerprint: bump it with the pin so cached
 /// output from an older engine is never served as current.
-pub const DOC_PARSE_REV: &str = "720cedd3cddf731eda167815fda1d1c0ddcc9437";
+pub const DOC_PARSE_REV: &str = "0fb1f6a9a91e0671d7e030589ffd55e10d4c0c15";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -84,7 +84,8 @@ impl SourceKind {
         Some(match fluree_doc_email::Format::sniff(data) {
             Some(fluree_doc_email::Format::Eml) => Self::Eml,
             Some(fluree_doc_email::Format::Msg) => Self::Msg,
-            None => kind,
+            // A `winmail.dat` is not a format ingest reads.
+            Some(fluree_doc_email::Format::Tnef) | None => kind,
         })
     }
 
@@ -241,7 +242,10 @@ pub fn parse_bytes(
         }
         SourceKind::Eml | SourceKind::Msg => {
             let email = fluree_doc_email::parse(&data).map_err(|e| failed(&e))?;
-            let said = attachments_note(&email);
+            let mut said = attachments_note(&email);
+            if !email.left_out.is_empty() {
+                said.push(format!("not read: {}", email.left_out.join(", ")));
+            }
             let notes = email.notes();
             (email.elements, notes, said)
         }
@@ -297,6 +301,10 @@ fn emit(
         unread_images: notes.unread_images,
         warnings: notes.warnings,
         ocr_readings: notes.ocr,
+        description_readings: notes.descriptions,
+        transcription_readings: notes.transcriptions,
+        subtitle_readings: notes.subtitles,
+        frame_readings: notes.frames,
         running_text: notes.running_text,
         info: notes.info,
         attachments: notes.attachments,
@@ -501,6 +509,7 @@ mod tests {
 
     use super::*;
     use crate::config::ModelEndpoint;
+    use std::io::{Cursor, Write};
 
     /// A table PDF from the engine's own fixtures: routed to the vision
     /// model for its table, so a reader is asked for at least one crop.
@@ -597,6 +606,53 @@ mod tests {
         assert_eq!(root["dcterms:creator"][0], "Ana");
         assert_eq!(root["doc:sourceName"], "review.html");
         assert_eq!(root["doc:sha256"], fluree_doc_model::sha256_hex(html));
+    }
+
+    /// An Outlook message naming a file it does not hold, as one kept
+    /// online is.
+    fn msg_missing_an_attachment() -> Vec<u8> {
+        let mut msg = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let attachment = "/__attach_version1.0_#00000000";
+        msg.create_storage(attachment).unwrap();
+        for (path, bytes) in [
+            ("/__properties_version1.0".to_string(), vec![0; 32]),
+            ("/__substg1.0_0037001F".to_string(), utf16("Budget")),
+            ("/__substg1.0_1000001F".to_string(), utf16("See the file.")),
+            (format!("{attachment}/__properties_version1.0"), vec![0; 8]),
+            (
+                format!("{attachment}/__substg1.0_3707001F"),
+                utf16("q3.xlsx"),
+            ),
+        ] {
+            msg.create_stream(path).unwrap().write_all(&bytes).unwrap();
+        }
+        msg.into_inner().into_inner()
+    }
+
+    #[test]
+    fn an_outlook_message_says_what_of_it_was_not_read() {
+        let parsed = parse_bytes(
+            msg_missing_an_attachment(),
+            SourceKind::Msg,
+            "budget",
+            &ParseOptions {
+                base_iri: "urn:t".into(),
+                doc_iri: "urn:t".into(),
+                source_name: None,
+                vlm: None,
+            },
+        )
+        .unwrap();
+        assert!(parsed.text.contains("See the file."), "{}", parsed.text);
+        assert!(
+            parsed
+                .notes
+                .iter()
+                .any(|n| n.starts_with("not read: ") && n.contains("q3.xlsx")),
+            "{:?}",
+            parsed.notes
+        );
     }
 
     #[test]

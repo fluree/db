@@ -48,5 +48,9 @@ fluree-graph-format = { path = "../fluree-graph-format" }
 fluree-graph-json-ld = { path = "../fluree-graph-json-ld" }
 fluree-graph-turtle = { path = "../fluree-graph-turtle" }
 
+[dev-dependencies]
+# Builds the Outlook message the parse tests read.
+cfb = "0.15"
+
 [lints]
 workspace = true
