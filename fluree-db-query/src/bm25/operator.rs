@@ -950,6 +950,7 @@ mod tests {
             vec![
                 vec![Binding::sid(doc1), Binding::Unbound],
                 vec![Binding::sid(doc3), Binding::Unbound],
+                vec![Binding::iri("http://example.org/doc1"), Binding::Unbound],
             ],
         ));
         let isp = IndexSearchPattern::new(
@@ -972,9 +973,16 @@ mod tests {
         ctx.bm25_provider = Some(&provider);
         op.open(&ctx).await.unwrap();
         let batch = op.next_batch(&ctx).await.unwrap().unwrap();
-        assert_eq!(batch.len(), 1, "only the bound hit survives");
+        assert_eq!(batch.len(), 2, "only the rows bound to the hit survive");
         let row = batch.row_view(0).unwrap();
         assert!(matches!(row.get(id), Some(Binding::Sid { .. })));
+        assert!(matches!(row.get(score), Some(Binding::Lit { .. })));
+        let row = batch.row_view(1).unwrap();
+        assert_eq!(
+            row.get(id),
+            Some(&Binding::iri("http://example.org/doc1")),
+            "an id bound as an IRI matches the hit's Sid and stays as it was"
+        );
         assert!(matches!(row.get(score), Some(Binding::Lit { .. })));
     }
 }
