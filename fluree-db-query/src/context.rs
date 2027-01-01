@@ -1737,16 +1737,6 @@ impl<'a> ExecutionContext<'a> {
         self.scan_provenance_ledger.is_some() || !self.holds_primary_terms()
     }
 
-    /// Whether scans in this scope bind a subject as the primary ledger's
-    /// plain `Sid` rather than as an `IriMatch`: the scopes that do not stamp
-    /// ([`Self::stamps_written_iris`]). Only there does the `Sid` of a search
-    /// hit's `IriMatch` stand for its IRI; in a dataset that spans ledgers it
-    /// is another ledger's coding.
-    #[inline]
-    pub(crate) fn scans_bind_sids(&self) -> bool {
-        !self.stamps_written_iris()
-    }
-
     /// Whether several ledgers answer the query, so no one table encodes an
     /// IRI for all of them.
     fn binds_iris_unencoded(&self) -> bool {

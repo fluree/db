@@ -23,7 +23,7 @@ use crate::execute::build_where_operators_seeded;
 use crate::exists::any_solution;
 use crate::group_aggregate::{CompositeGroupKey, GroupKeyOwned};
 use crate::ir::Pattern;
-use crate::object_binding::{equality_norm, search_hit_primary_sid, EqualityNorm};
+use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::seed::{BatchSeedOperator, EmptyOperator, SeedOperator};
 use crate::temporal_mode::PlanningContext;
@@ -105,10 +105,6 @@ pub struct SemijoinOperator {
     /// so mixed-representation rows key identically. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
-    /// Whether this scope's scans bind subjects as plain `Sid`s
-    /// ([`ExecutionContext::scans_bind_sids`]), which a BM25 / vector hit's
-    /// `IriMatch` must then key like (#2680).
-    scans_bind_sids: bool,
 }
 
 impl SemijoinOperator {
@@ -144,7 +140,6 @@ impl SemijoinOperator {
             seeded_keys: 0,
             estimates: None,
             norm: None,
-            scans_bind_sids: false,
             key_col_indices: Vec::new(),
             stats,
             planning,
@@ -215,12 +210,11 @@ impl SemijoinOperator {
             );
             self.partial_key_sets.insert(positions.clone(), projected);
         }
-        let key = keyed(
+        let key = CompositeGroupKey::normalized(
             positions
                 .iter()
                 .map(|&p| batch.get_by_col(row_idx, self.key_col_indices[p])),
             &self.norm,
-            self.scans_bind_sids,
         )?;
         Ok(Some(
             self.partial_key_sets[positions.as_slice()].contains(&key),
@@ -236,13 +230,7 @@ impl SemijoinOperator {
         let mut correlated_rows = 0usize;
         for row_idx in 0..batch.len() {
             let has_match = if self.all_keys_bound(batch, row_idx) {
-                let key = row_key(
-                    batch,
-                    row_idx,
-                    &self.key_col_indices,
-                    &self.norm,
-                    self.scans_bind_sids,
-                )?;
+                let key = row_key(batch, row_idx, &self.key_col_indices, &self.norm)?;
                 self.key_set.contains(&key)
             } else if let Some(found) =
                 self.partial_has_match(ctx, batch, row_idx, &mut positions)?
@@ -356,13 +344,7 @@ impl SemijoinOperator {
                 {
                     continue;
                 }
-                let key = row_key(
-                    &batch,
-                    row_idx,
-                    &self.key_col_indices,
-                    &self.norm,
-                    self.scans_bind_sids,
-                )?;
+                let key = row_key(&batch, row_idx, &self.key_col_indices, &self.norm)?;
                 if seen.insert(key) {
                     seed_rows.push(
                         self.key_col_indices
@@ -448,13 +430,7 @@ impl SemijoinOperator {
                 ctx.checkpoint()?;
                 let previous_keys = self.key_set.len();
                 for row_idx in 0..batch.len() {
-                    let key = row_key(
-                        &batch,
-                        row_idx,
-                        &inner_key_col_indices,
-                        &self.norm,
-                        self.scans_bind_sids,
-                    )?;
+                    let key = row_key(&batch, row_idx, &inner_key_col_indices, &self.norm)?;
                     self.key_set.insert(key);
                 }
                 // An insert whose key comparison failed to read counted two
@@ -484,33 +460,8 @@ fn row_key(
     row_idx: usize,
     cols: &[usize],
     norm: &Option<EqualityNorm>,
-    scans_bind_sids: bool,
 ) -> Result<CompositeGroupKey> {
-    keyed(
-        cols.iter().map(|&ci| batch.get_by_col(row_idx, ci)),
-        norm,
-        scans_bind_sids,
-    )
-}
-
-/// Composite key over `bindings`; where scans bind `Sid`s, a search hit
-/// keys by its own, like the same subject bound by a scan (#2680).
-fn keyed<'a>(
-    bindings: impl IntoIterator<Item = &'a Binding>,
-    norm: &Option<EqualityNorm>,
-    scans_bind_sids: bool,
-) -> Result<CompositeGroupKey> {
-    let (dicts, _) = EqualityNorm::parts(norm);
-    let bindings: Vec<std::borrow::Cow<'a, Binding>> = bindings
-        .into_iter()
-        .map(
-            |b| match search_hit_primary_sid(b, dicts, scans_bind_sids) {
-                Some(sid) => std::borrow::Cow::Owned(Binding::sid(sid.clone())),
-                None => std::borrow::Cow::Borrowed(b),
-            },
-        )
-        .collect();
-    CompositeGroupKey::normalized(bindings.iter().map(AsRef::as_ref), norm)
+    CompositeGroupKey::normalized(cols.iter().map(|&ci| batch.get_by_col(row_idx, ci)), norm)
 }
 
 #[async_trait]
@@ -534,7 +485,6 @@ impl Operator for SemijoinOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
-        self.scans_bind_sids = ctx.scans_bind_sids();
 
         // Compute key column indices for the child (outer) schema.
         let child_schema = self.child.schema().to_vec();
@@ -680,7 +630,7 @@ mod tests {
         op.key_col_indices = vec![0, 1, 2];
         for row in 0..keys.len() {
             op.key_set
-                .insert(row_key(&keys, row, &[0, 1, 2], &None, false).unwrap());
+                .insert(row_key(&keys, row, &[0, 1, 2], &None).unwrap());
         }
         op
     }

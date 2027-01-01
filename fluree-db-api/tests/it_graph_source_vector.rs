@@ -1424,8 +1424,9 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
 
 /// A vector search whose `f:resultId` is already bound by the pattern around
 /// it (issue #2680) matches the hits naming the bound subject, in `optional`,
-/// `union` and `exists`, unindexed and indexed, over one ledger and over a
-/// dataset that spans two.
+/// `union`, `exists`, `minus` and a subquery, and a doc bound by the search is
+/// the same doc bound by a scan, unindexed and indexed, over one ledger and
+/// over a dataset that spans two.
 #[tokio::test]
 async fn vector_search_over_an_already_bound_result_variable() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -1488,22 +1489,24 @@ async fn vector_search_over_an_already_bound_result_variable() {
         if indexed {
             support::build_and_publish_index(&fluree, docs).await;
             support::build_and_publish_index(&fluree, other).await;
+            // Drop the cached ledgers so the queries read the index.
+            fluree.disconnect_ledger(docs).await;
+            fluree.disconnect_ledger(other).await;
         }
         for dataset in [
             json!({"from": docs}),
             json!({"from": docs, "fromNamed": [other]}),
         ] {
-            let run = |label: &'static str,
-                       where_: serde_json::Value,
-                       select: serde_json::Value| {
+            let run = |label: &'static str, where_: serde_json::Value, shape: serde_json::Value| {
                 let mut query = json!({
                     "@context": { "ex":"http://example.org/", "f": "https://ns.flur.ee/db#" },
                     "where": where_,
-                    "select": select,
                     "orderBy": ["?doc"]
                 });
-                for (key, value) in dataset.as_object().expect("dataset keys") {
-                    query[key] = value.clone();
+                for part in [&dataset, &shape] {
+                    for (key, value) in part.as_object().expect("query keys") {
+                        query[key] = value.clone();
+                    }
                 }
                 let fluree = &fluree;
                 let dataset = dataset.clone();
@@ -1522,7 +1525,7 @@ async fn vector_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "optional",
                 json!([near.clone(), ["optional", search.clone()]]),
-                json!(["?doc", "?score"]),
+                json!({"select": ["?doc", "?score"]}),
             )
             .await;
             let rows = rows.as_array().expect("rows");
@@ -1545,7 +1548,7 @@ async fn vector_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "union",
                 json!([near.clone(), ["union", search.clone(), {"@id": "?doc", "@type": "ex:Doc"}]]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -1554,15 +1557,24 @@ async fn vector_search_over_an_already_bound_result_variable() {
                 .iter()
                 .map(|r| r[0].clone())
                 .collect();
-            assert!(
-                ids.contains(&json!("ex:d1")) && ids.contains(&json!("ex:d3")),
-                "union (indexed {indexed}, {dataset}): {ids:?}"
+            // Each branch keeps the three docs.
+            assert_eq!(
+                ids,
+                [
+                    json!("ex:d1"),
+                    json!("ex:d1"),
+                    json!("ex:d2"),
+                    json!("ex:d2"),
+                    json!("ex:d3"),
+                    json!("ex:d3")
+                ],
+                "union (indexed {indexed}, {dataset})"
             );
 
             let rows = run(
                 "exists",
                 json!([near.clone(), ["exists", search.clone()]]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -1581,7 +1593,7 @@ async fn vector_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "minus",
                 json!([near.clone(), ["minus", search.clone()]]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -1608,7 +1620,7 @@ async fn vector_search_over_an_already_bound_result_variable() {
                         "limit": 10
                     }]
                 ]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -1621,6 +1633,32 @@ async fn vector_search_over_an_already_bound_result_variable() {
                 ids,
                 [json!("ex:d1"), json!("ex:d2"), json!("ex:d3")],
                 "subquery (indexed {indexed}, {dataset})"
+            );
+
+            // A doc the search binds in one branch and a scan in the other is
+            // one solution and one group.
+            let either = json!([["union", search.clone(), near.clone()]]);
+            let rows = run(
+                "selectDistinct",
+                either.clone(),
+                json!({"selectDistinct": ["?doc"]}),
+            )
+            .await;
+            assert_eq!(
+                rows,
+                json!([["ex:d1"], ["ex:d2"], ["ex:d3"]]),
+                "selectDistinct (indexed {indexed}, {dataset})"
+            );
+            let rows = run(
+                "groupBy",
+                either,
+                json!({"select": ["?doc", "(as (count ?doc) ?n)"], "groupBy": ["?doc"]}),
+            )
+            .await;
+            assert_eq!(
+                rows,
+                json!([["ex:d1", 2], ["ex:d2", 2], ["ex:d3", 2]]),
+                "groupBy (indexed {indexed}, {dataset})"
             );
         }
     }

@@ -1192,28 +1192,6 @@ pub(crate) fn materialized_object_binding(
     }
 }
 
-/// The primary `Sid` a BM25 / vector hit names, when that is the form an
-/// equality key must use. Without dictionaries (no binary store) and where
-/// scans bind plain `Sid`s ([`ExecutionContext::scans_bind_sids`]), a hit's
-/// `IriMatch` names the subject an ordinary scan binds as a `Sid`, yet never
-/// hash-matches it (#2680); keying the hit by its `Sid` makes the two forms
-/// equal. Across ledgers every reference is an `IriMatch` and its `Sid` is
-/// its own ledger's, so it stays keyed by its IRI.
-///
-/// [`ExecutionContext::scans_bind_sids`]: crate::context::ExecutionContext::scans_bind_sids
-pub(crate) fn search_hit_primary_sid<'a>(
-    binding: &'a Binding,
-    dicts: Option<TermDicts<'_>>,
-    scans_bind_sids: bool,
-) -> Option<&'a Sid> {
-    match binding {
-        Binding::IriMatch { primary_sid, .. } if dicts.is_none() && scans_bind_sids => {
-            Some(primary_sid)
-        }
-        _ => None,
-    }
-}
-
 /// The IRI a subject-position binding names, across its forms (`Sid`,
 /// `EncodedSid`, `IriMatch`, `Iri`); `None` for anything else or when the
 /// context cannot decode it.
@@ -1228,9 +1206,10 @@ fn subject_iri_in(b: &Binding, ctx: &crate::context::ExecutionContext<'_>) -> Op
 }
 
 /// Whether a value a row already binds and a term a graph-source search
-/// returns are one term. A hit arrives as an `IriMatch` or `Iri`, a bound
-/// value as a `Sid` or `EncodedSid`; [`same_term_in`] answers across the forms
-/// it can canonicalize, and the rest compare by the IRI each names.
+/// returns are one term. A hit arrives as a `Sid`, an `IriMatch` or an `Iri`,
+/// a bound value as any of them or an `EncodedSid`; [`same_term_in`] answers
+/// across the forms it can canonicalize, and the rest compare by the IRI each
+/// names.
 pub(crate) fn same_search_term_in(
     existing: &Binding,
     candidate: &Binding,

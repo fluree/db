@@ -111,10 +111,6 @@ pub struct SubqueryOperator {
     /// sides, so mixed-representation rows key identically. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
-    /// Whether this scope's scans bind subjects as plain `Sid`s
-    /// ([`ExecutionContext::scans_bind_sids`]), which a BM25 / vector hit's
-    /// `IriMatch` must then key like.
-    scans_bind_sids: bool,
 }
 
 /// A once-evaluated subquery result, indexed for hash-join probing.
@@ -408,7 +404,6 @@ impl SubqueryOperator {
             join_mode,
             materialized: None,
             norm: None,
-            scans_bind_sids: false,
         }
     }
 
@@ -511,7 +506,6 @@ impl Operator for SubqueryOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
-        self.scans_bind_sids = ctx.scans_bind_sids();
         Ok(())
     }
 
@@ -682,27 +676,6 @@ impl SubqueryOperator {
         ))
     }
 
-    /// Join key of one binding. Without dictionaries (no binary store) a
-    /// search hit arrives as `IriMatch`, which never keys like the same subject
-    /// bound as a `Sid` by a scan (#2680); where scans bind `Sid`s it keys by
-    /// its own.
-    fn key_of(
-        &self,
-        binding: &Binding,
-        dicts: Option<crate::object_binding::TermDicts<'_>>,
-        gv: Option<&fluree_db_binary_index::TermView>,
-    ) -> std::result::Result<GroupKeyOwned, crate::group_aggregate::Undecodable> {
-        if let Some(sid) =
-            crate::object_binding::search_hit_primary_sid(binding, dicts, self.scans_bind_sids)
-        {
-            return Ok(GroupKeyOwned::MaterializedSid(
-                sid.namespace_code,
-                sid.name.clone(),
-            ));
-        }
-        binding_to_group_key_normalized(binding, dicts, gv)
-    }
-
     fn start_probe(&self) -> Result<MatchCursor> {
         let parent = self.parent_batch.as_ref().unwrap();
         // Only actual Unbound values are wildcards. Poisoned also normalizes
@@ -719,7 +692,7 @@ impl SubqueryOperator {
                 }
                 let (dicts, gv) = EqualityNorm::parts(&self.norm);
                 binding
-                    .map(|b| self.key_of(b, dicts, gv))
+                    .map(|b| binding_to_group_key_normalized(b, dicts, gv))
                     .transpose()
                     .map(|key| key.unwrap_or(GroupKeyOwned::Absent))
             })
@@ -776,7 +749,8 @@ impl SubqueryOperator {
                         if !matches!(p, Binding::Unbound | Binding::Poisoned)
                             && !matches!(s, Binding::Unbound | Binding::Poisoned) =>
                     {
-                        self.key_of(p, dicts, gv)? != self.key_of(s, dicts, gv)?
+                        binding_to_group_key_normalized(p, dicts, gv)?
+                            != binding_to_group_key_normalized(s, dicts, gv)?
                     }
                     _ => false,
                 };
@@ -919,7 +893,7 @@ impl SubqueryOperator {
                     self.select_index
                         .get(v)
                         .and_then(|&col| row.get(col))
-                        .map(|b| self.key_of(b, dicts, gv))
+                        .map(|b| binding_to_group_key_normalized(b, dicts, gv))
                         .transpose()
                         .map(|key| key.unwrap_or(GroupKeyOwned::Absent))
                 })

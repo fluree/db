@@ -16,7 +16,7 @@ use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
 use crate::object_binding::{
-    equality_norm, normalize_for_key_cow, search_hit_primary_sid, EqualityNorm, TermDicts,
+    equality_norm, normalize_for_key, normalize_for_key_cow, EqualityNorm, TermDicts,
 };
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::temporal_mode::PlanningContext;
@@ -76,10 +76,6 @@ pub struct MinusOperator {
     /// of the anti-join, so mixed-representation rows match. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
-    /// Whether this scope's scans bind subjects as plain `Sid`s
-    /// ([`ExecutionContext::scans_bind_sids`]), which a search hit's
-    /// `IriMatch` must then key like.
-    scans_bind_sids: bool,
 }
 
 impl MinusOperator {
@@ -118,24 +114,7 @@ impl MinusOperator {
             minus_subjects: FxHashSet::default(),
             minus_wildcards: Vec::new(),
             norm: None,
-            scans_bind_sids: false,
         }
-    }
-
-    /// Equality key of one binding. Without dictionaries (no binary store) a
-    /// BM25 / vector hit arrives as `IriMatch`, which never hash-matches the
-    /// same subject bound as a `Sid` by an ordinary scan (#2680); where scans
-    /// bind `Sid`s it is keyed by its own.
-    fn key_of<'a>(
-        &self,
-        binding: &'a Binding,
-        dicts: Option<TermDicts<'_>>,
-        gv: Option<&fluree_db_binary_index::TermView>,
-    ) -> Result<std::borrow::Cow<'a, Binding>> {
-        if let Some(sid) = search_hit_primary_sid(binding, dicts, self.scans_bind_sids) {
-            return Ok(std::borrow::Cow::Owned(Binding::sid(sid.clone())));
-        }
-        Ok(normalize_for_key_cow(binding, dicts, gv)?)
     }
 
     #[cfg(test)]
@@ -195,7 +174,7 @@ impl MinusOperator {
             };
             let (dicts, gv) = EqualityNorm::parts(&self.norm);
             for binding in column.iter().filter(|b| b.is_matchable()) {
-                let key = self.key_of(binding, dicts, gv)?;
+                let key = normalize_for_key_cow(binding, dicts, gv)?;
                 if let Binding::EncodedSid { s_id, .. } = key.as_ref() {
                     self.minus_subjects.insert(*s_id);
                 } else {
@@ -215,7 +194,7 @@ impl MinusOperator {
                 let binding = batch.column(var).map(|col| &col[row_idx]);
                 match binding {
                     Some(b) if b.is_matchable() => {
-                        key_bindings.push(Some(self.key_of(b, dicts, gv)?.into_owned()));
+                        key_bindings.push(Some(normalize_for_key(b, dicts, gv)?));
                     }
                     _ => {
                         key_bindings.push(None);
@@ -272,7 +251,7 @@ impl MinusOperator {
             if !binding.is_matchable() {
                 return Ok(false);
             }
-            let key = self.key_of(binding, dicts, gv)?;
+            let key = normalize_for_key_cow(binding, dicts, gv)?;
             if let Binding::EncodedSid { s_id, .. } = key.as_ref() {
                 return Ok(self.minus_subjects.contains(s_id));
             }
@@ -288,7 +267,7 @@ impl MinusOperator {
             let binding = input_batch.column(var).map(|col| &col[row_idx]);
             match binding {
                 Some(b) if b.is_matchable() => {
-                    input_bindings.push(Some(self.key_of(b, dicts, gv)?.into_owned()));
+                    input_bindings.push(Some(normalize_for_key(b, dicts, gv)?));
                 }
                 _ => {
                     input_bindings.push(None);
@@ -452,7 +431,6 @@ impl Operator for MinusOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
-        self.scans_bind_sids = ctx.scans_bind_sids();
         // Materialize the MINUS subtree once with an empty seed (fresh scope).
         // MINUS is always uncorrelated — the subtree doesn't see outer variables.
         if !self.shared_vars.is_empty() {
@@ -683,7 +661,6 @@ mod tests {
             minus_subjects: FxHashSet::default(),
             minus_wildcards: Vec::new(),
             norm: None,
-            scans_bind_sids: false,
         }
     }
 

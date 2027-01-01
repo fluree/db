@@ -2516,8 +2516,9 @@ async fn an_index_source_is_refused_as_a_graph_and_searched_through_its_ledger()
 
 /// A search whose `f:resultId` is already bound by the pattern around it
 /// (issue #2680): the search must match the hits naming the bound subject.
-/// Covers `optional`, `union` and `exists`, unindexed and indexed ledgers,
-/// over one ledger and over a dataset that spans two.
+/// Covers `optional`, `union`, `exists`, `minus` and a subquery, and a doc
+/// bound by the search beside the same doc bound by a scan, unindexed and
+/// indexed, over one ledger and over a dataset that spans two.
 #[tokio::test]
 async fn bm25_search_over_an_already_bound_result_variable() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -2575,22 +2576,24 @@ async fn bm25_search_over_an_already_bound_result_variable() {
         if indexed {
             support::build_and_publish_index(&fluree, docs).await;
             support::build_and_publish_index(&fluree, other).await;
+            // Drop the cached ledgers so the queries read the index.
+            fluree.disconnect_ledger(docs).await;
+            fluree.disconnect_ledger(other).await;
         }
         for dataset in [
             json!({"from": docs}),
             json!({"from": docs, "fromNamed": [other]}),
         ] {
-            let run = |label: &'static str,
-                       where_: serde_json::Value,
-                       select: serde_json::Value| {
+            let run = |label: &'static str, where_: serde_json::Value, shape: serde_json::Value| {
                 let mut query = json!({
                     "@context": { "ex":"http://example.org/", "f": "https://ns.flur.ee/db#" },
                     "where": where_,
-                    "select": select,
                     "orderBy": ["?doc"]
                 });
-                for (key, value) in dataset.as_object().expect("dataset keys") {
-                    query[key] = value.clone();
+                for part in [&dataset, &shape] {
+                    for (key, value) in part.as_object().expect("query keys") {
+                        query[key] = value.clone();
+                    }
                 }
                 let fluree = &fluree;
                 let dataset = dataset.clone();
@@ -2608,7 +2611,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "optional",
                 json!([kind.clone(), ["optional", search.clone()]]),
-                json!(["?doc", "?score"]),
+                json!({"select": ["?doc", "?score"]}),
             )
             .await;
             let rows = rows.as_array().expect("rows");
@@ -2640,7 +2643,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
                     kind.clone(),
                     ["union", search.clone(), {"@id": "?doc", "ex:title": "Python for beginners"}]
                 ]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -2659,7 +2662,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "exists",
                 json!([kind.clone(), ["exists", search.clone()]]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -2678,7 +2681,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
             let rows = run(
                 "minus",
                 json!([kind.clone(), ["minus", search.clone()]]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -2705,7 +2708,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
                         "limit": 10
                     }]
                 ]),
-                json!(["?doc"]),
+                json!({"select": ["?doc"]}),
             )
             .await;
             let ids: Vec<_> = rows
@@ -2718,6 +2721,32 @@ async fn bm25_search_over_an_already_bound_result_variable() {
                 ids,
                 [json!("ex:d1"), json!("ex:d2")],
                 "subquery (indexed {indexed}, {dataset})"
+            );
+
+            // A doc the search binds in one branch and a scan in the other is
+            // one solution and one group.
+            let either = json!([["union", search.clone(), kind.clone()]]);
+            let rows = run(
+                "selectDistinct",
+                either.clone(),
+                json!({"selectDistinct": ["?doc"]}),
+            )
+            .await;
+            assert_eq!(
+                rows,
+                json!([["ex:d1"], ["ex:d2"], ["ex:d3"]]),
+                "selectDistinct (indexed {indexed}, {dataset})"
+            );
+            let rows = run(
+                "groupBy",
+                either,
+                json!({"select": ["?doc", "(as (count ?doc) ?n)"], "groupBy": ["?doc"]}),
+            )
+            .await;
+            assert_eq!(
+                rows,
+                json!([["ex:d1", 2], ["ex:d2", 2], ["ex:d3", 1]]),
+                "groupBy (indexed {indexed}, {dataset})"
             );
         }
     }

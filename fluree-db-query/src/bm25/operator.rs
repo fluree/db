@@ -501,7 +501,7 @@ impl Operator for Bm25SearchOperator {
 
         let limit = self.pattern.limit.unwrap_or(usize::MAX);
 
-        let mut entry = crate::dataset_operator::ScopeEntry::of(ctx);
+        let mut entry = crate::dataset_operator::ScopeEntry::of_hits(ctx);
         #[allow(clippy::needless_range_loop)]
         for row_idx in 0..input_batch.len() {
             let row_view = input_batch.row_view(row_idx).unwrap();

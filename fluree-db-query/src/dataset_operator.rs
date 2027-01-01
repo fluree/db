@@ -781,6 +781,16 @@ impl<'c, 'a> ScopeEntry<'c, 'a> {
         }
     }
 
+    /// [`Self::of`] for a search's hits, which name their ledger in a query
+    /// over one ledger too: every scope whose scans bind `Sid`s
+    /// ([`ExecutionContext::stamps_written_iris`]) takes a hit as a `Sid`.
+    pub(crate) fn of_hits(ctx: &'c ExecutionContext<'a>) -> Self {
+        Self {
+            primary: (!ctx.stamps_written_iris()).then_some(ctx),
+            last: None,
+        }
+    }
+
     pub(crate) fn column(&mut self, column: Vec<Binding>) -> Vec<Binding> {
         if self.primary.is_none() {
             return column;
