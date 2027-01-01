@@ -1192,6 +1192,24 @@ pub(crate) fn materialized_object_binding(
     }
 }
 
+/// The primary `Sid` a BM25 / vector hit names, when that is the form an
+/// equality key must use. Without dictionaries (no binary store) and in a
+/// single ledger, a hit's `IriMatch` names the subject an ordinary scan binds
+/// as a `Sid`, yet never hash-matches it (#2680); keying the hit by its
+/// primary `Sid` makes the two forms equal.
+pub(crate) fn search_hit_primary_sid<'a>(
+    binding: &'a Binding,
+    dicts: Option<TermDicts<'_>>,
+    single_ledger: bool,
+) -> Option<&'a Sid> {
+    match binding {
+        Binding::IriMatch { primary_sid, .. } if dicts.is_none() && single_ledger => {
+            Some(primary_sid)
+        }
+        _ => None,
+    }
+}
+
 /// The IRI a subject-position binding names, across its forms (`Sid`,
 /// `EncodedSid`, `IriMatch`, `Iri`); `None` for anything else or when the
 /// context cannot decode it.

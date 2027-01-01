@@ -691,13 +691,13 @@ impl SubqueryOperator {
         dicts: Option<crate::object_binding::TermDicts<'_>>,
         gv: Option<&fluree_db_binary_index::TermView>,
     ) -> std::result::Result<GroupKeyOwned, crate::group_aggregate::Undecodable> {
-        if dicts.is_none() && self.single_ledger {
-            if let Binding::IriMatch { primary_sid, .. } = binding {
-                return Ok(GroupKeyOwned::MaterializedSid(
-                    primary_sid.namespace_code,
-                    primary_sid.name.clone(),
-                ));
-            }
+        if let Some(sid) =
+            crate::object_binding::search_hit_primary_sid(binding, dicts, self.single_ledger)
+        {
+            return Ok(GroupKeyOwned::MaterializedSid(
+                sid.namespace_code,
+                sid.name.clone(),
+            ));
         }
         binding_to_group_key_normalized(binding, dicts, gv)
     }

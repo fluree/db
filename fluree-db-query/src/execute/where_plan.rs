@@ -444,16 +444,11 @@ pub(crate) enum ExistsFallbackReason {
     /// outer scan's `Sid`/`EncodedSid` representation of the same IRI — and it
     /// is also strictly more work than per-row seeding, which resolves the one
     /// named graph the row's `?g` addresses (issue #1443).
-    ///
-    /// A BM25 / vector search whose result variable the outer binds falls
-    /// back for the same reason: its `IriMatch` hit never hash-matches the
-    /// outer `Sid`/`EncodedSid` of the same IRI (issue #2680).
     GraphVarCorrelated,
 }
 
 /// True when any pattern (recursing through pattern containers) is a
-/// `GRAPH ?g { … }` whose graph variable appears in `outer`, or a BM25 /
-/// vector search whose result variables do.
+/// `GRAPH ?g { … }` whose graph variable appears in `outer`.
 fn has_outer_correlated_graph_var(patterns: &[Pattern], outer: &HashSet<VarId>) -> bool {
     // Expression-embedded pattern lists (`FILTER(EXISTS { … } && …)`,
     // `BIND(EXISTS { … } AS ?x)`, pattern comprehensions) hide the same
@@ -493,12 +488,6 @@ fn has_outer_correlated_graph_var(patterns: &[Pattern], outer: &HashSet<VarId>) 
         Pattern::Filter(expr) => expr_embeds(expr, outer),
         Pattern::Bind { expr, .. } => expr_embeds(expr, outer),
         Pattern::Unwind { var: _, list } => expr_embeds(list, outer),
-        // A BM25 / vector search binds its hit as an `IriMatch`, which never
-        // hash-matches the outer `Sid`/`EncodedSid` of the same IRI: a search
-        // whose result variable the outer already binds must be seeded per row
-        // (the search operator compares the forms), not hash-joined.
-        Pattern::IndexSearch(isp) => isp.produced_vars().iter().any(|v| outer.contains(v)),
-        Pattern::VectorSearch(vsp) => vsp.produced_vars().iter().any(|v| outer.contains(v)),
         _ => false,
     })
 }
@@ -7345,34 +7334,6 @@ mod tests {
             strategy,
             ExistsStrategy::Semijoin {
                 key_vars: vec![a, b],
-            },
-        );
-    }
-
-    /// A BM25 or vector search whose result variable the outer binds is seeded
-    /// per row: its `IriMatch` hit never hash-matches the outer `Sid` (#2680).
-    #[test]
-    fn choose_exists_strategy_search_over_bound_result_var_seeds_per_row() {
-        use crate::ir::{IndexSearchPattern, IndexSearchTarget};
-        let doc = VarId(0);
-        let outer_schema = [doc];
-        let isp = IndexSearchPattern::new("s:main", IndexSearchTarget::Const("rust".into()), doc);
-        let inner = [Pattern::IndexSearch(isp)];
-
-        assert_eq!(
-            choose_exists_strategy(&outer_schema, &inner),
-            ExistsStrategy::Exists {
-                reason: ExistsFallbackReason::GraphVarCorrelated,
-            },
-        );
-
-        // A search over a variable the outer does not bind stays uncorrelated.
-        let other =
-            IndexSearchPattern::new("s:main", IndexSearchTarget::Const("rust".into()), VarId(5));
-        assert_eq!(
-            choose_exists_strategy(&outer_schema, &[Pattern::IndexSearch(other)]),
-            ExistsStrategy::Exists {
-                reason: ExistsFallbackReason::Uncorrelated,
             },
         );
     }

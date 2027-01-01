@@ -15,7 +15,9 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
-use crate::object_binding::{equality_norm, normalize_for_key_cow, EqualityNorm, TermDicts};
+use crate::object_binding::{
+    equality_norm, normalize_for_key_cow, search_hit_primary_sid, EqualityNorm, TermDicts,
+};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
@@ -129,10 +131,8 @@ impl MinusOperator {
         dicts: Option<TermDicts<'_>>,
         gv: Option<&fluree_db_binary_index::TermView>,
     ) -> Result<std::borrow::Cow<'a, Binding>> {
-        if dicts.is_none() && self.single_ledger {
-            if let Binding::IriMatch { primary_sid, .. } = binding {
-                return Ok(std::borrow::Cow::Owned(Binding::sid(primary_sid.clone())));
-            }
+        if let Some(sid) = search_hit_primary_sid(binding, dicts, self.single_ledger) {
+            return Ok(std::borrow::Cow::Owned(Binding::sid(sid.clone())));
         }
         Ok(normalize_for_key_cow(binding, dicts, gv)?)
     }

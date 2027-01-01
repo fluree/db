@@ -23,7 +23,7 @@ use crate::execute::build_where_operators_seeded;
 use crate::exists::any_solution;
 use crate::group_aggregate::{CompositeGroupKey, GroupKeyOwned};
 use crate::ir::Pattern;
-use crate::object_binding::{equality_norm, EqualityNorm};
+use crate::object_binding::{equality_norm, search_hit_primary_sid, EqualityNorm};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::seed::{BatchSeedOperator, EmptyOperator, SeedOperator};
 use crate::temporal_mode::PlanningContext;
@@ -105,6 +105,9 @@ pub struct SemijoinOperator {
     /// so mixed-representation rows key identically. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
+    /// Single-ledger execution: a BM25 / vector hit's `IriMatch` then names the
+    /// same ledger's subject a scan binds as a `Sid` (#2680).
+    single_ledger: bool,
 }
 
 impl SemijoinOperator {
@@ -140,6 +143,7 @@ impl SemijoinOperator {
             seeded_keys: 0,
             estimates: None,
             norm: None,
+            single_ledger: false,
             key_col_indices: Vec::new(),
             stats,
             planning,
@@ -210,11 +214,12 @@ impl SemijoinOperator {
             );
             self.partial_key_sets.insert(positions.clone(), projected);
         }
-        let key = CompositeGroupKey::normalized(
+        let key = keyed(
             positions
                 .iter()
                 .map(|&p| batch.get_by_col(row_idx, self.key_col_indices[p])),
             &self.norm,
+            self.single_ledger,
         )?;
         Ok(Some(
             self.partial_key_sets[positions.as_slice()].contains(&key),
@@ -230,7 +235,13 @@ impl SemijoinOperator {
         let mut correlated_rows = 0usize;
         for row_idx in 0..batch.len() {
             let has_match = if self.all_keys_bound(batch, row_idx) {
-                let key = row_key(batch, row_idx, &self.key_col_indices, &self.norm)?;
+                let key = row_key(
+                    batch,
+                    row_idx,
+                    &self.key_col_indices,
+                    &self.norm,
+                    self.single_ledger,
+                )?;
                 self.key_set.contains(&key)
             } else if let Some(found) =
                 self.partial_has_match(ctx, batch, row_idx, &mut positions)?
@@ -344,7 +355,13 @@ impl SemijoinOperator {
                 {
                     continue;
                 }
-                let key = row_key(&batch, row_idx, &self.key_col_indices, &self.norm)?;
+                let key = row_key(
+                    &batch,
+                    row_idx,
+                    &self.key_col_indices,
+                    &self.norm,
+                    self.single_ledger,
+                )?;
                 if seen.insert(key) {
                     seed_rows.push(
                         self.key_col_indices
@@ -430,7 +447,13 @@ impl SemijoinOperator {
                 ctx.checkpoint()?;
                 let previous_keys = self.key_set.len();
                 for row_idx in 0..batch.len() {
-                    let key = row_key(&batch, row_idx, &inner_key_col_indices, &self.norm)?;
+                    let key = row_key(
+                        &batch,
+                        row_idx,
+                        &inner_key_col_indices,
+                        &self.norm,
+                        self.single_ledger,
+                    )?;
                     self.key_set.insert(key);
                 }
                 // An insert whose key comparison failed to read counted two
@@ -460,8 +483,31 @@ fn row_key(
     row_idx: usize,
     cols: &[usize],
     norm: &Option<EqualityNorm>,
+    single_ledger: bool,
 ) -> Result<CompositeGroupKey> {
-    CompositeGroupKey::normalized(cols.iter().map(|&ci| batch.get_by_col(row_idx, ci)), norm)
+    keyed(
+        cols.iter().map(|&ci| batch.get_by_col(row_idx, ci)),
+        norm,
+        single_ledger,
+    )
+}
+
+/// Composite key over `bindings`; a single-ledger search hit keys by its
+/// primary `Sid` like the same subject bound by a scan (#2680).
+fn keyed<'a>(
+    bindings: impl IntoIterator<Item = &'a Binding>,
+    norm: &Option<EqualityNorm>,
+    single_ledger: bool,
+) -> Result<CompositeGroupKey> {
+    let (dicts, _) = EqualityNorm::parts(norm);
+    let bindings: Vec<std::borrow::Cow<'a, Binding>> = bindings
+        .into_iter()
+        .map(|b| match search_hit_primary_sid(b, dicts, single_ledger) {
+            Some(sid) => std::borrow::Cow::Owned(Binding::sid(sid.clone())),
+            None => std::borrow::Cow::Borrowed(b),
+        })
+        .collect();
+    CompositeGroupKey::normalized(bindings.iter().map(|b| b.as_ref()), norm)
 }
 
 #[async_trait]
@@ -485,6 +531,7 @@ impl Operator for SemijoinOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
+        self.single_ledger = !ctx.is_multi_ledger();
 
         // Compute key column indices for the child (outer) schema.
         let child_schema = self.child.schema().to_vec();
@@ -630,7 +677,7 @@ mod tests {
         op.key_col_indices = vec![0, 1, 2];
         for row in 0..keys.len() {
             op.key_set
-                .insert(row_key(&keys, row, &[0, 1, 2], &None).unwrap());
+                .insert(row_key(&keys, row, &[0, 1, 2], &None, false).unwrap());
         }
         op
     }
