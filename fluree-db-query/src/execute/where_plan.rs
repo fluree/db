@@ -7363,11 +7363,8 @@ mod tests {
         );
 
         // A search over a variable the outer does not bind stays uncorrelated.
-        let other = IndexSearchPattern::new(
-            "s:main",
-            IndexSearchTarget::Const("rust".into()),
-            VarId(5),
-        );
+        let other =
+            IndexSearchPattern::new("s:main", IndexSearchTarget::Const("rust".into()), VarId(5));
         assert_eq!(
             choose_exists_strategy(&outer_schema, &[Pattern::IndexSearch(other)]),
             ExistsStrategy::Exists {

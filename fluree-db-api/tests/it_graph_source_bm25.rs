@@ -2580,7 +2580,9 @@ async fn bm25_search_over_an_already_bound_result_variable() {
             json!({"from": docs}),
             json!({"from": docs, "fromNamed": [other]}),
         ] {
-            let run = |label: &'static str, where_: serde_json::Value, select: serde_json::Value| {
+            let run = |label: &'static str,
+                       where_: serde_json::Value,
+                       select: serde_json::Value| {
                 let mut query = json!({
                     "@context": { "ex":"http://example.org/", "f": "https://ns.flur.ee/db#" },
                     "where": where_,
@@ -2598,9 +2600,7 @@ async fn bm25_search_over_an_already_bound_result_variable() {
                         .jsonld(&query)
                         .execute_formatted()
                         .await
-                        .unwrap_or_else(|e| {
-                            panic!("{label} (indexed {indexed}, {dataset}): {e}")
-                        })
+                        .unwrap_or_else(|e| panic!("{label} (indexed {indexed}, {dataset}): {e}"))
                 }
             };
 
@@ -2612,12 +2612,19 @@ async fn bm25_search_over_an_already_bound_result_variable() {
             )
             .await;
             let rows = rows.as_array().expect("rows");
-            assert_eq!(rows.len(), 3, "optional (indexed {indexed}, {dataset}): {rows:?}");
-            for (row, (id, scored)) in rows
-                .iter()
-                .zip([("ex:d1", true), ("ex:d2", true), ("ex:d3", false)])
+            assert_eq!(
+                rows.len(),
+                3,
+                "optional (indexed {indexed}, {dataset}): {rows:?}"
+            );
+            for (row, (id, scored)) in
+                rows.iter()
+                    .zip([("ex:d1", true), ("ex:d2", true), ("ex:d3", false)])
             {
-                assert_eq!(row[0], id, "optional (indexed {indexed}, {dataset}): {rows:?}");
+                assert_eq!(
+                    row[0], id,
+                    "optional (indexed {indexed}, {dataset}): {rows:?}"
+                );
                 assert_eq!(
                     row[1].is_number(),
                     scored,
