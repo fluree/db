@@ -33,30 +33,45 @@ use fluree_db_core::rdf_list::by_subject;
 ///
 /// Returns `child -> [ancestor, ...]` (i.e. super-classes / super-properties), which
 /// is what cax-sco and prp-spo1 consume.
-async fn read_super_via_range(db: &GraphDbRef<'_>, pred: Sid) -> Result<HashMap<Sid, Vec<Sid>>> {
+///
+/// `mutual` names an optional predicate whose assertions count as edges in BOTH
+/// directions (owl:equivalentProperty = mutual rdfs:subPropertyOf; prp-eqp1/2).
+async fn read_super_via_range(
+    db: &GraphDbRef<'_>,
+    pred: Sid,
+    mutual: Option<Sid>,
+) -> Result<HashMap<Sid, Vec<Sid>>> {
     // Direct child -> parents edges.
     let mut direct: HashMap<Sid, Vec<Sid>> = HashMap::new();
-    let flakes = db
-        .range(
-            IndexType::Psot,
-            RangeTest::Eq,
-            RangeMatch {
-                p: Some(pred),
-                ..Default::default()
-            },
-        )
-        .await?;
-    for flake in flakes {
-        if !flake.op {
-            continue;
-        }
-        if let FlakeValue::Ref(parent) = &flake.o {
-            // Ignore reflexive self-edges (C subClassOf C) — they add no ancestors.
-            if &flake.s != parent {
-                direct
-                    .entry(flake.s.clone())
-                    .or_default()
-                    .push(parent.clone());
+    for (p, both_ways) in std::iter::once((pred, false)).chain(mutual.map(|m| (m, true))) {
+        let flakes = db
+            .range(
+                IndexType::Psot,
+                RangeTest::Eq,
+                RangeMatch {
+                    p: Some(p),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for flake in flakes {
+            if !flake.op {
+                continue;
+            }
+            if let FlakeValue::Ref(parent) = &flake.o {
+                // Ignore reflexive self-edges (C subClassOf C) — they add no ancestors.
+                if &flake.s != parent {
+                    direct
+                        .entry(flake.s.clone())
+                        .or_default()
+                        .push(parent.clone());
+                    if both_ways {
+                        direct
+                            .entry(parent.clone())
+                            .or_default()
+                            .push(flake.s.clone());
+                    }
+                }
             }
         }
     }
@@ -375,9 +390,17 @@ impl OntologyRL {
         // cax-sco/prp-spo1 silently derived nothing until background indexing ran.
         // This mirrors how rdfs:domain/range and owl:equivalentClass are already read
         // here, and the RDFS rewriter fix in fluree-db-query.
-        let super_properties =
-            read_super_via_range(&db, Sid::new(RDFS, RDFS_SUBPROPERTYOF)).await?;
-        let super_classes = read_super_via_range(&db, Sid::new(RDFS, RDFS_SUBCLASSOF)).await?;
+        //
+        // owl:equivalentProperty P1 P2 is mutual rdfs:subPropertyOf (prp-eqp1/prp-eqp2),
+        // so its pairs join the same edge set before the transitive closure.
+        let super_properties = read_super_via_range(
+            &db,
+            Sid::new(RDFS, RDFS_SUBPROPERTYOF),
+            Some(owl::equivalent_property_sid()),
+        )
+        .await?;
+        let super_classes =
+            read_super_via_range(&db, Sid::new(RDFS, RDFS_SUBCLASSOF), None).await?;
 
         // Query PSOT index for all owl:equivalentClass assertions
         // C1 owl:equivalentClass C2 means type(x, C1) ↔ type(x, C2) (bidirectional)

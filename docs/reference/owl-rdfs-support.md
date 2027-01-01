@@ -200,6 +200,8 @@ ex:author  owl:equivalentProperty  ex:writtenBy .
 **Effect:** Treated as mutual `rdfs:subPropertyOf` — queries and rules see both
 properties' triples when either is used.
 
+**OWL 2 RL rules:** `prp-eqp1`, `prp-eqp2` (applied through `prp-spo1`)
+
 ### owl:propertyChainAxiom
 
 Declares that a chain of properties implies another property.
@@ -451,6 +453,7 @@ proper canonicalization.
 | `prp-dom` | `rdfs:domain` | P(x,y) → type(x,C) |
 | `prp-rng` | `rdfs:range` | P(x,y) → type(y,C) |
 | `prp-spo1` | `rdfs:subPropertyOf` | P1(x,y) → P2(x,y) |
+| `prp-eqp1`, `prp-eqp2` | `owl:equivalentProperty` | P1(x,y) ↔ P2(x,y) |
 | `prp-spo2` | `owl:propertyChainAxiom` | Chain match → P(first,last) |
 | `cax-sco` | `rdfs:subClassOf` | type(x,C1) → type(x,C2) |
 | `cax-eqc` | `owl:equivalentClass` | type(x,C1) ↔ type(x,C2) |
