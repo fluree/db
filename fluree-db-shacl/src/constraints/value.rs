@@ -115,6 +115,11 @@ fn compare_values(a: &FlakeValue, b: &FlakeValue) -> Option<std::cmp::Ordering> 
     if a.is_numeric() && b.is_numeric() {
         return a.numeric_cmp(b);
     }
+    // Same-type temporal values (dateTime, date, time, gYear, ...) compare
+    // via core; cross-type pairs stay incomparable.
+    if let Some(ord) = a.temporal_cmp(b) {
+        return Some(ord);
+    }
     match (a, b) {
         (FlakeValue::String(a), FlakeValue::String(b)) => Some(a.cmp(b)),
         (FlakeValue::Boolean(a), FlakeValue::Boolean(b)) => Some(a.cmp(b)),
@@ -280,5 +285,52 @@ mod tests {
             compare_values(&long, &double_higher),
             Some(std::cmp::Ordering::Less)
         );
+    }
+
+    fn temporal_pairs() -> Vec<(FlakeValue, FlakeValue)> {
+        use fluree_db_core::temporal::{GYear, GYearMonth};
+        use fluree_db_core::{Date, DateTime, Time};
+        vec![
+            (
+                FlakeValue::Date(Box::new(Date::parse("2024-01-01").unwrap())),
+                FlakeValue::Date(Box::new(Date::parse("2024-06-01").unwrap())),
+            ),
+            (
+                FlakeValue::DateTime(Box::new(DateTime::parse("2024-01-01T00:00:00Z").unwrap())),
+                FlakeValue::DateTime(Box::new(DateTime::parse("2024-06-01T00:00:00Z").unwrap())),
+            ),
+            (
+                FlakeValue::Time(Box::new(Time::parse("08:00:00Z").unwrap())),
+                FlakeValue::Time(Box::new(Time::parse("09:00:00Z").unwrap())),
+            ),
+            (
+                FlakeValue::GYear(Box::new(GYear::parse("2023").unwrap())),
+                FlakeValue::GYear(Box::new(GYear::parse("2024").unwrap())),
+            ),
+            (
+                FlakeValue::GYearMonth(Box::new(GYearMonth::parse("2024-01").unwrap())),
+                FlakeValue::GYearMonth(Box::new(GYearMonth::parse("2024-02").unwrap())),
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_range_facets_compare_temporal_types() {
+        for (lo, hi) in temporal_pairs() {
+            assert!(validate_min_inclusive(&hi, &lo).is_none());
+            assert!(validate_min_inclusive(&lo, &hi).is_some());
+            assert!(validate_min_exclusive(&hi, &lo).is_none());
+            assert!(validate_min_exclusive(&lo, &lo).is_some());
+            assert!(validate_max_inclusive(&lo, &hi).is_none());
+            assert!(validate_max_inclusive(&hi, &lo).is_some());
+            assert!(validate_max_exclusive(&lo, &hi).is_none());
+            assert!(validate_max_exclusive(&hi, &hi).is_some());
+        }
+    }
+
+    #[test]
+    fn test_range_facets_cross_temporal_types_incompatible() {
+        let pairs = temporal_pairs();
+        assert!(validate_min_inclusive(&pairs[1].1, &pairs[0].0).is_some());
     }
 }
