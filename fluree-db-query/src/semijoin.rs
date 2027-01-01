@@ -105,9 +105,10 @@ pub struct SemijoinOperator {
     /// so mixed-representation rows key identically. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
-    /// Single-ledger execution: a BM25 / vector hit's `IriMatch` then names the
-    /// same ledger's subject a scan binds as a `Sid` (#2680).
-    single_ledger: bool,
+    /// Whether this scope's scans bind subjects as plain `Sid`s
+    /// ([`ExecutionContext::scans_bind_sids`]), which a BM25 / vector hit's
+    /// `IriMatch` must then key like (#2680).
+    scans_bind_sids: bool,
 }
 
 impl SemijoinOperator {
@@ -143,7 +144,7 @@ impl SemijoinOperator {
             seeded_keys: 0,
             estimates: None,
             norm: None,
-            single_ledger: false,
+            scans_bind_sids: false,
             key_col_indices: Vec::new(),
             stats,
             planning,
@@ -219,7 +220,7 @@ impl SemijoinOperator {
                 .iter()
                 .map(|&p| batch.get_by_col(row_idx, self.key_col_indices[p])),
             &self.norm,
-            self.single_ledger,
+            self.scans_bind_sids,
         )?;
         Ok(Some(
             self.partial_key_sets[positions.as_slice()].contains(&key),
@@ -240,7 +241,7 @@ impl SemijoinOperator {
                     row_idx,
                     &self.key_col_indices,
                     &self.norm,
-                    self.single_ledger,
+                    self.scans_bind_sids,
                 )?;
                 self.key_set.contains(&key)
             } else if let Some(found) =
@@ -360,7 +361,7 @@ impl SemijoinOperator {
                     row_idx,
                     &self.key_col_indices,
                     &self.norm,
-                    self.single_ledger,
+                    self.scans_bind_sids,
                 )?;
                 if seen.insert(key) {
                     seed_rows.push(
@@ -452,7 +453,7 @@ impl SemijoinOperator {
                         row_idx,
                         &inner_key_col_indices,
                         &self.norm,
-                        self.single_ledger,
+                        self.scans_bind_sids,
                     )?;
                     self.key_set.insert(key);
                 }
@@ -483,29 +484,31 @@ fn row_key(
     row_idx: usize,
     cols: &[usize],
     norm: &Option<EqualityNorm>,
-    single_ledger: bool,
+    scans_bind_sids: bool,
 ) -> Result<CompositeGroupKey> {
     keyed(
         cols.iter().map(|&ci| batch.get_by_col(row_idx, ci)),
         norm,
-        single_ledger,
+        scans_bind_sids,
     )
 }
 
-/// Composite key over `bindings`; a single-ledger search hit keys by its
-/// primary `Sid` like the same subject bound by a scan (#2680).
+/// Composite key over `bindings`; where scans bind `Sid`s, a search hit
+/// keys by its own, like the same subject bound by a scan (#2680).
 fn keyed<'a>(
     bindings: impl IntoIterator<Item = &'a Binding>,
     norm: &Option<EqualityNorm>,
-    single_ledger: bool,
+    scans_bind_sids: bool,
 ) -> Result<CompositeGroupKey> {
     let (dicts, _) = EqualityNorm::parts(norm);
     let bindings: Vec<std::borrow::Cow<'a, Binding>> = bindings
         .into_iter()
-        .map(|b| match search_hit_primary_sid(b, dicts, single_ledger) {
-            Some(sid) => std::borrow::Cow::Owned(Binding::sid(sid.clone())),
-            None => std::borrow::Cow::Borrowed(b),
-        })
+        .map(
+            |b| match search_hit_primary_sid(b, dicts, scans_bind_sids) {
+                Some(sid) => std::borrow::Cow::Owned(Binding::sid(sid.clone())),
+                None => std::borrow::Cow::Borrowed(b),
+            },
+        )
         .collect();
     CompositeGroupKey::normalized(bindings.iter().map(AsRef::as_ref), norm)
 }
@@ -531,7 +534,7 @@ impl Operator for SemijoinOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
-        self.single_ledger = !ctx.is_multi_ledger();
+        self.scans_bind_sids = ctx.scans_bind_sids();
 
         // Compute key column indices for the child (outer) schema.
         let child_schema = self.child.schema().to_vec();

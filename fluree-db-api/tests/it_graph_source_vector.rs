@@ -1473,7 +1473,8 @@ async fn vector_search_over_an_already_bound_result_variable() {
         .await
         .expect("create index");
 
-    // Cosine similarity ≥ 0.9 to [1,0,0]: d1 and d2 (d3 is orthogonal).
+    // No similarity floor and a limit above the doc count: all three docs are
+    // hits, d3 (orthogonal to the query) included.
     let search = json!({
         "f:graphSource": &created.graph_source_id,
         "f:queryVector": [1.0, 0.0, 0.0],

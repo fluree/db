@@ -111,9 +111,10 @@ pub struct SubqueryOperator {
     /// sides, so mixed-representation rows key identically. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
-    /// Single-ledger execution: a BM25 / vector hit's `IriMatch` then names
-    /// the same ledger's subject a scan binds as a `Sid`.
-    single_ledger: bool,
+    /// Whether this scope's scans bind subjects as plain `Sid`s
+    /// ([`ExecutionContext::scans_bind_sids`]), which a BM25 / vector hit's
+    /// `IriMatch` must then key like.
+    scans_bind_sids: bool,
 }
 
 /// A once-evaluated subquery result, indexed for hash-join probing.
@@ -407,7 +408,7 @@ impl SubqueryOperator {
             join_mode,
             materialized: None,
             norm: None,
-            single_ledger: false,
+            scans_bind_sids: false,
         }
     }
 
@@ -510,7 +511,7 @@ impl Operator for SubqueryOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
-        self.single_ledger = !ctx.is_multi_ledger();
+        self.scans_bind_sids = ctx.scans_bind_sids();
         Ok(())
     }
 
@@ -682,9 +683,9 @@ impl SubqueryOperator {
     }
 
     /// Join key of one binding. Without dictionaries (no binary store) a
-    /// single-ledger search hit arrives as `IriMatch`, which never keys like
-    /// the same subject bound as a `Sid` by a scan (#2680); it keys by its
-    /// primary `Sid`.
+    /// search hit arrives as `IriMatch`, which never keys like the same subject
+    /// bound as a `Sid` by a scan (#2680); where scans bind `Sid`s it keys by
+    /// its own.
     fn key_of(
         &self,
         binding: &Binding,
@@ -692,7 +693,7 @@ impl SubqueryOperator {
         gv: Option<&fluree_db_binary_index::TermView>,
     ) -> std::result::Result<GroupKeyOwned, crate::group_aggregate::Undecodable> {
         if let Some(sid) =
-            crate::object_binding::search_hit_primary_sid(binding, dicts, self.single_ledger)
+            crate::object_binding::search_hit_primary_sid(binding, dicts, self.scans_bind_sids)
         {
             return Ok(GroupKeyOwned::MaterializedSid(
                 sid.namespace_code,
