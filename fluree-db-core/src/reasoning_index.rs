@@ -143,7 +143,9 @@ pub struct SemanticKey {
 /// hydrated results retain the reasoned execution state.
 /// 5: a literal derived through `rdfs:subPropertyOf` keeps its language tag;
 /// literals are keyed by value, datatype and language tag.
-pub const ENGINE_SEMANTICS: u32 = 5;
+/// 6: `owl:equivalentProperty` is read as mutual `rdfs:subPropertyOf`
+/// (prp-eqp1, prp-eqp2).
+pub const ENGINE_SEMANTICS: u32 = 6;
 
 /// The content id a canonical program encoding is known by.
 pub fn program_id(canonical: &[u8]) -> ContentId {

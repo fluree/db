@@ -1459,3 +1459,122 @@ async fn owl2rl_sub_property_preserves_superproperty_list() {
         "derived values from subproperty should be present as plain values, got {labels:?}"
     );
 }
+
+async fn equivalent_property_rows(
+    fluree: &fluree_db_api::Fluree,
+    ledger: &fluree_db_api::LedgerState,
+    subject: &str,
+    property: &str,
+    reasoning: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let q = json!({
+        "@context": {"ex": "http://example.org/"},
+        "select": "?v",
+        "where": {"@id": subject, property: "?v"},
+        "reasoning": reasoning
+    });
+    let rows = support::query_jsonld(fluree, ledger, &q)
+        .await
+        .unwrap()
+        .to_jsonld(&ledger.snapshot)
+        .unwrap();
+    normalize_rows(&rows)
+}
+
+#[tokio::test]
+async fn owl2rl_equivalent_property_both_directions() {
+    // prp-eqp1/prp-eqp2: equivalentProperty(P1, P2) ∧ P1(x, y) => P2(x, y), and back.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-eqp").await;
+
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@graph": [
+            {"@id": "ex:author", "@type": "owl:ObjectProperty",
+             "owl:equivalentProperty": {"@id": "ex:writtenBy"}},
+            {"@id": "ex:book1", "ex:author": {"@id": "ex:alice"}},
+            {"@id": "ex:book2", "ex:writtenBy": {"@id": "ex:bob"}},
+            {"@id": "ex:title", "@type": "owl:DatatypeProperty",
+             "owl:equivalentProperty": {"@id": "ex:name"}},
+            {"@id": "ex:book3", "ex:title": "Dune"},
+            {"@id": "ex:book4", "ex:name": "Emma"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    for (subject, property, expected) in [
+        ("ex:book1", "ex:writtenBy", "ex:alice"),
+        ("ex:book2", "ex:author", "ex:bob"),
+        ("ex:book3", "ex:name", "Dune"),
+        ("ex:book4", "ex:title", "Emma"),
+    ] {
+        let rows =
+            equivalent_property_rows(&fluree, &ledger, subject, property, json!("owl2rl")).await;
+        assert_eq!(rows, vec![json!(expected)], "{subject} {property}");
+    }
+}
+
+#[tokio::test]
+async fn owl2rl_equivalent_property_chain_of_three() {
+    // Equivalence is transitive: P1 ≡ P2 and P2 ≡ P3 make all three interchangeable.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-eqp-chain").await;
+
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@graph": [
+            {"@id": "ex:p1", "owl:equivalentProperty": {"@id": "ex:p2"}},
+            {"@id": "ex:p2", "owl:equivalentProperty": {"@id": "ex:p3"}},
+            {"@id": "ex:a", "ex:p1": "one"},
+            {"@id": "ex:b", "ex:p3": "three"}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    for (subject, property, expected) in [
+        ("ex:a", "ex:p2", "one"),
+        ("ex:a", "ex:p3", "one"),
+        ("ex:b", "ex:p1", "three"),
+        ("ex:b", "ex:p2", "three"),
+    ] {
+        let rows =
+            equivalent_property_rows(&fluree, &ledger, subject, property, json!("owl2rl")).await;
+        assert_eq!(rows, vec![json!(expected)], "{subject} {property}");
+    }
+}
+
+#[tokio::test]
+async fn owl2rl_equivalent_property_with_owl2ql_enabled() {
+    // The owl2ql rewriter is skipped once owl2rl is active, so owl2rl must
+    // cover equivalentProperty itself when both modes are requested.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "owl2rl/prp-eqp-both").await;
+
+    let data = json!({
+        "@context": {
+            "ex": "http://example.org/",
+            "owl": "http://www.w3.org/2002/07/owl#"
+        },
+        "@graph": [
+            {"@id": "ex:author", "owl:equivalentProperty": {"@id": "ex:writtenBy"}},
+            {"@id": "ex:book1", "ex:author": {"@id": "ex:alice"}}
+        ]
+    });
+    let ledger = fluree.insert(ledger0, &data).await.unwrap().ledger;
+
+    let rows = equivalent_property_rows(
+        &fluree,
+        &ledger,
+        "ex:book1",
+        "ex:writtenBy",
+        json!(["owl2ql", "owl2rl"]),
+    )
+    .await;
+    assert_eq!(rows, vec![json!("ex:alice")]);
+}
