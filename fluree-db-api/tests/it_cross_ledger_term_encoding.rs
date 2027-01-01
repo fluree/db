@@ -411,6 +411,16 @@ async fn terms_a_block_binds_meet_the_default_graph_by_iri() {
             table(&[&["b:b1", "1"]]),
         ),
         (
+            "a subquery of a block",
+            dataset(
+                &format!(
+                    "?s b:kind ?k {{ SELECT ?s WHERE {{ GRAPH <{BETA}> {{ ?s b:near b:b1 }} }} LIMIT 10 }}"
+                ),
+                "?s ?k",
+            ),
+            table(&[&["b:b2", "2"]]),
+        ),
+        (
             "a BIND copying a block's term out",
             dataset(
                 &format!("GRAPH <{BETA}> {{ ?s b:near ?o BIND(?o AS ?p) }} ?p b:tag ?t"),
