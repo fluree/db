@@ -2513,3 +2513,159 @@ async fn an_index_source_is_refused_as_a_graph_and_searched_through_its_ledger()
         );
     }
 }
+
+/// A search whose `f:resultId` is already bound by the pattern around it
+/// (issue #2680): the search must match the hits naming the bound subject.
+/// Covers `optional`, `union` and `exists`, unindexed and indexed ledgers,
+/// over one ledger and over a dataset that spans two.
+#[tokio::test]
+async fn bm25_search_over_an_already_bound_result_variable() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let docs = "bm25/bound-docs:main";
+    let other = "bm25/bound-other:main";
+    let l0 = support::genesis_ledger(&fluree, docs).await;
+    let _ = fluree
+        .insert(
+            l0,
+            &json!({
+                "@context": { "ex":"http://example.org/" },
+                "@graph": [
+                    { "@id":"ex:d1", "ex:kind":"doc", "ex:title":"Rust programming guide" },
+                    { "@id":"ex:d2", "ex:kind":"doc", "ex:title":"Rust and WebAssembly" },
+                    { "@id":"ex:d3", "ex:kind":"doc", "ex:title":"Python for beginners" }
+                ]
+            }),
+        )
+        .await
+        .expect("insert docs");
+    let o0 = support::genesis_ledger(&fluree, other).await;
+    let _ = fluree
+        .insert(
+            o0,
+            &json!({
+                "@context": { "ex":"http://example.org/" },
+                "@graph": [{ "@id":"ex:n1", "ex:kind":"note", "ex:title":"Unrelated note" }]
+            }),
+        )
+        .await
+        .expect("insert other");
+
+    let created = fluree
+        .create_full_text_index(Bm25CreateConfig::new(
+            "bound-search",
+            docs,
+            json!({
+                "@context": { "ex":"http://example.org/" },
+                "where": [{ "@id":"?x", "ex:title":"?title" }],
+                "select": { "?x": ["@id", "ex:title"] }
+            }),
+        ))
+        .await
+        .expect("create index");
+
+    let search = json!({
+        "f:graphSource": &created.graph_source_id,
+        "f:searchText": "rust",
+        "f:searchLimit": 10,
+        "f:searchResult": {"f:resultId": "?doc", "f:resultScore": "?score"}
+    });
+    let kind = json!({"@id": "?doc", "ex:kind": "?k"});
+
+    for indexed in [false, true] {
+        if indexed {
+            support::build_and_publish_index(&fluree, docs).await;
+            support::build_and_publish_index(&fluree, other).await;
+        }
+        for dataset in [
+            json!({"from": docs}),
+            json!({"from": docs, "fromNamed": [other]}),
+        ] {
+            let run = |label: &'static str, where_: serde_json::Value, select: serde_json::Value| {
+                let mut query = json!({
+                    "@context": { "ex":"http://example.org/", "f": "https://ns.flur.ee/db#" },
+                    "where": where_,
+                    "select": select,
+                    "orderBy": ["?doc"]
+                });
+                for (key, value) in dataset.as_object().expect("dataset keys") {
+                    query[key] = value.clone();
+                }
+                let fluree = &fluree;
+                let dataset = dataset.clone();
+                async move {
+                    fluree
+                        .query_from()
+                        .jsonld(&query)
+                        .execute_formatted()
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} (indexed {indexed}, {dataset}): {e}")
+                        })
+                }
+            };
+
+            // optional: the two rust docs get a score, the other stays unbound.
+            let rows = run(
+                "optional",
+                json!([kind.clone(), ["optional", search.clone()]]),
+                json!(["?doc", "?score"]),
+            )
+            .await;
+            let rows = rows.as_array().expect("rows");
+            assert_eq!(rows.len(), 3, "optional (indexed {indexed}, {dataset}): {rows:?}");
+            for (row, (id, scored)) in rows
+                .iter()
+                .zip([("ex:d1", true), ("ex:d2", true), ("ex:d3", false)])
+            {
+                assert_eq!(row[0], id, "optional (indexed {indexed}, {dataset}): {rows:?}");
+                assert_eq!(
+                    row[1].is_number(),
+                    scored,
+                    "optional score of {id} (indexed {indexed}, {dataset}): {rows:?}"
+                );
+            }
+
+            // union: the search branch contributes the rust docs, the other
+            // branch the python one.
+            let rows = run(
+                "union",
+                json!([
+                    kind.clone(),
+                    ["union", search.clone(), {"@id": "?doc", "ex:title": "Python for beginners"}]
+                ]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                [json!("ex:d1"), json!("ex:d2"), json!("ex:d3")],
+                "union (indexed {indexed}, {dataset})"
+            );
+
+            // exists: only the docs the search returns.
+            let rows = run(
+                "exists",
+                json!([kind.clone(), ["exists", search.clone()]]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                [json!("ex:d1"), json!("ex:d2")],
+                "exists (indexed {indexed}, {dataset})"
+            );
+        }
+    }
+}
