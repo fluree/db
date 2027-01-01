@@ -1192,6 +1192,52 @@ pub(crate) fn materialized_object_binding(
     }
 }
 
+/// The IRI a subject-position binding names, across its forms (`Sid`,
+/// `EncodedSid`, `IriMatch`, `Iri`); `None` for anything else or when the
+/// context has no dictionary for it. A failed dictionary read is an error.
+fn subject_iri_in(
+    b: &Binding,
+    ctx: &crate::context::ExecutionContext<'_>,
+) -> crate::error::Result<Option<String>> {
+    Ok(match b {
+        Binding::Iri(iri) => Some(iri.to_string()),
+        Binding::IriMatch { iri, .. } => Some(iri.to_string()),
+        Binding::Sid { sid, .. } => ctx.decode_sid(sid),
+        Binding::EncodedSid { s_id, .. } => {
+            ctx.resolve_subject_iri(*s_id).transpose().map_err(|e| {
+                crate::error::QueryError::dictionary_lookup(format!(
+                    "search result subject lookup: s_id={s_id}: {e}"
+                ))
+            })?
+        }
+        _ => None,
+    })
+}
+
+/// Whether a value a row already binds and a term a graph-source search
+/// returns are one term. A hit arrives as a `Sid`, an `IriMatch` or an `Iri`,
+/// a bound value as any of them or an `EncodedSid`; [`same_term_in`] answers
+/// across the forms it can canonicalize, and the rest compare by the IRI each
+/// names.
+pub(crate) fn same_search_term_in(
+    existing: &Binding,
+    candidate: &Binding,
+    ctx: &crate::context::ExecutionContext<'_>,
+) -> crate::error::Result<bool> {
+    if same_term_in(existing, candidate, Some(ctx))? {
+        return Ok(true);
+    }
+    Ok(
+        match (
+            subject_iri_in(existing, ctx)?,
+            subject_iri_in(candidate, ctx)?,
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
