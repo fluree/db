@@ -180,12 +180,14 @@ fn compare_values(a: &FlakeValue, b: &FlakeValue) -> Option<Ordering> {
     if a.is_numeric() && b.is_numeric() {
         return a.numeric_cmp(b);
     }
+    // Temporal pairs of the same XSD type (dateTime, date, time, gYear, ...)
+    // compare via core; cross-type pairs stay incomparable.
+    if let Some(ord) = a.temporal_cmp(b) {
+        return Some(ord);
+    }
     match (a, b) {
         // String comparisons
         (FlakeValue::String(x), FlakeValue::String(y)) => Some(x.cmp(y)),
-
-        // DateTime comparisons
-        (FlakeValue::DateTime(x), FlakeValue::DateTime(y)) => Some(x.cmp(y)),
 
         // Ref comparisons (by SID)
         (FlakeValue::Ref(x), FlakeValue::Ref(y)) => {
@@ -273,5 +275,48 @@ mod tests {
             ),
             Some(Ordering::Less)
         );
+    }
+
+    fn temporal_pairs() -> Vec<(FlakeValue, FlakeValue)> {
+        use fluree_db_core::temporal::{GYear, GYearMonth};
+        use fluree_db_core::{Date, DateTime, Time};
+        vec![
+            (
+                FlakeValue::Date(Box::new(Date::parse("2024-01-01").unwrap())),
+                FlakeValue::Date(Box::new(Date::parse("2024-06-01").unwrap())),
+            ),
+            (
+                FlakeValue::DateTime(Box::new(DateTime::parse("2024-01-01T00:00:00Z").unwrap())),
+                FlakeValue::DateTime(Box::new(DateTime::parse("2024-06-01T00:00:00Z").unwrap())),
+            ),
+            (
+                FlakeValue::Time(Box::new(Time::parse("08:00:00Z").unwrap())),
+                FlakeValue::Time(Box::new(Time::parse("09:00:00Z").unwrap())),
+            ),
+            (
+                FlakeValue::GYear(Box::new(GYear::parse("2023").unwrap())),
+                FlakeValue::GYear(Box::new(GYear::parse("2024").unwrap())),
+            ),
+            (
+                FlakeValue::GYearMonth(Box::new(GYearMonth::parse("2024-01").unwrap())),
+                FlakeValue::GYearMonth(Box::new(GYearMonth::parse("2024-02").unwrap())),
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_less_than_temporal_types() {
+        for (lo, hi) in temporal_pairs() {
+            assert!(validate_less_than(&lo, std::slice::from_ref(&hi), "o").is_none());
+            assert!(validate_less_than(&hi, std::slice::from_ref(&lo), "o").is_some());
+            assert!(validate_less_than_or_equals(&lo, std::slice::from_ref(&lo), "o").is_none());
+            assert!(validate_less_than(&lo, std::slice::from_ref(&lo), "o").is_some());
+        }
+    }
+
+    #[test]
+    fn test_less_than_cross_temporal_types_incompatible() {
+        let pairs = temporal_pairs();
+        assert!(validate_less_than(&pairs[0].0, std::slice::from_ref(&pairs[1].1), "o").is_some());
     }
 }
