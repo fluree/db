@@ -15,9 +15,7 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
-use crate::object_binding::{
-    equality_norm, normalize_for_key, normalize_for_key_cow, EqualityNorm, TermDicts,
-};
+use crate::object_binding::{equality_norm, normalize_for_key_cow, EqualityNorm, TermDicts};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
@@ -76,6 +74,9 @@ pub struct MinusOperator {
     /// of the anti-join, so mixed-representation rows match. `None` outside
     /// single-ledger binary execution.
     norm: Option<EqualityNorm>,
+    /// Single-ledger execution: a search hit's `IriMatch` then names the same
+    /// ledger's subject the outer row binds as a `Sid`.
+    single_ledger: bool,
 }
 
 impl MinusOperator {
@@ -114,7 +115,26 @@ impl MinusOperator {
             minus_subjects: FxHashSet::default(),
             minus_wildcards: Vec::new(),
             norm: None,
+            single_ledger: false,
         }
+    }
+
+    /// Equality key of one binding. Without dictionaries (no binary store) a
+    /// single-ledger BM25 / vector hit arrives as `IriMatch`, which never
+    /// hash-matches the same subject bound as a `Sid` by an ordinary scan
+    /// (#2680); it is keyed by its primary `Sid` instead.
+    fn key_of<'a>(
+        &self,
+        binding: &'a Binding,
+        dicts: Option<TermDicts<'_>>,
+        gv: Option<&fluree_db_binary_index::TermView>,
+    ) -> Result<std::borrow::Cow<'a, Binding>> {
+        if dicts.is_none() && self.single_ledger {
+            if let Binding::IriMatch { primary_sid, .. } = binding {
+                return Ok(std::borrow::Cow::Owned(Binding::sid(primary_sid.clone())));
+            }
+        }
+        Ok(normalize_for_key_cow(binding, dicts, gv)?)
     }
 
     #[cfg(test)]
@@ -174,7 +194,7 @@ impl MinusOperator {
             };
             let (dicts, gv) = EqualityNorm::parts(&self.norm);
             for binding in column.iter().filter(|b| b.is_matchable()) {
-                let key = normalize_for_key_cow(binding, dicts, gv)?;
+                let key = self.key_of(binding, dicts, gv)?;
                 if let Binding::EncodedSid { s_id, .. } = key.as_ref() {
                     self.minus_subjects.insert(*s_id);
                 } else {
@@ -194,7 +214,7 @@ impl MinusOperator {
                 let binding = batch.column(var).map(|col| &col[row_idx]);
                 match binding {
                     Some(b) if b.is_matchable() => {
-                        key_bindings.push(Some(normalize_for_key(b, dicts, gv)?));
+                        key_bindings.push(Some(self.key_of(b, dicts, gv)?.into_owned()));
                     }
                     _ => {
                         key_bindings.push(None);
@@ -251,7 +271,7 @@ impl MinusOperator {
             if !binding.is_matchable() {
                 return Ok(false);
             }
-            let key = normalize_for_key_cow(binding, dicts, gv)?;
+            let key = self.key_of(binding, dicts, gv)?;
             if let Binding::EncodedSid { s_id, .. } = key.as_ref() {
                 return Ok(self.minus_subjects.contains(s_id));
             }
@@ -267,7 +287,7 @@ impl MinusOperator {
             let binding = input_batch.column(var).map(|col| &col[row_idx]);
             match binding {
                 Some(b) if b.is_matchable() => {
-                    input_bindings.push(Some(normalize_for_key(b, dicts, gv)?));
+                    input_bindings.push(Some(self.key_of(b, dicts, gv)?.into_owned()));
                 }
                 _ => {
                     input_bindings.push(None);
@@ -431,6 +451,7 @@ impl Operator for MinusOperator {
         if self.norm.is_none() {
             self.norm = equality_norm(ctx);
         }
+        self.single_ledger = !ctx.is_multi_ledger();
         // Materialize the MINUS subtree once with an empty seed (fresh scope).
         // MINUS is always uncorrelated — the subtree doesn't see outer variables.
         if !self.shared_vars.is_empty() {
@@ -661,6 +682,7 @@ mod tests {
             minus_subjects: FxHashSet::default(),
             minus_wildcards: Vec::new(),
             norm: None,
+            single_ledger: false,
         }
     }
 

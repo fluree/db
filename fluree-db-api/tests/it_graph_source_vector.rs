@@ -1575,6 +1575,52 @@ async fn vector_search_over_an_already_bound_result_variable() {
                 3,
                 "exists with an unbounded-radius search keeps every doc (indexed {indexed}, {dataset}): {ids:?}"
             );
+
+            // minus: the docs the search returns are removed (#2680).
+            let rows = run(
+                "minus",
+                json!([near.clone(), ["minus", search.clone()]]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                Vec::<serde_json::Value>::new(),
+                "minus (indexed {indexed}, {dataset})"
+            );
+
+            // subquery: the search inside a subquery joins the outer docs.
+            let rows = run(
+                "subquery",
+                json!([
+                    near.clone(),
+                    ["query", {
+                        "@context": {"ex":"http://example.org/", "f": "https://ns.flur.ee/db#"},
+                        "select": ["?doc", "?score"],
+                        "where": [search.clone()],
+                        "limit": 10
+                    }]
+                ]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                [json!("ex:d1"), json!("ex:d2"), json!("ex:d3")],
+                "subquery (indexed {indexed}, {dataset})"
+            );
         }
     }
 }

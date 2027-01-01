@@ -444,6 +444,10 @@ pub(crate) enum ExistsFallbackReason {
     /// outer scan's `Sid`/`EncodedSid` representation of the same IRI — and it
     /// is also strictly more work than per-row seeding, which resolves the one
     /// named graph the row's `?g` addresses (issue #1443).
+    ///
+    /// A BM25 / vector search whose result variable the outer binds falls
+    /// back for the same reason: its `IriMatch` hit never hash-matches the
+    /// outer `Sid`/`EncodedSid` of the same IRI (issue #2680).
     GraphVarCorrelated,
 }
 

@@ -2673,6 +2673,52 @@ async fn bm25_search_over_an_already_bound_result_variable() {
                 [json!("ex:d1"), json!("ex:d2")],
                 "exists (indexed {indexed}, {dataset})"
             );
+
+            // minus: the docs the search returns are removed (#2680).
+            let rows = run(
+                "minus",
+                json!([kind.clone(), ["minus", search.clone()]]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                [json!("ex:d3")],
+                "minus (indexed {indexed}, {dataset})"
+            );
+
+            // subquery: the search inside a subquery joins the outer docs.
+            let rows = run(
+                "subquery",
+                json!([
+                    kind.clone(),
+                    ["query", {
+                        "@context": {"ex":"http://example.org/", "f": "https://ns.flur.ee/db#"},
+                        "select": ["?doc", "?score"],
+                        "where": [search.clone()],
+                        "limit": 10
+                    }]
+                ]),
+                json!(["?doc"]),
+            )
+            .await;
+            let ids: Vec<_> = rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(
+                ids,
+                [json!("ex:d1"), json!("ex:d2")],
+                "subquery (indexed {indexed}, {dataset})"
+            );
         }
     }
 }
