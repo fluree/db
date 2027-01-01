@@ -209,13 +209,17 @@ impl VectorSearchOperator {
         }
     }
 
-    fn bind_or_check(existing: Option<&Binding>, candidate: &Binding) -> bool {
-        match existing {
+    fn bind_or_check(
+        ctx: &ExecutionContext<'_>,
+        existing: Option<&Binding>,
+        candidate: &Binding,
+    ) -> Result<bool> {
+        Ok(match existing {
             None => true,
             Some(Binding::Unbound) => true,
             Some(Binding::Poisoned) => false,
-            Some(other) => other == candidate,
-        }
+            Some(other) => crate::object_binding::same_search_term_in(other, candidate, ctx)?,
+        })
     }
 }
 
@@ -363,42 +367,64 @@ impl Operator for VectorSearchOperator {
 
                 // Compatibility checks for overlapping vars:
                 let existing_id = row_view.get(self.pattern.id_var);
-                if !Self::bind_or_check(existing_id, &id_binding) {
+                if !Self::bind_or_check(ctx, existing_id, &id_binding)? {
                     continue;
                 }
                 if let Some(v) = self.pattern.score_var {
                     let existing = row_view.get(v);
-                    if !Self::bind_or_check(existing, &score_binding) {
+                    if !Self::bind_or_check(ctx, existing, &score_binding)? {
                         continue;
                     }
                 }
                 if let Some(v) = self.pattern.ledger_var {
                     let existing = row_view.get(v);
-                    if !Self::bind_or_check(existing, &ledger_binding) {
+                    if !Self::bind_or_check(ctx, existing, &ledger_binding)? {
                         continue;
                     }
                 }
 
-                // Emit output row (columnar): start with child columns.
+                // Emit output row (columnar): the child's columns first. A search
+                // variable the child already binds keeps its single column: the
+                // child's value stays (it matched the hit) unless it is `Unbound`,
+                // in which case the hit's value fills it in place.
                 for (col_idx, &var) in child_schema.iter().enumerate() {
                     let out_idx = *self
                         .out_pos
                         .get(&var)
                         .expect("output schema missing child var");
-                    columns[out_idx].push(child_cols[col_idx][row_idx].clone());
+                    let existing = &child_cols[col_idx][row_idx];
+                    let value = if matches!(existing, Binding::Unbound) {
+                        if var == self.pattern.id_var {
+                            id_binding.clone()
+                        } else if Some(var) == self.pattern.score_var {
+                            score_binding.clone()
+                        } else if Some(var) == self.pattern.ledger_var {
+                            ledger_binding.clone()
+                        } else {
+                            existing.clone()
+                        }
+                    } else {
+                        existing.clone()
+                    };
+                    columns[out_idx].push(value);
                 }
 
-                // Add/override id/score/ledger vars
-                let id_pos = *self.out_pos.get(&self.pattern.id_var).unwrap();
-                columns[id_pos].push(id_binding);
-
+                // Search variables the child does not bind are new columns.
+                if !child_schema.contains(&self.pattern.id_var) {
+                    let id_pos = *self.out_pos.get(&self.pattern.id_var).unwrap();
+                    columns[id_pos].push(id_binding);
+                }
                 if let Some(v) = self.pattern.score_var {
-                    let pos = *self.out_pos.get(&v).unwrap();
-                    columns[pos].push(score_binding);
+                    if !child_schema.contains(&v) {
+                        let pos = *self.out_pos.get(&v).unwrap();
+                        columns[pos].push(score_binding);
+                    }
                 }
                 if let Some(v) = self.pattern.ledger_var {
-                    let pos = *self.out_pos.get(&v).unwrap();
-                    columns[pos].push(ledger_binding);
+                    if !child_schema.contains(&v) {
+                        let pos = *self.out_pos.get(&v).unwrap();
+                        columns[pos].push(ledger_binding);
+                    }
                 }
             }
         }
@@ -730,5 +756,59 @@ mod tests {
 
         // Should have ledger var in schema
         assert!(batch.schema().contains(&ledger));
+    }
+
+    /// A search over a variable the child already binds keeps the child's
+    /// id (compared across term forms), fills an `Unbound` score in place and
+    /// keeps the columns the same length; a bound id that is not a hit is dropped.
+    #[tokio::test]
+    async fn vector_search_over_an_already_bound_result_var() {
+        let snapshot = make_test_snapshot();
+        let mut vars = VarRegistry::new();
+        let id = vars.get_or_insert("?doc");
+        let score = vars.get_or_insert("?score");
+        let provider = MockVectorProvider::with_results(vec![VectorSearchHit::new(
+            "http://example.org/doc1",
+            "test:main",
+            0.95,
+        )]);
+        let doc1 = snapshot
+            .encode_iri("http://example.org/doc1")
+            .expect("doc1 sid");
+        let doc3 = snapshot
+            .encode_iri("http://example.org/doc3")
+            .expect("doc3 sid");
+        let seed: BoxedOperator = Box::new(crate::values::ValuesOperator::new(
+            Box::new(EmptyOperator::new()),
+            vec![id, score],
+            vec![
+                vec![Binding::sid(doc1), Binding::Unbound],
+                vec![Binding::sid(doc3), Binding::Unbound],
+            ],
+        ));
+        let vsp = VectorSearchPattern::new(
+            "embeddings:main",
+            VectorSearchTarget::Const(vec![0.1, 0.2, 0.3]),
+            id,
+        )
+        .with_score_var(score)
+        .with_limit(10);
+        let patterns = vec![Pattern::VectorSearch(vsp)];
+        let mut op = build_where_operators_seeded(
+            Some(seed),
+            &patterns,
+            None,
+            None,
+            &crate::temporal_mode::PlanningContext::current(),
+        )
+        .expect("build operators");
+        let mut ctx = ExecutionContext::new(&snapshot, &vars);
+        ctx.vector_provider = Some(&provider);
+        op.open(&ctx).await.unwrap();
+        let batch = op.next_batch(&ctx).await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1, "only the bound hit survives");
+        let row = batch.row_view(0).unwrap();
+        assert!(matches!(row.get(id), Some(Binding::Sid { .. })));
+        assert!(matches!(row.get(score), Some(Binding::Lit { .. })));
     }
 }

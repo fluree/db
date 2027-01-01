@@ -1192,6 +1192,42 @@ pub(crate) fn materialized_object_binding(
     }
 }
 
+/// The IRI a subject-position binding names, across its forms (`Sid`,
+/// `EncodedSid`, `IriMatch`, `Iri`); `None` for anything else or when the
+/// context cannot decode it.
+fn subject_iri_in(b: &Binding, ctx: &crate::context::ExecutionContext<'_>) -> Option<String> {
+    match b {
+        Binding::Iri(iri) => Some(iri.to_string()),
+        Binding::IriMatch { iri, .. } => Some(iri.to_string()),
+        Binding::Sid { sid, .. } => ctx.decode_sid(sid),
+        Binding::EncodedSid { s_id, .. } => ctx.resolve_subject_iri(*s_id)?.ok(),
+        _ => None,
+    }
+}
+
+/// Whether a value a row already binds and a term a graph-source search
+/// returns are one term. A hit arrives as an `IriMatch` or `Iri`, a bound
+/// value as a `Sid` or `EncodedSid`; [`same_term_in`] answers across the forms
+/// it can canonicalize, and the rest compare by the IRI each names.
+pub(crate) fn same_search_term_in(
+    existing: &Binding,
+    candidate: &Binding,
+    ctx: &crate::context::ExecutionContext<'_>,
+) -> crate::error::Result<bool> {
+    if same_term_in(existing, candidate, Some(ctx))? {
+        return Ok(true);
+    }
+    Ok(
+        match (
+            subject_iri_in(existing, ctx),
+            subject_iri_in(candidate, ctx),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
