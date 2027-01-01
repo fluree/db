@@ -26,7 +26,7 @@ No ledger is written, and no project is needed: it runs in any directory. Where 
 | `--max-crops <N>` | Most crops the document may send to the vision model (default `70`). Over it, the deterministic reading is printed and a warning says so. |
 | `--no-cache` | Neither read nor write the parse and reading caches. |
 
-Warnings go to stderr, so they never mix with the graph: pages nothing could read, crops over the cap, and an email's attachments, which the graph describes but does not read.
+Warnings go to stderr, so they never mix with the graph: pages nothing could read, crops over the cap, an email's attachments, which the graph describes but does not read, and anything in an Outlook message that could not be read.
 
 ## Examples
 

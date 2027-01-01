@@ -535,7 +535,7 @@ The corpus statistics (*N*, *df*, *avgdl*) cover every document of the property,
 Both documents and queries go through the same analysis pipeline, and the index and query sides always use the same analyzer for a given arena — so query stems match document stems:
 
 1. **Tokenization** -- Split text on whitespace and punctuation (Unicode-aware)
-2. **Lowercasing** -- Normalize to lowercase
+2. **Lowercasing** -- Normalize to lowercase. A subscript digit is read as the digit, so `CO2` and `CO₂` are one term. A superscript digit ends the word before it, so `reported¹` is found by `reported`, and `m²` is not found by `m2`
 3. **Stopword removal** -- Remove common stopwords for the bucket's language ("the", "is", "and" in English; "le", "la", "et" in French; etc.)
 4. **Stemming** -- Reduce words to stems using the Snowball stemmer for the bucket's language
 

@@ -396,6 +396,14 @@ Current API version: v1. Every HTTP endpoint is under `/v1/fluree/`.
 
 Changes within v1 that a client may need to account for.
 
+#### `fluree doc` reads with fluree-doc-parse 1.1.0 and re-ingests every document once
+
+The first `fluree doc ingest` after the upgrade re-parses every document, re-embeds every chunk and re-extracts the chunks whose text changed. With a hosted embedding or extraction model, that run is billed like a first ingest. Ledgers nobody re-ingests are unchanged. The text changes where a document raises or lowers its digits: Word files now read `10⁴` and `H₂SO₄` where they read `104` and `H2SO4`, and so do more lines of a PDF. Word equations read in a linear form (`a/b`, `√(x)`), pictures on a PowerPoint slide are `doco:Figure` nodes, and more PDF tables keep their rows and headings apart. A query that compares `doc:text` or `nif:isString` with the flat digits has to match the raised ones. Element IRIs may shift, as on any re-extraction.
+
+#### Full-text and BM25 search read a subscript digit as the digit
+
+A search for `CO2` or `CO₂` now finds text holding either. A subscript digit used to be dropped as punctuation, so neither search found `CO₂`. An index built before the upgrade keeps the terms it has, so text already indexed with subscript digits is found once it is indexed again: `fluree reindex <ledger>` for [`fulltext()`](../indexing-and-search/fulltext.md), and dropping and creating a [BM25 index](../indexing-and-search/bm25.md). `fluree doc ingest` indexes the chunks it rewrites, so a document ledger needs nothing more than the re-ingest above.
+
 #### `ENCODE_FOR_URI` keeps the unreserved characters (breaking)
 
 `ENCODE_FOR_URI`, and `encodeForUri` in a JSON-LD query, percent-encoded `-`, `_`, `.` and `~`, so `"2026-12-21"` came back as `"2026%2D12%2D21"`. Both now leave those four characters as they are, as SPARQL 1.1 §17.4.3.11 requires. An IRI or key already stored in the old spelling keeps it, and the same expression no longer produces it, so a pipeline that mints IRIs this way writes a second node unless the stored ones are rewritten first.
