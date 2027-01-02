@@ -221,6 +221,74 @@ async fn cypher_unwind_metadata_under_policy_emits_visible_values() {
 }
 
 #[tokio::test]
+async fn cypher_pattern_comprehension_metadata_under_policy_emits_visible_values() {
+    // The projection of a pattern comprehension is evaluated per inner match;
+    // without the metadata resolve the fail-closed synchronous readers turned
+    // every match into an empty list.
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/policy-cypher:pattern-comprehension";
+    let ledger = seed(&fluree, ledger_id).await;
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({"@context": ctx(), "@id": "alice", "KNOWS": {"@id": "bob"}}),
+        )
+        .await
+        .expect("alice knows bob")
+        .ledger;
+
+    let qc_opts = GovernanceOptions {
+        policy: Some(deny_secret_policy()),
+        default_allow: Some(true),
+        ..Default::default()
+    };
+    let db_policy = fluree
+        .db_with_policy(ledger_id, &qc_opts)
+        .await
+        .expect("db_with_policy");
+    let db_root = graphdb_from_ledger(&ledger);
+
+    // (query, rows under no policy, rows under the policy)
+    for (q, root, policed) in [
+        (
+            r#"MATCH (n:Person {name: "Alice"}) RETURN [(n)-[:KNOWS]->(b) | keys(b)] AS x"#,
+            json!([[[["name", "secret"]]]]),
+            json!([[[["name"]]]]),
+        ),
+        (
+            r#"MATCH (n:Person {name: "Alice"}) RETURN [(n)-[:KNOWS]->(b) | labels(b)] AS x"#,
+            json!([[[["Person"]]]]),
+            json!([[[["Person"]]]]),
+        ),
+        // The list of an UNWIND.
+        (
+            r#"MATCH (n:Person {name: "Alice"}) UNWIND [(n)-[:KNOWS]->(b) | labels(b)] AS x RETURN x"#,
+            json!([[["Person"]]]),
+            json!([[["Person"]]]),
+        ),
+        // A projection that needs both steps: an embedded pattern, and metadata
+        // outside it and inside it.
+        (
+            r#"MATCH (n:Person {name: "Alice"})
+               RETURN [(n)-[:KNOWS]->(b) | [size(keys(b)), EXISTS { (b)<-[:KNOWS]-(:Person) }, [(b)<-[:KNOWS]-(c) | keys(c)]]] AS x"#,
+            json!([[[[2, true, [["name", "secret"]]]]]]),
+            json!([[[[1, true, [["name"]]]]]]),
+        ),
+    ] {
+        for (db, expected) in [(&db_root, root), (&db_policy, policed)] {
+            let rows = fluree
+                .query_cypher(db, q)
+                .await
+                .expect("cypher pattern comprehension")
+                .to_jsonld_async(db.as_graph_db_ref())
+                .await
+                .expect("jsonld");
+            assert_eq!(rows, expected, "{q}: {rows}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn cypher_where_metadata_filter_under_policy_sees_filtered_flakes() {
     // A WHERE referencing a metadata read must also resolve through the policy
     // filter (FilterOperator's async path), not the synchronous inline path.

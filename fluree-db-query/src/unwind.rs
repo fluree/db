@@ -37,13 +37,11 @@ pub struct UnwindOperator {
     var_position: usize,
     state: OperatorState,
     out_schema: Option<Arc<[VarId]>>,
-    /// True when `list` embeds a pattern (EXISTS or a pattern comprehension)
-    /// that has to be resolved per row before the list is evaluated. The
-    /// common case (no embedded pattern) stays on the synchronous path.
-    has_exists: bool,
-    /// True when `list` reads Cypher metadata (`keys`, `labels`, ...), which
-    /// has to be resolved per row under a non-root view policy.
-    has_metadata: bool,
+    /// What `list` reads that has to be resolved per row before it is
+    /// evaluated: an embedded pattern (EXISTS or a pattern comprehension), and
+    /// Cypher metadata (`keys`, `labels`, ...) under a non-root view policy.
+    /// The common case (neither) stays on the synchronous path.
+    reads: crate::filter::RowReads,
     /// Temporal context for that per-row resolution. Defaults to current-state;
     /// a history query passes its own via [`Self::with_planning`].
     planning: crate::temporal_mode::PlanningContext,
@@ -67,8 +65,7 @@ impl UnwindOperator {
                     (Arc::from(s.into_boxed_slice()), pos, true)
                 }
             };
-        let has_exists = crate::filter::contains_exists(&list);
-        let has_metadata = crate::eval::metadata_resolve::contains_metadata_read(&list);
+        let reads = crate::filter::RowReads::of(&list);
         Self {
             child,
             list,
@@ -77,8 +74,7 @@ impl UnwindOperator {
             var_position,
             state: OperatorState::Created,
             out_schema: None,
-            has_exists,
-            has_metadata,
+            reads,
             planning: crate::temporal_mode::PlanningContext::current(),
         }
     }
@@ -138,35 +134,13 @@ impl Operator for UnwindOperator {
             let mut columns: Vec<Vec<Binding>> = (0..num_cols).map(|_| Vec::new()).collect();
 
             for row_idx in 0..input_batch.len() {
-                // Resolve an embedded pattern before taking the row view: both
-                // borrow the batch, and the resolution is async.
-                let resolved = if self.has_exists {
-                    Some(
-                        crate::filter::resolve_row_exists(
-                            &self.list,
-                            &input_batch,
-                            row_idx,
-                            ctx,
-                            &self.planning,
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
+                // Resolve an embedded pattern and policy-filtered metadata for
+                // this row, as BIND does.
+                let list = self
+                    .reads
+                    .resolve(&self.list, &input_batch, row_idx, ctx, &self.planning)
+                    .await?;
                 let row_view = input_batch.row_view(row_idx).unwrap();
-                let list = resolved.as_ref().unwrap_or(&self.list);
-                // Under a non-root policy the synchronous metadata readers are
-                // fail-closed; resolve through the policy-filtered path, as BIND does.
-                let metadata_resolved = if self.has_metadata && !ctx.allow_unfiltered() {
-                    Some(
-                        crate::eval::metadata_resolve::resolve_row_metadata(list, &row_view, ctx)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-                let list = metadata_resolved.as_ref().unwrap_or(list);
                 // A list element evaluates through the binding-producing path.
                 let elements = match list.try_eval_to_binding(&row_view, Some(ctx))? {
                     Binding::List(items) => items,

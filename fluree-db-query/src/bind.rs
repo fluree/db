@@ -54,16 +54,11 @@ pub struct BindOperator {
     /// Term normalization for the clobber check, built at open: a bound value
     /// and the computed one can be one term in two forms.
     norm: Option<crate::object_binding::EqualityNorm>,
-    /// True when `expr` contains an `EXISTS { ... }` subexpression, which must
-    /// be resolved per-row (seeded with the row's bindings) before the value
-    /// is computed — projection/BIND counterpart to the FilterOperator path.
-    /// The common case (no EXISTS) keeps the fast synchronous eval.
-    has_exists: bool,
-    /// True when `expr` contains a Cypher metadata read (`labels`/`properties`/
-    /// member access, …). Under an active non-root policy these are resolved
-    /// per-row through the policy-filtered async path before the value is
-    /// computed; without a policy the synchronous fast path is used unchanged.
-    has_metadata: bool,
+    /// What `expr` reads that has to be resolved per row before the value is
+    /// computed: an embedded EXISTS or pattern comprehension, and Cypher
+    /// metadata under an active non-root policy. The common case (neither)
+    /// keeps the fast synchronous eval.
+    reads: crate::filter::RowReads,
     /// Temporal context for any per-row EXISTS resolution. Defaults to
     /// current-state; EXISTS inside a BIND of a history query is out of scope.
     planning: crate::temporal_mode::PlanningContext,
@@ -108,8 +103,7 @@ impl BindOperator {
             }
         };
 
-        let has_exists = crate::filter::contains_exists(&expr);
-        let has_metadata = crate::eval::metadata_resolve::contains_metadata_read(&expr);
+        let reads = crate::filter::RowReads::of(&expr);
 
         Self {
             child,
@@ -125,8 +119,7 @@ impl BindOperator {
             state: OperatorState::Created,
             out_schema: None,
             norm: None,
-            has_exists,
-            has_metadata,
+            reads,
             planning: crate::temporal_mode::PlanningContext::current(),
         }
     }
@@ -233,40 +226,14 @@ impl Operator for BindOperator {
 
             // Process each row
             for row_idx in 0..input_batch.len() {
-                // Resolve any EXISTS subexpression against this row first (it
-                // needs the row's bindings to correlate); otherwise evaluate
-                // the expression directly. `Cow` keeps the no-EXISTS path
-                // allocation-free.
-                let expr: std::borrow::Cow<'_, Expression> = if self.has_exists {
-                    std::borrow::Cow::Owned(
-                        crate::filter::resolve_row_exists(
-                            &self.expr,
-                            &input_batch,
-                            row_idx,
-                            ctx,
-                            &self.planning,
-                        )
-                        .await?,
-                    )
-                } else {
-                    std::borrow::Cow::Borrowed(&self.expr)
-                };
-
+                // Resolve what the synchronous evaluator cannot read for this
+                // row (an embedded EXISTS, policy-filtered metadata); borrowed
+                // as it is when there is nothing to resolve.
+                let expr = self
+                    .reads
+                    .resolve(&self.expr, &input_batch, row_idx, ctx, &self.planning)
+                    .await?;
                 let row_view = input_batch.row_view(row_idx).unwrap();
-
-                // Under an active non-root policy, resolve Cypher metadata reads
-                // through the policy-filtered async path before evaluating; the
-                // synchronous readers are fail-closed there.
-                let expr: std::borrow::Cow<'_, Expression> = if self.has_metadata
-                    && !ctx.allow_unfiltered()
-                {
-                    std::borrow::Cow::Owned(
-                        crate::eval::metadata_resolve::resolve_row_metadata(&expr, &row_view, ctx)
-                            .await?,
-                    )
-                } else {
-                    expr
-                };
 
                 // Evaluate expression. Non-strict mode still propagates fatal
                 // execution issues such as dictionary lookup failures.

@@ -30,6 +30,7 @@ use crate::seed::{EmptyOperator, SeedOperator};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -403,24 +404,20 @@ async fn eval_pattern_comprehension_for_row(
     op.open(ctx).await?;
 
     // The projection may itself hold an async subquery (a nested EXISTS or
-    // pattern comprehension, e.g. `[(a)-->(b) | EXISTS { (b)-->(c) }]`). When it
-    // does, resolve those per inner match before the synchronous eval.
-    let projection_has_async = contains_exists(projection);
+    // pattern comprehension, e.g. `[(a)-->(b) | EXISTS { (b)-->(c) }]`) or a
+    // metadata read (`[(a)-->(b) | keys(b)]`). When it does, resolve those per
+    // inner match before the synchronous eval.
+    let reads = RowReads::of(projection);
     let mut items = Vec::new();
     while let Some(result) = op.next_batch(ctx).await? {
         for r in 0..result.len() {
             let Some(rv) = result.row_view(r) else {
                 continue;
             };
-            let val = if projection_has_async {
-                let slots = crate::analyze::ClauseSlots::per_row();
-                let resolved =
-                    resolve_exists_for_row(projection, &result, r, ctx, None, planning, &slots)
-                        .await?;
-                resolved.try_eval_to_binding(&rv, Some(ctx))?
-            } else {
-                projection.try_eval_to_binding(&rv, Some(ctx))?
-            };
+            let val = reads
+                .resolve(projection, &result, r, ctx, planning)
+                .await?
+                .try_eval_to_binding(&rv, Some(ctx))?;
             if !matches!(val, Binding::Unbound | Binding::Poisoned) {
                 items.push(val);
             }
@@ -647,26 +644,59 @@ fn resolve_exists_for_row<'a>(
     })
 }
 
-/// Resolve every `Expression::Exists` in `expr` for one row, seeding the
-/// row's bindings, and return the expression with each EXISTS replaced by
-/// its `Const(Bool)` result.
+/// What the synchronous evaluator cannot answer in an expression used as a
+/// *value* (a BIND, an UNWIND list, a pattern comprehension's projection), and
+/// the one place it is resolved for a row before that evaluator runs:
 ///
-/// This is the projection/BIND counterpart to the per-row resolution the
-/// `FilterOperator` does: it lets EXISTS appear as a *value* (e.g.
-/// `RETURN NOT EXISTS { ... } AS isNew`), not only as a row filter.
-/// Correlation is via `batch[row_idx]`, so any outer variable the inner
-/// pattern references is bound. No semijoin cache — each call resolves
-/// independently (correct; the common no-EXISTS case is gated out by the
-/// caller via [`contains_exists`]).
-pub(crate) async fn resolve_row_exists(
-    expr: &Expression,
-    batch: &Batch,
-    row_idx: usize,
-    ctx: &ExecutionContext<'_>,
-    planning: &crate::temporal_mode::PlanningContext,
-) -> Result<Expression> {
-    let slots = crate::analyze::ClauseSlots::per_row();
-    resolve_exists_for_row(expr, batch, row_idx, ctx, None, planning, &slots).await
+/// 1. an embedded EXISTS or pattern comprehension, correlated through the
+///    row's bindings (left in place it evaluates to unbound);
+/// 2. a Cypher metadata read under a non-root view policy, through the
+///    policy-filtered path (the synchronous readers are fail-closed there).
+///
+/// Every such caller needs both, so they share [`Self::resolve`]. It is the
+/// counterpart of what [`RowPredicate`] does for a row filter, without its
+/// semijoin cache: each call resolves independently.
+#[derive(Clone, Copy)]
+pub(crate) struct RowReads {
+    has_exists: bool,
+    has_metadata: bool,
+}
+
+impl RowReads {
+    /// The reads of `expr`; computed once, not per row.
+    pub(crate) fn of(expr: &Expression) -> Self {
+        Self {
+            has_exists: contains_exists(expr),
+            has_metadata: crate::eval::metadata_resolve::contains_metadata_read(expr),
+        }
+    }
+
+    /// `expr` (the expression `self` was built from) with those reads replaced
+    /// by their values for `batch[row_idx]`, or as it is when it has none.
+    pub(crate) async fn resolve<'e>(
+        self,
+        expr: &'e Expression,
+        batch: &Batch,
+        row_idx: usize,
+        ctx: &ExecutionContext<'_>,
+        planning: &crate::temporal_mode::PlanningContext,
+    ) -> Result<Cow<'e, Expression>> {
+        let mut expr = Cow::Borrowed(expr);
+        if self.has_exists {
+            let slots = crate::analyze::ClauseSlots::per_row();
+            let resolved =
+                resolve_exists_for_row(&expr, batch, row_idx, ctx, None, planning, &slots).await?;
+            expr = Cow::Owned(resolved);
+        }
+        if self.has_metadata && !ctx.allow_unfiltered() {
+            if let Some(row) = batch.row_view(row_idx) {
+                let resolved =
+                    crate::eval::metadata_resolve::resolve_row_metadata(&expr, &row, ctx).await?;
+                expr = Cow::Owned(resolved);
+            }
+        }
+        Ok(expr)
+    }
 }
 
 /// Filter a batch using an expression that contains EXISTS subexpressions.
